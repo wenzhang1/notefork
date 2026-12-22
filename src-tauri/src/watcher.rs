@@ -1,0 +1,932 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::path::{Component, Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use serde_json::Value;
+use thiserror::Error;
+
+use crate::adapters::{antigravity, claude, codex, parse_complete_lines};
+use crate::models::{HarnessKind, SessionSummary};
+
+const DEBOUNCE_WINDOW: Duration = Duration::from_millis(150);
+const SESSION_ID_SCAN_LINES: usize = 32;
+
+#[derive(Debug, Error)]
+pub enum WatcherError {
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("notify error: {0}")]
+    Notify(#[from] notify::Error),
+}
+
+pub type Result<T> = std::result::Result<T, WatcherError>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchRoots {
+    pub claude_projects: PathBuf,
+    pub codex_sessions: PathBuf,
+    pub antigravity_brain: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatcherEvent {
+    SessionUpdated {
+        harness: HarnessKind,
+        session_id: String,
+        path: PathBuf,
+    },
+    NewAntigravitySession {
+        session_id: String,
+        path: PathBuf,
+    },
+}
+
+/// Tracks per-file byte offsets so JSONL logs can be tailed incrementally without
+/// splitting multi-byte UTF-8 sequences or partial trailing JSON lines.
+#[derive(Debug, Default)]
+pub struct IncrementalTailer {
+    offsets: HashMap<PathBuf, u64>,
+}
+
+impl IncrementalTailer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn read_new_complete_lines(&mut self, path: &Path) -> Result<Vec<Vec<u8>>> {
+        let mut file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+
+        let mut offset = self.offsets.get(path).copied().unwrap_or(0);
+        if file_len < offset {
+            offset = 0;
+        }
+
+        if file_len == offset {
+            self.offsets.insert(path.to_path_buf(), offset);
+            return Ok(Vec::new());
+        }
+
+        file.seek(SeekFrom::Start(offset))?;
+        let mut buf = Vec::with_capacity((file_len - offset) as usize);
+        file.read_to_end(&mut buf)?;
+
+        let (lines, consumed) = parse_complete_lines(&buf);
+        self.offsets
+            .insert(path.to_path_buf(), offset + consumed as u64);
+
+        Ok(lines.into_iter().map(|line| line.to_vec()).collect())
+    }
+}
+
+pub struct SessionIndexer;
+
+impl SessionIndexer {
+    /// Scans all existing harness root directories and returns discovered sessions
+    /// sorted newest-first by `updated_at`. Missing roots and unreadable/corrupt files
+    /// are skipped gracefully.
+    pub fn scan_all(roots: &WatchRoots) -> Vec<SessionSummary> {
+        let mut summaries = Vec::new();
+
+        let mut claude_files = Vec::new();
+        collect_jsonl_files(&roots.claude_projects, true, &mut claude_files);
+        for path in claude_files {
+            if let Ok((summary, _turns)) = claude::parse_claude_session(&path) {
+                summaries.push(summary);
+            }
+        }
+
+        let mut codex_files = Vec::new();
+        collect_jsonl_files(&roots.codex_sessions, false, &mut codex_files);
+        for path in codex_files {
+            if let Ok((summary, _turns)) = codex::parse_codex_session(&path) {
+                summaries.push(summary);
+            }
+        }
+
+        for (_id, path) in discover_antigravity_transcripts(&roots.antigravity_brain) {
+            if let Ok((summary, _turns)) = antigravity::parse_antigravity_session(&path) {
+                summaries.push(summary);
+            }
+        }
+
+        summaries.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        summaries
+    }
+}
+
+pub struct SessionWatcher {
+    _watcher: RecommendedWatcher,
+    stop_tx: mpsc::Sender<WatcherMsg>,
+    worker: Option<JoinHandle<()>>,
+}
+
+enum WatcherMsg {
+    FsEvent(notify::Result<notify::Event>),
+    Stop,
+}
+
+impl SessionWatcher {
+    pub fn start(
+        roots: WatchRoots,
+        on_event: impl Fn(WatcherEvent) + Send + 'static,
+    ) -> Result<SessionWatcher> {
+        let known_antigravity_ids: HashSet<String> =
+            discover_antigravity_transcripts(&roots.antigravity_brain)
+                .into_iter()
+                .map(|(id, _path)| id)
+                .collect();
+
+        let normalized_roots = NormalizedRoots::from_watch_roots(&roots);
+
+        let (tx, rx) = mpsc::channel();
+        let event_tx = tx.clone();
+        let mut watcher = notify::recommended_watcher(move |res| {
+            let _ = event_tx.send(WatcherMsg::FsEvent(res));
+        })?;
+
+        for dir in [
+            &roots.claude_projects,
+            &roots.codex_sessions,
+            &roots.antigravity_brain,
+        ] {
+            if dir.is_dir() {
+                watcher.watch(dir, RecursiveMode::Recursive)?;
+            }
+        }
+
+        let worker = thread::Builder::new()
+            .name("notefork-session-watcher".to_string())
+            .spawn(move || {
+                run_debounce_loop(
+                    rx,
+                    normalized_roots,
+                    known_antigravity_ids,
+                    on_event,
+                );
+            })?;
+
+        Ok(SessionWatcher {
+            _watcher: watcher,
+            stop_tx: tx,
+            worker: Some(worker),
+        })
+    }
+}
+
+impl Drop for SessionWatcher {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.send(WatcherMsg::Stop);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_debounce_loop(
+    rx: mpsc::Receiver<WatcherMsg>,
+    roots: NormalizedRoots,
+    mut known_antigravity_ids: HashSet<String>,
+    on_event: impl Fn(WatcherEvent) + Send + 'static,
+) {
+    let mut pending: HashMap<PathBuf, Instant> = HashMap::new();
+    let mut tailer = IncrementalTailer::new();
+
+    loop {
+        let msg = if let Some(&earliest) = pending.values().min() {
+            let now = Instant::now();
+            if earliest <= now {
+                flush_ready_paths(
+                    &mut pending,
+                    now,
+                    &roots,
+                    &mut known_antigravity_ids,
+                    &mut tailer,
+                    &on_event,
+                );
+                continue;
+            }
+            match rx.recv_timeout(earliest - now) {
+                Ok(msg) => msg,
+                Err(RecvTimeoutError::Timeout) => {
+                    flush_ready_paths(
+                        &mut pending,
+                        Instant::now(),
+                        &roots,
+                        &mut known_antigravity_ids,
+                        &mut tailer,
+                        &on_event,
+                    );
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(msg) => msg,
+                Err(_) => break,
+            }
+        };
+
+        match msg {
+            WatcherMsg::Stop => break,
+            WatcherMsg::FsEvent(Ok(event)) => {
+                if matches!(event.kind, EventKind::Access(_)) {
+                    continue;
+                }
+                let deadline = Instant::now() + DEBOUNCE_WINDOW;
+                for raw_path in event.paths {
+                    if let Some((_harness, normalized_path)) = roots.classify(&raw_path) {
+                        pending.insert(normalized_path, deadline);
+                    }
+                }
+            }
+            WatcherMsg::FsEvent(Err(_err)) => {}
+        }
+    }
+}
+
+fn flush_ready_paths(
+    pending: &mut HashMap<PathBuf, Instant>,
+    now: Instant,
+    roots: &NormalizedRoots,
+    known_antigravity_ids: &mut HashSet<String>,
+    tailer: &mut IncrementalTailer,
+    on_event: &impl Fn(WatcherEvent),
+) {
+    let ready_paths: Vec<PathBuf> = pending
+        .iter()
+        .filter_map(|(path, &deadline)| (deadline <= now).then(|| path.clone()))
+        .collect();
+
+    for path in ready_paths {
+        pending.remove(&path);
+        if !path.is_file() {
+            continue;
+        }
+        let Some((harness, normalized_path)) = roots.classify(&path) else {
+            continue;
+        };
+
+        match harness {
+            HarnessKind::Antigravity => {
+                let Some(session_id) = extract_antigravity_session_id(&normalized_path) else {
+                    continue;
+                };
+                if known_antigravity_ids.insert(session_id.clone()) {
+                    on_event(WatcherEvent::NewAntigravitySession {
+                        session_id: session_id.clone(),
+                        path: normalized_path.clone(),
+                    });
+                }
+                if let Ok(lines) = tailer.read_new_complete_lines(&normalized_path) {
+                    if !lines.is_empty() {
+                        on_event(WatcherEvent::SessionUpdated {
+                            harness,
+                            session_id,
+                            path: normalized_path,
+                        });
+                    }
+                }
+            }
+            HarnessKind::Claude | HarnessKind::Codex => {
+                if let Ok(lines) = tailer.read_new_complete_lines(&normalized_path) {
+                    if !lines.is_empty() {
+                        let session_id = match harness {
+                            HarnessKind::Claude => extract_json_session_id(&normalized_path, |val| {
+                                val.get("sessionId").and_then(Value::as_str)
+                            }),
+                            HarnessKind::Codex => extract_json_session_id(&normalized_path, |val| {
+                                (val.get("type").and_then(Value::as_str) == Some("session_meta"))
+                                    .then(|| val.get("payload"))
+                                    .flatten()
+                                    .and_then(|p| p.get("id").or_else(|| p.get("session_id")))
+                                    .and_then(Value::as_str)
+                            }),
+                            HarnessKind::Antigravity => unreachable!(),
+                        };
+                        on_event(WatcherEvent::SessionUpdated {
+                            harness,
+                            session_id,
+                            path: normalized_path,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct WatchedRoot {
+    raw: PathBuf,
+    canonical: Option<PathBuf>,
+}
+
+impl WatchedRoot {
+    fn new(raw: PathBuf) -> Self {
+        let canonical = fs::canonicalize(&raw).ok();
+        Self { raw, canonical }
+    }
+
+    fn normalize_relative<'a>(&self, path: &'a Path) -> Option<(PathBuf, &'a Path)> {
+        if let Ok(rel) = path.strip_prefix(&self.raw) {
+            return Some((path.to_path_buf(), rel));
+        }
+        if let Some(canon) = &self.canonical {
+            if let Ok(rel) = path.strip_prefix(canon) {
+                return Some((self.raw.join(rel), rel));
+            }
+        }
+        None
+    }
+}
+
+struct NormalizedRoots {
+    claude_projects: WatchedRoot,
+    codex_sessions: WatchedRoot,
+    antigravity_brain: WatchedRoot,
+}
+
+impl NormalizedRoots {
+    fn from_watch_roots(roots: &WatchRoots) -> Self {
+        Self {
+            claude_projects: WatchedRoot::new(roots.claude_projects.clone()),
+            codex_sessions: WatchedRoot::new(roots.codex_sessions.clone()),
+            antigravity_brain: WatchedRoot::new(roots.antigravity_brain.clone()),
+        }
+    }
+
+    fn classify(&self, path: &Path) -> Option<(HarnessKind, PathBuf)> {
+        if let Some((normalized, rel)) = self.claude_projects.normalize_relative(path) {
+            if is_valid_claude_rel(rel) {
+                return Some((HarnessKind::Claude, normalized));
+            }
+        }
+        if let Some((normalized, rel)) = self.codex_sessions.normalize_relative(path) {
+            if is_valid_jsonl_rel(rel) {
+                return Some((HarnessKind::Codex, normalized));
+            }
+        }
+        if let Some((normalized, rel)) = self.antigravity_brain.normalize_relative(path) {
+            if is_valid_antigravity_rel(rel) {
+                return Some((HarnessKind::Antigravity, normalized));
+            }
+        }
+        None
+    }
+}
+
+fn is_valid_jsonl_file_name(name: &str) -> bool {
+    !name.starts_with('.') && !name.contains(".tmp.") && name.ends_with(".jsonl")
+}
+
+fn is_valid_jsonl_rel(rel: &Path) -> bool {
+    let mut has_normal = false;
+    for comp in rel.components() {
+        let Component::Normal(part) = comp else {
+            return false;
+        };
+        if part.to_string_lossy().starts_with('.') {
+            return false;
+        }
+        has_normal = true;
+    }
+    has_normal
+        && rel
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(is_valid_jsonl_file_name)
+}
+
+fn is_valid_claude_rel(rel: &Path) -> bool {
+    if !is_valid_jsonl_rel(rel) {
+        return false;
+    }
+    !rel.components()
+        .any(|c| matches!(c, Component::Normal(p) if p.to_str() == Some("subagents")))
+}
+
+fn is_valid_antigravity_rel(rel: &Path) -> bool {
+    let parts: Vec<&str> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    parts.len() == 4
+        && !parts[0].is_empty()
+        && !parts[0].starts_with('.')
+        && parts[1] == ".system_generated"
+        && parts[2] == "logs"
+        && parts[3] == "transcript.jsonl"
+}
+
+fn collect_jsonl_files(dir: &Path, skip_subagents: bool, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if file_type.is_dir() {
+            if skip_subagents && name_str == "subagents" {
+                continue;
+            }
+            collect_jsonl_files(&path, skip_subagents, out);
+        } else if file_type.is_file() && is_valid_jsonl_file_name(name_str) {
+            out.push(path);
+        }
+    }
+}
+
+fn discover_antigravity_transcripts(brain_root: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = fs::read_dir(brain_root) else {
+        return Vec::new();
+    };
+    let mut results = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(conv_id) = name.to_str() else {
+            continue;
+        };
+        if conv_id.is_empty() || conv_id.starts_with('.') {
+            continue;
+        }
+        let transcript_path = entry
+            .path()
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        if transcript_path.is_file() {
+            results.push((conv_id.to_string(), transcript_path));
+        }
+    }
+    results
+}
+
+fn extract_antigravity_session_id(transcript_path: &Path) -> Option<String> {
+    let logs = transcript_path.parent()?;
+    let sys_gen = logs.parent()?;
+    let conv_dir = sys_gen.parent()?;
+    if logs.file_name().and_then(|s| s.to_str()) == Some("logs")
+        && sys_gen.file_name().and_then(|s| s.to_str()) == Some(".system_generated")
+    {
+        return conv_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+    None
+}
+
+fn extract_json_session_id(
+    path: &Path,
+    extract: impl Fn(&Value) -> Option<&str>,
+) -> String {
+    if let Ok(file) = File::open(path) {
+        let reader = BufReader::new(file);
+        for line in reader.lines().take(SESSION_ID_SCAN_LINES).flatten() {
+            if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                if let Some(sid) = extract(&val).filter(|s| !s.is_empty()) {
+                    return sid.to_string();
+                }
+            }
+        }
+    }
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use serde_json::{json, Value};
+    use tempfile::tempdir;
+
+    fn write_jsonl(path: &Path, records: &[Value]) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let mut out = String::new();
+        for rec in records {
+            out.push_str(&serde_json::to_string(rec).unwrap());
+            out.push('\n');
+        }
+        fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn incremental_tailer_handles_partial_utf8_and_partial_json_line() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("stream.jsonl");
+
+        let line1 = br#"{"id":1,"text":"hello"}"#;
+        let mut initial = Vec::new();
+        initial.extend_from_slice(line1);
+        initial.push(b'\n');
+        // Partial JSON line ending mid-UTF-8 4-byte emoji sequence (U+1F600 = F0 9F 98 80).
+        initial.extend_from_slice(br#"{"id":2,"text":"emoji "#);
+        initial.extend_from_slice(&[0xF0, 0x9F]);
+        fs::write(&file, &initial).unwrap();
+
+        let mut tailer = IncrementalTailer::new();
+        let first = tailer.read_new_complete_lines(&file).unwrap();
+        assert_eq!(first, vec![line1.to_vec()]);
+
+        // Repeated read before line completes must return nothing without advancing offset.
+        let idle = tailer.read_new_complete_lines(&file).unwrap();
+        assert!(idle.is_empty());
+
+        // Complete line 2 and append line 3.
+        let mut f = OpenOptions::new().append(true).open(&file).unwrap();
+        f.write_all(&[0x98, 0x80]).unwrap();
+        f.write_all(br#" done"}"#).unwrap();
+        f.write_all(b"\n").unwrap();
+        let line3 = br#"{"id":3,"text":"ok"}"#;
+        f.write_all(line3).unwrap();
+        f.write_all(b"\n").unwrap();
+        f.flush().unwrap();
+
+        let second = tailer.read_new_complete_lines(&file).unwrap();
+        let expected_line2 = "{\"id\":2,\"text\":\"emoji \u{1F600} done\"}"
+            .as_bytes()
+            .to_vec();
+        assert_eq!(second, vec![expected_line2, line3.to_vec()]);
+
+        // Verify valid UTF-8 and valid JSON on all returned lines.
+        for raw in second {
+            let s = std::str::from_utf8(&raw).unwrap();
+            let _: Value = serde_json::from_str(s).unwrap();
+        }
+    }
+
+    #[test]
+    fn incremental_tailer_resets_offset_on_file_truncation() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("rotated.jsonl");
+        fs::write(&file, b"{\"seq\":1}\n{\"seq\":2}\n").unwrap();
+
+        let mut tailer = IncrementalTailer::new();
+        let first = tailer.read_new_complete_lines(&file).unwrap();
+        assert_eq!(first.len(), 2);
+
+        // Truncate/rotate file to shorter content.
+        fs::write(&file, b"{\"seq\":99}\n").unwrap();
+        let after_truncate = tailer.read_new_complete_lines(&file).unwrap();
+        assert_eq!(after_truncate, vec![br#"{"seq":99}"#.to_vec()]);
+    }
+
+    #[test]
+    fn scan_all_discovers_and_sorts_sessions_across_all_three_roots() {
+        let dir = tempdir().unwrap();
+        let roots = WatchRoots {
+            claude_projects: dir.path().join("claude_projects"),
+            codex_sessions: dir.path().join("codex_sessions"),
+            antigravity_brain: dir.path().join("antigravity_brain"),
+        };
+
+        // Oldest: Claude (2026-12-22T01:00:00Z)
+        write_jsonl(
+            &roots.claude_projects.join("-tmp-repo").join("sess-claude.jsonl"),
+            &[
+                json!({
+                    "type": "user",
+                    "uuid": "u1",
+                    "parentUuid": null,
+                    "sessionId": "sess-claude",
+                    "cwd": "/tmp/repo",
+                    "timestamp": "2026-12-22T00:59:50Z",
+                    "message": { "role": "user", "content": "Claude question" }
+                }),
+                json!({
+                    "type": "assistant",
+                    "uuid": "a1",
+                    "parentUuid": "u1",
+                    "sessionId": "sess-claude",
+                    "cwd": "/tmp/repo",
+                    "timestamp": "2026-12-22T01:00:00Z",
+                    "message": { "role": "assistant", "content": [{ "type": "text", "text": "Claude answer" }] }
+                }),
+                json!({
+                    "type": "last-prompt",
+                    "leafUuid": "a1"
+                }),
+            ],
+        );
+
+        // Middle: Antigravity (2026-12-22T02:00:00Z) + sibling transcript_full.jsonl
+        let ag_logs = roots
+            .antigravity_brain
+            .join("conv-ag")
+            .join(".system_generated")
+            .join("logs");
+        write_jsonl(
+            &ag_logs.join("transcript.jsonl"),
+            &[
+                json!({
+                    "type": "USER_INPUT",
+                    "step_index": 0,
+                    "created_at": "2026-12-22T01:59:00Z",
+                    "cwd": "/tmp/ag",
+                    "content": "Ag prompt"
+                }),
+                json!({
+                    "type": "PLANNER_RESPONSE",
+                    "step_index": 1,
+                    "created_at": "2026-12-22T02:00:00Z",
+                    "content": "Ag response"
+                }),
+            ],
+        );
+        write_jsonl(
+            &ag_logs.join("transcript_full.jsonl"),
+            &[json!({
+                "type": "USER_INPUT",
+                "step_index": 0,
+                "created_at": "2026-12-22T01:59:00Z",
+                "content": "Ag prompt"
+            })],
+        );
+
+        // Newest: Codex (2026-12-22T03:00:00Z)
+        write_jsonl(
+            &roots
+                .codex_sessions
+                .join("2026/12/22/rollout-2026-12-22T03-00-00-sess-codex.jsonl"),
+            &[
+                json!({
+                    "timestamp": "2026-12-22T02:59:00Z",
+                    "type": "session_meta",
+                    "payload": {
+                        "id": "sess-codex",
+                        "session_id": "sess-codex",
+                        "cwd": "/tmp/codex"
+                    }
+                }),
+                json!({
+                    "timestamp": "2026-12-22T02:59:30Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "id": "cu1",
+                        "content": [{ "type": "input_text", "text": "Codex prompt" }]
+                    }
+                }),
+                json!({
+                    "timestamp": "2026-12-22T03:00:00Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "id": "ca1",
+                        "content": [{ "type": "output_text", "text": "Codex reply" }]
+                    }
+                }),
+            ],
+        );
+
+        let summaries = SessionIndexer::scan_all(&roots);
+        assert_eq!(summaries.len(), 3);
+        assert_eq!(summaries[0].harness, HarnessKind::Codex);
+        assert_eq!(summaries[0].id, "sess-codex");
+        assert_eq!(summaries[1].harness, HarnessKind::Antigravity);
+        assert_eq!(summaries[1].id, "conv-ag");
+        assert_eq!(summaries[2].harness, HarnessKind::Claude);
+        assert_eq!(summaries[2].id, "sess-claude");
+    }
+
+    #[test]
+    fn scan_all_tolerates_missing_roots_and_corrupt_files() {
+        let dir = tempdir().unwrap();
+        let roots = WatchRoots {
+            claude_projects: dir.path().join("claude_projects"),
+            codex_sessions: dir.path().join("missing_codex"),
+            antigravity_brain: dir.path().join("missing_ag"),
+        };
+
+        // Valid Claude session
+        write_jsonl(
+            &roots.claude_projects.join("-tmp-ok").join("valid.jsonl"),
+            &[json!({
+                "type": "user",
+                "uuid": "u1",
+                "parentUuid": null,
+                "sessionId": "valid",
+                "cwd": "/tmp/ok",
+                "timestamp": "2026-12-22T01:00:00Z",
+                "message": { "role": "user", "content": "Hello" }
+            })],
+        );
+        // Corrupt JSONL file
+        fs::write(
+            roots.claude_projects.join("-tmp-ok").join("corrupt.jsonl"),
+            b"{not valid json}\n",
+        )
+        .unwrap();
+        // Subagent transcript that should be ignored
+        write_jsonl(
+            &roots
+                .claude_projects
+                .join("-tmp-ok")
+                .join("valid")
+                .join("subagents")
+                .join("agent-1.jsonl"),
+            &[json!({
+                "type": "user",
+                "uuid": "su1",
+                "parentUuid": null,
+                "sessionId": "sub",
+                "cwd": "/tmp/ok",
+                "timestamp": "2026-12-22T02:00:00Z",
+                "message": { "role": "user", "content": "Subagent" }
+            })],
+        );
+
+        let summaries = SessionIndexer::scan_all(&roots);
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].id, "valid");
+    }
+
+    #[test]
+    fn watcher_emits_new_antigravity_session_event_on_file_creation() {
+        let dir = tempdir().unwrap();
+        let roots = WatchRoots {
+            claude_projects: dir.path().join("claude_projects"),
+            codex_sessions: dir.path().join("nonexistent_codex"),
+            antigravity_brain: dir.path().join("antigravity_brain"),
+        };
+        fs::create_dir_all(&roots.claude_projects).unwrap();
+        // Pre-existing Antigravity session should not emit NewAntigravitySession.
+        let existing_transcript = roots
+            .antigravity_brain
+            .join("existing-id")
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        write_jsonl(
+            &existing_transcript,
+            &[json!({
+                "type": "USER_INPUT",
+                "step_index": 0,
+                "created_at": "2026-12-22T01:00:00Z",
+                "content": "Existing"
+            })],
+        );
+
+        let (tx, rx) = mpsc::channel();
+        let _watcher = SessionWatcher::start(roots.clone(), move |ev| {
+            let _ = tx.send(ev);
+        })
+        .unwrap();
+
+        let new_transcript = roots
+            .antigravity_brain
+            .join("new-conv-123")
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        write_jsonl(
+            &new_transcript,
+            &[json!({
+                "type": "USER_INPUT",
+                "step_index": 0,
+                "created_at": "2026-12-22T02:00:00Z",
+                "content": "Brand new session"
+            })],
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut found = None;
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(remaining) {
+                Ok(WatcherEvent::NewAntigravitySession { session_id, path }) => {
+                    assert_ne!(session_id, "existing-id");
+                    if session_id == "new-conv-123" {
+                        found = Some((session_id, path));
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+
+        let (session_id, path) = found.expect("expected NewAntigravitySession within 1s");
+        assert_eq!(session_id, "new-conv-123");
+        assert_eq!(path, new_transcript);
+    }
+
+    #[test]
+    fn watcher_debounces_burst_writes_and_emits_session_updated() {
+        let dir = tempdir().unwrap();
+        let roots = WatchRoots {
+            claude_projects: dir.path().join("claude_projects"),
+            codex_sessions: dir.path().join("codex_sessions"),
+            antigravity_brain: dir.path().join("antigravity_brain"),
+        };
+        let session_file = roots.claude_projects.join("-tmp-repo").join("sess-burst.jsonl");
+        write_jsonl(
+            &session_file,
+            &[json!({
+                "type": "user",
+                "uuid": "u1",
+                "parentUuid": null,
+                "sessionId": "sess-burst",
+                "cwd": "/tmp/repo",
+                "timestamp": "2026-12-22T01:00:00Z",
+                "message": { "role": "user", "content": "Start" }
+            })],
+        );
+
+        let (tx, rx) = mpsc::channel();
+        let _watcher = SessionWatcher::start(roots, move |ev| {
+            let _ = tx.send(ev);
+        })
+        .unwrap();
+
+        // Small settle time so initial watch setup doesn't race.
+        thread::sleep(Duration::from_millis(50));
+
+        // Rapid burst of 5 writes within ~25ms.
+        {
+            let mut f = OpenOptions::new().append(true).open(&session_file).unwrap();
+            for i in 0..5 {
+                let line = serde_json::to_string(&json!({
+                    "type": "assistant",
+                    "uuid": format!("a{i}"),
+                    "parentUuid": "u1",
+                    "sessionId": "sess-burst",
+                    "cwd": "/tmp/repo",
+                    "timestamp": "2026-12-22T01:00:05Z",
+                    "message": { "role": "assistant", "content": [{ "type": "text", "text": format!("chunk {i}") }] }
+                }))
+                .unwrap();
+                writeln!(f, "{line}").unwrap();
+                f.flush().unwrap();
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        // Wait past debounce window to collect all emitted events.
+        thread::sleep(Duration::from_millis(450));
+        let mut updates = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let WatcherEvent::SessionUpdated {
+                harness,
+                session_id,
+                path,
+            } = ev
+            {
+                if session_id == "sess-burst" {
+                    updates.push((harness, session_id, path));
+                }
+            }
+        }
+
+        assert!(
+            !updates.is_empty() && updates.len() <= 2,
+            "expected debounced update(s), got {}: {updates:?}",
+            updates.len()
+        );
+        assert_eq!(updates[0].0, HarnessKind::Claude);
+        assert_eq!(updates[0].1, "sess-burst");
+        assert_eq!(updates[0].2, session_file);
+    }
+}
