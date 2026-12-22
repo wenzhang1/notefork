@@ -152,6 +152,8 @@ export const en = {
   "worktrees.forceRemove": "Force Remove",
   "worktrees.confirmForceRemove":
     "Worktree has {count} uncommitted change(s). Force remove anyway?",
+  "worktrees.confirmForceRemoveFailed":
+    "Removal failed. Force remove this worktree anyway?",
   "worktrees.close": "Close",
 
   // Settings Modal

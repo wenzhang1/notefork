@@ -150,6 +150,8 @@ export const zh = {
   "worktrees.forceRemove": "强制移除",
   "worktrees.confirmForceRemove":
     "该工作树有 {count} 项未提交更改，确定要强制移除吗？",
+  "worktrees.confirmForceRemoveFailed":
+    "移除失败。是否仍要强制删除此工作区？",
   "worktrees.close": "关闭",
 
   // Settings Modal

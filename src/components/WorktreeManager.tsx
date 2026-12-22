@@ -170,9 +170,11 @@ export function WorktreeManager({ onClose, onToast }: WorktreeManagerProps) {
                   {awaitingForce ? (
                     <div className="mt-2.5 flex flex-wrap items-center gap-2 rounded-lg border border-amber-400/50 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-900 dark:text-amber-200">
                       <span>
-                        {t("worktrees.confirmForceRemove", {
-                          count: status.changed_files,
-                        })}
+                        {status.changed_files > 0
+                          ? t("worktrees.confirmForceRemove", {
+                              count: status.changed_files,
+                            })
+                          : t("worktrees.confirmForceRemoveFailed")}
                       </span>
                       <div className="ml-auto flex items-center gap-1.5">
                         <button

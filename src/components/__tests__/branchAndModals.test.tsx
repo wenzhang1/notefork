@@ -60,6 +60,21 @@ const claudeSession: SessionSummary = {
   worktree_path: null,
 };
 
+const codexSession: SessionSummary = {
+  id: "sess-codex",
+  harness: "codex",
+  title: "Codex CLI Task",
+  cwd: "/Users/dev/project",
+  file_path: "/Users/dev/.codex/sessions/sess-codex.jsonl",
+  updated_at: "2026-12-22T10:00:30Z",
+  turn_count: 1,
+  last_context_tokens: 15000,
+  last_cache_read_tokens: 12000,
+  branch_parent_id: null,
+  branch_label: null,
+  worktree_path: null,
+};
+
 const agySession: SessionSummary = {
   id: "sess-agy-parent",
   harness: "antigravity",
@@ -193,6 +208,31 @@ const agyDetail: SessionDetail = {
       is_before_compaction: false,
       is_truncated: false,
       native_anchor_id: "agy-anchor-2",
+    },
+  ],
+};
+
+const codexDetail: SessionDetail = {
+  summary: codexSession,
+  is_git_repo: true,
+  git_repo_root: "/Users/dev/project",
+  turns: [
+    {
+      id: "codex-t1",
+      index: 1,
+      user_text: "Audit rate limiter",
+      assistant_blocks: [{ kind: "text", text: "Token bucket summary.", is_intermediate: false }],
+      assistant_markdown: "Token bucket summary.",
+      headings: [],
+      thinking: null,
+      tool_calls: [],
+      timestamp: "2026-12-22T10:00:30Z",
+      last_context_tokens: 15000,
+      last_cache_read_tokens: 12000,
+      total_output_tokens: 240,
+      is_before_compaction: false,
+      is_truncated: false,
+      native_anchor_id: "codex-anchor-1",
     },
   ],
 };
@@ -341,7 +381,9 @@ function createMockBackend(overrides: Partial<MockBackendState> = {}): MockBacke
       case "list_sessions":
         return state.sessions;
       case "get_session_detail":
-        return args?.file_path === agySession.file_path ? agyDetail : claudeDetail;
+        if (args?.file_path === agySession.file_path) return agyDetail;
+        if (args?.file_path === codexSession.file_path) return codexDetail;
+        return claudeDetail;
       case "list_annotations":
         return state.annotationsBySession[String(args?.session_id ?? "")] ?? [];
       case "list_branch_edges":
@@ -428,6 +470,12 @@ describe("BranchModal, PendingLinkBanner, WorktreeManager & SettingsModal", () =
   it("branch_modal_disables_worktree_on_antigravity_and_enables_on_claude_codex", async () => {
     const user = userEvent.setup();
     createMockBackend({
+      sessions: [claudeSession, codexSession, agySession],
+      annotationsBySession: {
+        "sess-claude": [sampleDraft],
+        "sess-codex": [],
+        "sess-agy-parent": [],
+      },
       overlayContext: {
         ...defaultOverlayContext,
         summoned_session_id: "sess-agy-parent",
@@ -492,7 +540,31 @@ describe("BranchModal, PendingLinkBanner, WorktreeManager & SettingsModal", () =
     const select = within(claudeDialog).getByRole("combobox");
     expect(within(select).getByRole("option", { name: /abc1234/ })).toBeInTheDocument();
     expect(within(select).getByRole("option", { name: /def9876/ })).toBeInTheDocument();
-  }, 15000);
+
+    // Close Claude modal, switch to Codex session, verify worktree is enabled & default unchecked
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: /Branch from Turn #3/i })).not.toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: "Codex" }));
+    await user.click(screen.getByRole("button", { name: /Auth Refactor/i }));
+    await user.click(await screen.findByRole("button", { name: /Codex CLI Task.*\/Users\/dev\/project/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Branch from Turn #1/i })).toBeInTheDocument();
+    });
+    await user.click(screen.getByRole("button", { name: /Branch from Turn #1/i }));
+
+    const codexDialog = await screen.findByRole("dialog", { name: /Branch from Turn #1/i });
+    const codexWorktreeCheckbox = within(codexDialog).getByRole("checkbox", {
+      name: /Isolate code in a git worktree/i,
+    });
+    await waitFor(() => {
+      expect(codexWorktreeCheckbox).toBeEnabled();
+    });
+    expect(codexWorktreeCheckbox).not.toBeChecked();
+  }, 20000);
 
   it("branch_modal_locks_pre_compaction_turns_and_warns_on_middle_prune", async () => {
     const user = userEvent.setup();
@@ -692,6 +764,9 @@ describe("BranchModal, PendingLinkBanner, WorktreeManager & SettingsModal", () =
     // Removing a dirty worktree prompts for Force Remove confirmation
     await user.click(within(wtDialog).getAllByRole("button", { name: /^Remove$/i })[0]);
     expect(mockInvoke).not.toHaveBeenCalledWith("remove_worktree_cmd", expect.anything());
+    expect(
+      within(wtDialog).getByText(/Worktree has 3 uncommitted change\(s\)\. Force remove anyway\?/i),
+    ).toBeInTheDocument();
     await user.click(within(wtDialog).getByRole("button", { name: /Force Remove/i }));
 
     await waitFor(() => {
@@ -701,6 +776,24 @@ describe("BranchModal, PendingLinkBanner, WorktreeManager & SettingsModal", () =
         force: true,
       });
     });
+
+    // When non-force removal fails on a clean/missing worktree (changed_files === 0),
+    // show the distinct failure confirmation rather than "0 uncommitted change(s)".
+    const prevImpl = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "remove_worktree_cmd" && args?.wt_path === missingWorktree.record.path && !args?.force) {
+        throw new Error("git worktree remove failed");
+      }
+      return prevImpl(cmd, args);
+    });
+    await user.click(within(wtDialog).getByRole("button", { name: /^Remove$/i }));
+    await waitFor(() => {
+      expect(
+        within(wtDialog).getByText(/Removal failed\. Force remove this worktree anyway\?/i),
+      ).toBeInTheDocument();
+    });
+    expect(within(wtDialog).queryByText(/0 uncommitted change/i)).not.toBeInTheDocument();
+    await user.click(within(wtDialog).getByRole("button", { name: /Cancel/i }));
 
     await user.click(within(wtDialog).getByText("Close", { selector: "button" }));
     await waitFor(() => {
