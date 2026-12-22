@@ -187,4 +187,31 @@ describe("formatFeedbackPrompt", () => {
     );
     expect(headingWithoutNote).toBe('Feedback:\n\n1. [Turn #1]\n> "foo"\nbar');
   });
+
+  it("preserves literal $&, $$, and $1 sequences in quoted text, comment body, and extraNote", () => {
+    const annotations: Annotation[] = [
+      makeAnnotation({
+        id: "a1",
+        turn_id: "t1",
+        quote: "replace(/x/, '$&') and awk '$1' and $$HOME",
+        body: "Use $& safely without losing $$ or $1.",
+      }),
+    ];
+
+    const out = formatFeedbackPrompt(
+      annotations,
+      turnIndexById,
+      "Keep $&, $$, and $1 literal in extraNote.",
+      DEFAULT_FEEDBACK_TEMPLATE_EN,
+      "en",
+    );
+
+    expect(out).toBe(
+      "Please address the following inline review comments:\n\n" +
+        "1. [Turn #1]\n" +
+        "> \"replace(/x/, '$&') and awk '$1' and $$HOME\"\n" +
+        "Use $& safely without losing $$ or $1.\n\n" +
+        "Note: Keep $&, $$, and $1 literal in extraNote.",
+    );
+  });
 });

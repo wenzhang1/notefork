@@ -126,7 +126,7 @@ function applyNotePlaceholder(
         ? trimmedNote
         : `${lang === "zh" ? "补充说明：" : "Note: "}${trimmedNote}`;
 
-    return line.replace(/\{\{note\}\}/g, noteText);
+    return line.replace(/\{\{note\}\}/g, () => noteText);
   });
 
   return renderedLines.join("\n");
@@ -156,7 +156,7 @@ export function formatFeedbackPrompt(
 
   let rendered: string;
   if (withNote.includes("{{items}}")) {
-    rendered = withNote.replace(/\{\{items\}\}/g, itemsBlock);
+    rendered = withNote.replace(/\{\{items\}\}/g, () => itemsBlock);
   } else if (itemsBlock.length > 0) {
     rendered = `${itemsBlock}\n\n${withNote}`;
   } else {
