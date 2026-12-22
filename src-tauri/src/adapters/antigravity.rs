@@ -1,0 +1,777 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::adapters::{extract_headings, parse_complete_lines, truncate_chars, Result};
+use crate::models::{AssistantBlock, HarnessKind, SessionSummary, ToolCallSummary, Turn};
+
+const SUMMARY_MAX_CHARS: usize = 240;
+const TITLE_MAX_CHARS: usize = 80;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HandoffPayload {
+    pub markdown: String,
+    pub char_count: usize,
+    pub exceeds_budget: bool,
+    pub included_turns: usize,
+}
+
+pub fn parse_antigravity_session(transcript_path: &Path) -> Result<(SessionSummary, Vec<Turn>)> {
+    let bytes = fs::read(transcript_path)?;
+    let (lines, _consumed) = parse_complete_lines(&bytes);
+    let mut records = Vec::with_capacity(lines.len());
+    for line in lines {
+        records.push(serde_json::from_slice::<Value>(line)?);
+    }
+
+    let needs_hydration = records.iter().any(|rec| {
+        is_field_truncated(rec, "content") || is_field_truncated(rec, "thinking")
+    });
+    let full_index = if needs_hydration {
+        load_full_transcript_index(&transcript_path.with_file_name("transcript_full.jsonl"))
+    } else {
+        FullTranscriptIndex::default()
+    };
+
+    let mut turns: Vec<WorkingTurn> = Vec::new();
+    let mut cwd = String::new();
+    let mut updated_at = String::new();
+
+    for (line_idx, rec) in records.iter().enumerate() {
+        if let Some(c) = rec
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            cwd = c.to_string();
+        }
+        let step_index = rec.get("step_index").and_then(Value::as_u64);
+        let created_at = rec
+            .get("created_at")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+
+        match rec.get("type").and_then(Value::as_str) {
+            Some("USER_INPUT") => {
+                if !created_at.is_empty() {
+                    updated_at = created_at.to_string();
+                }
+                let (content_opt, content_truncated) =
+                    resolve_text_field(rec, line_idx, step_index, "content", &full_index);
+                let user_text = content_opt.unwrap_or_default();
+                let id = step_index
+                    .map(|si| format!("step-{si}"))
+                    .unwrap_or_else(|| format!("turn-{}", turns.len() + 1));
+                turns.push(WorkingTurn {
+                    id: id.clone(),
+                    index: turns.len() + 1,
+                    user_text,
+                    assistant_blocks: Vec::new(),
+                    thinking_parts: Vec::new(),
+                    tool_calls: Vec::new(),
+                    timestamp: created_at.to_string(),
+                    last_context_tokens: None,
+                    last_cache_read_tokens: None,
+                    total_output_tokens: 0,
+                    saw_output_tokens: false,
+                    is_truncated: content_truncated,
+                    native_anchor_id: id,
+                });
+            }
+            Some("PLANNER_RESPONSE") => {
+                if !created_at.is_empty() {
+                    updated_at = created_at.to_string();
+                }
+                let Some(current) = turns.last_mut() else {
+                    continue;
+                };
+                if let Some(si) = step_index {
+                    current.native_anchor_id = format!("step-{si}");
+                }
+                if current.timestamp.is_empty() && !created_at.is_empty() {
+                    current.timestamp = created_at.to_string();
+                }
+
+                let (thinking_opt, thinking_truncated) =
+                    resolve_text_field(rec, line_idx, step_index, "thinking", &full_index);
+                let (content_opt, content_truncated) =
+                    resolve_text_field(rec, line_idx, step_index, "content", &full_index);
+                current.is_truncated |= thinking_truncated || content_truncated;
+
+                // Push order: Thinking -> Text -> ToolCall so single-step content+tool_calls
+                // keeps content as final markdown, while multi-step intermediate prose preceding
+                // later PLANNER_RESPONSE text is marked intermediate by into_turn().
+                if let Some(thinking) = thinking_opt.filter(|s| !s.trim().is_empty()) {
+                    current.thinking_parts.push(thinking.clone());
+                    current
+                        .assistant_blocks
+                        .push(AssistantBlock::Thinking { text: thinking });
+                }
+                if let Some(content) = content_opt.filter(|s| !s.trim().is_empty()) {
+                    current.assistant_blocks.push(AssistantBlock::Text {
+                        text: content,
+                        is_intermediate: false,
+                    });
+                }
+                if let Some(calls) = rec.get("tool_calls").and_then(Value::as_array) {
+                    let step_label = step_index
+                        .map(|si| si.to_string())
+                        .unwrap_or_else(|| line_idx.to_string());
+                    for (call_idx, call) in calls.iter().enumerate() {
+                        let tool_call = parse_tool_call(call, &step_label, call_idx);
+                        current.tool_calls.push(tool_call.clone());
+                        current
+                            .assistant_blocks
+                            .push(AssistantBlock::ToolCall { tool_call });
+                    }
+                }
+
+                if let Some(input_tokens) = rec.get("input_tokens").and_then(Value::as_u64) {
+                    current.last_context_tokens = Some(input_tokens);
+                }
+                if let Some(cache_read) = rec.get("cache_read_tokens").and_then(Value::as_u64) {
+                    current.last_cache_read_tokens = Some(cache_read);
+                }
+                if let Some(output_tokens) = rec.get("output_tokens").and_then(Value::as_u64) {
+                    current.total_output_tokens += output_tokens;
+                    current.saw_output_tokens = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let built_turns: Vec<Turn> = turns.into_iter().map(WorkingTurn::into_turn).collect();
+    let id = derive_session_id(transcript_path);
+    let title = built_turns
+        .first()
+        .map(|t| derive_title(&t.user_text))
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| id.clone());
+
+    let (last_context_tokens, last_cache_read_tokens) = built_turns
+        .iter()
+        .rev()
+        .find(|t| t.last_context_tokens.is_some())
+        .map(|t| (t.last_context_tokens, t.last_cache_read_tokens))
+        .unwrap_or((None, None));
+
+    let summary = SessionSummary {
+        id,
+        harness: HarnessKind::Antigravity,
+        title,
+        cwd,
+        file_path: transcript_path.to_string_lossy().into_owned(),
+        updated_at,
+        turn_count: built_turns.len(),
+        last_context_tokens,
+        last_cache_read_tokens,
+        branch_parent_id: None,
+        branch_label: None,
+        worktree_path: None,
+    };
+
+    Ok((summary, built_turns))
+}
+
+pub fn build_antigravity_handoff(
+    turns: &[Turn],
+    selected_turn_ids: &[String],
+    max_chars_warning: usize,
+) -> HandoffPayload {
+    let selected: HashSet<&str> = selected_turn_ids.iter().map(String::as_str).collect();
+    let included: Vec<&Turn> = turns
+        .iter()
+        .filter(|t| selected.contains(t.id.as_str()))
+        .collect();
+
+    if included.is_empty() {
+        return HandoffPayload {
+            markdown: String::new(),
+            char_count: 0,
+            exceeds_budget: false,
+            included_turns: 0,
+        };
+    }
+
+    let mut sections = Vec::with_capacity(included.len() + 1);
+    sections.push("# Context Handoff\n\nContinuing from the selected turns below:".to_string());
+
+    for turn in &included {
+        let mut section = format!("## Turn #{}\n\n### User\n{}", turn.index, turn.user_text);
+        if !turn.assistant_markdown.trim().is_empty() {
+            section.push_str("\n\n### Assistant\n");
+            section.push_str(&turn.assistant_markdown);
+        }
+        sections.push(section);
+    }
+
+    let markdown = sections.join("\n\n");
+    let char_count = markdown.chars().count();
+    let exceeds_budget = char_count > max_chars_warning;
+
+    HandoffPayload {
+        markdown,
+        char_count,
+        exceeds_budget,
+        included_turns: included.len(),
+    }
+}
+
+#[derive(Default)]
+struct FullTranscriptIndex {
+    by_line: Vec<Option<Value>>,
+    by_step_index: HashMap<u64, usize>,
+}
+
+fn load_full_transcript_index(path: &Path) -> FullTranscriptIndex {
+    let Ok(bytes) = fs::read(path) else {
+        return FullTranscriptIndex::default();
+    };
+    let (lines, _consumed) = parse_complete_lines(&bytes);
+    let mut by_line = Vec::with_capacity(lines.len());
+    let mut by_step_index = HashMap::new();
+
+    for (idx, line) in lines.into_iter().enumerate() {
+        let parsed = serde_json::from_slice::<Value>(line).ok();
+        if let Some(ref val) = parsed {
+            if let Some(si) = val.get("step_index").and_then(Value::as_u64) {
+                by_step_index.insert(si, idx);
+            }
+        }
+        by_line.push(parsed);
+    }
+
+    FullTranscriptIndex {
+        by_line,
+        by_step_index,
+    }
+}
+
+fn lookup_full_record<'a>(
+    index: &'a FullTranscriptIndex,
+    line_idx: usize,
+    step_index: Option<u64>,
+) -> Option<&'a Value> {
+    if let Some(Some(candidate)) = index.by_line.get(line_idx) {
+        let candidate_step = candidate.get("step_index").and_then(Value::as_u64);
+        let compatible = match (step_index, candidate_step) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        if compatible {
+            return Some(candidate);
+        }
+    }
+    if let Some(si) = step_index {
+        if let Some(&mapped_idx) = index.by_step_index.get(&si) {
+            return index.by_line.get(mapped_idx).and_then(Option::as_ref);
+        }
+    }
+    None
+}
+
+fn is_field_truncated(rec: &Value, field: &str) -> bool {
+    rec.get("truncated_fields")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(field)))
+}
+
+fn resolve_text_field(
+    rec: &Value,
+    line_idx: usize,
+    step_index: Option<u64>,
+    field: &str,
+    full_index: &FullTranscriptIndex,
+) -> (Option<String>, bool) {
+    let fallback = rec.get(field).and_then(Value::as_str).map(str::to_string);
+    if !is_field_truncated(rec, field) {
+        return (fallback, false);
+    }
+    if let Some(full_text) = lookup_full_record(full_index, line_idx, step_index)
+        .and_then(|full| full.get(field))
+        .and_then(Value::as_str)
+    {
+        return (Some(full_text.to_string()), false);
+    }
+    (fallback, true)
+}
+
+fn parse_tool_call(call: &Value, step_label: &str, call_idx: usize) -> ToolCallSummary {
+    let id = call
+        .get("id")
+        .or_else(|| call.get("call_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("call-{step_label}-{call_idx}"));
+    let name = call
+        .get("name")
+        .or_else(|| call.get("tool_name"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let input_summary = summarize_tool_value(
+        call.get("args")
+            .or_else(|| call.get("arguments"))
+            .or_else(|| call.get("input")),
+    );
+    let output_summary = call
+        .get("output")
+        .or_else(|| call.get("result"))
+        .map(|val| summarize_tool_value(Some(val)));
+    let is_error = call
+        .get("is_error")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    ToolCallSummary {
+        id,
+        name,
+        input_summary,
+        output_summary,
+        is_error,
+    }
+}
+
+fn summarize_tool_value(value: Option<&Value>) -> String {
+    let Some(val) = value else {
+        return String::new();
+    };
+    if let Some(s) = val.as_str() {
+        return truncate_chars(s, SUMMARY_MAX_CHARS);
+    }
+    if let Some(obj) = val.as_object() {
+        for key in ["command", "file_path", "path", "pattern", "query", "url"] {
+            if let Some(s) = obj.get(key).and_then(Value::as_str) {
+                return truncate_chars(s, SUMMARY_MAX_CHARS);
+            }
+        }
+    }
+    let raw = serde_json::to_string(val).unwrap_or_default();
+    truncate_chars(&raw, SUMMARY_MAX_CHARS)
+}
+
+fn derive_session_id(transcript_path: &Path) -> String {
+    let parent = transcript_path.parent();
+    let grandparent = parent.and_then(Path::parent);
+    let great_grandparent = grandparent.and_then(Path::parent);
+
+    if parent.and_then(Path::file_name).and_then(|s| s.to_str()) == Some("logs")
+        && grandparent
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+            == Some(".system_generated")
+    {
+        if let Some(conv_id) = great_grandparent
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+        {
+            return conv_id.to_string();
+        }
+    }
+
+    parent
+        .and_then(Path::file_name)
+        .or_else(|| transcript_path.file_stem())
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn derive_title(user_text: &str) -> String {
+    let first_line = user_text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    truncate_chars(first_line, TITLE_MAX_CHARS)
+}
+
+struct WorkingTurn {
+    id: String,
+    index: usize,
+    user_text: String,
+    assistant_blocks: Vec<AssistantBlock>,
+    thinking_parts: Vec<String>,
+    tool_calls: Vec<ToolCallSummary>,
+    timestamp: String,
+    last_context_tokens: Option<u64>,
+    last_cache_read_tokens: Option<u64>,
+    total_output_tokens: u64,
+    saw_output_tokens: bool,
+    is_truncated: bool,
+    native_anchor_id: String,
+}
+
+impl WorkingTurn {
+    fn into_turn(mut self) -> Turn {
+        let last_tool_idx = self
+            .assistant_blocks
+            .iter()
+            .rposition(|b| matches!(b, AssistantBlock::ToolCall { .. }));
+
+        if let Some(tool_pos) = last_tool_idx {
+            let has_text_after_tool = self
+                .assistant_blocks
+                .iter()
+                .enumerate()
+                .any(|(i, b)| i > tool_pos && matches!(b, AssistantBlock::Text { .. }));
+            if has_text_after_tool {
+                for (i, block) in self.assistant_blocks.iter_mut().enumerate() {
+                    if let AssistantBlock::Text {
+                        is_intermediate, ..
+                    } = block
+                    {
+                        *is_intermediate = i < tool_pos;
+                    }
+                }
+            } else if let Some(last_text_idx) = self
+                .assistant_blocks
+                .iter()
+                .rposition(|b| matches!(b, AssistantBlock::Text { .. }))
+            {
+                for (i, block) in self.assistant_blocks.iter_mut().enumerate() {
+                    if let AssistantBlock::Text {
+                        is_intermediate, ..
+                    } = block
+                    {
+                        *is_intermediate = i != last_text_idx;
+                    }
+                }
+            }
+        }
+
+        let assistant_markdown = self
+            .assistant_blocks
+            .iter()
+            .filter_map(|b| match b {
+                AssistantBlock::Text {
+                    text,
+                    is_intermediate: false,
+                } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+
+        let headings = extract_headings(&assistant_markdown);
+        let thinking = if self.thinking_parts.is_empty() {
+            None
+        } else {
+            Some(self.thinking_parts.join("\n\n"))
+        };
+
+        Turn {
+            id: self.id,
+            index: self.index,
+            user_text: self.user_text,
+            assistant_blocks: self.assistant_blocks,
+            assistant_markdown,
+            headings,
+            thinking,
+            tool_calls: self.tool_calls,
+            timestamp: self.timestamp,
+            last_context_tokens: self.last_context_tokens,
+            last_cache_read_tokens: self.last_cache_read_tokens,
+            total_output_tokens: self.saw_output_tokens.then_some(self.total_output_tokens),
+            is_before_compaction: false,
+            is_truncated: self.is_truncated,
+            native_anchor_id: self.native_anchor_id,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use serde_json::{json, Value};
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::models::{AssistantBlock, HarnessKind};
+
+    fn write_jsonl(path: &Path, records: &[Value]) {
+        let mut content = String::new();
+        for rec in records {
+            content.push_str(&serde_json::to_string(rec).unwrap());
+            content.push('\n');
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, content).unwrap();
+    }
+
+    fn truncated_transcript_records() -> Vec<Value> {
+        vec![
+            json!({
+                "step_index": 0,
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-12-22T01:00:00Z",
+                "content": "system prompt"
+            }),
+            json!({
+                "step_index": 1,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-22T01:00:01Z",
+                "content": "Summarize the caching layer design."
+            }),
+            json!({
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-22T01:00:05Z",
+                "model": "gemini-3-pro",
+                "thinking": "Let me read the cache module first.",
+                "tool_calls": [
+                    {
+                        "id": "tc-1",
+                        "name": "read_file",
+                        "args": { "path": "src/cache.rs" },
+                        "output": "pub struct Cache;"
+                    }
+                ],
+                "content": "# Cache Overview\n\nTruncated...[truncated]",
+                "truncated_fields": ["content"],
+                "input_tokens": 14500,
+                "cache_read_tokens": 11000,
+                "output_tokens": 620
+            }),
+            json!({
+                "step_index": 3,
+                "type": "GENERIC",
+                "created_at": "2026-12-22T01:00:06Z",
+                "content": "generic event"
+            }),
+        ]
+    }
+
+    #[test]
+    fn hydrates_truncated_content_from_transcript_full() {
+        let dir = tempdir().unwrap();
+        let logs_dir = dir.path().join("conv-abc/.system_generated/logs");
+        let transcript = logs_dir.join("transcript.jsonl");
+        let transcript_full = logs_dir.join("transcript_full.jsonl");
+
+        let compact = truncated_transcript_records();
+        write_jsonl(&transcript, &compact);
+
+        let full_markdown = "# Cache Overview\n\n## Eviction Policy\n\nUses LRU with TTL bounds and zero external dependencies.";
+        let mut full = compact.clone();
+        full[2]["content"] = Value::String(full_markdown.to_string());
+        full[2]["truncated_fields"] = json!([]);
+        write_jsonl(&transcript_full, &full);
+
+        let (summary, turns) = parse_antigravity_session(&transcript).unwrap();
+
+        assert_eq!(summary.id, "conv-abc");
+        assert_eq!(summary.harness, HarnessKind::Antigravity);
+        assert_eq!(summary.title, "Summarize the caching layer design.");
+        assert_eq!(summary.turn_count, 1);
+        assert_eq!(summary.last_context_tokens, Some(14500));
+        assert_eq!(summary.last_cache_read_tokens, Some(11000));
+        assert_eq!(summary.updated_at, "2026-12-22T01:00:05Z");
+
+        assert_eq!(turns.len(), 1);
+        let t = &turns[0];
+        assert_eq!(t.index, 1);
+        assert_eq!(t.user_text, "Summarize the caching layer design.");
+        assert_eq!(t.assistant_markdown, full_markdown);
+        assert_eq!(t.headings, vec!["Cache Overview", "Eviction Policy"]);
+        assert_eq!(
+            t.thinking.as_deref(),
+            Some("Let me read the cache module first.")
+        );
+        assert!(!t.is_truncated);
+        assert_eq!(t.tool_calls.len(), 1);
+        assert_eq!(t.tool_calls[0].id, "tc-1");
+        assert_eq!(t.tool_calls[0].name, "read_file");
+        assert_eq!(t.tool_calls[0].input_summary, "src/cache.rs");
+        assert_eq!(
+            t.tool_calls[0].output_summary.as_deref(),
+            Some("pub struct Cache;")
+        );
+        assert!(t
+            .assistant_blocks
+            .iter()
+            .any(|b| matches!(b, AssistantBlock::ToolCall { .. })));
+        assert_eq!(t.last_context_tokens, Some(14500));
+        assert_eq!(t.last_cache_read_tokens, Some(11000));
+        assert_eq!(t.total_output_tokens, Some(620));
+    }
+
+    #[test]
+    fn falls_back_gracefully_when_transcript_full_missing_or_short() {
+        // Case 1: transcript_full.jsonl is completely missing.
+        let dir_missing = tempdir().unwrap();
+        let transcript_missing = dir_missing
+            .path()
+            .join("conv-missing/.system_generated/logs/transcript.jsonl");
+        let compact = truncated_transcript_records();
+        write_jsonl(&transcript_missing, &compact);
+
+        let (_summary, turns) = parse_antigravity_session(&transcript_missing).unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(
+            turns[0].assistant_markdown,
+            "# Cache Overview\n\nTruncated...[truncated]"
+        );
+        assert!(turns[0].is_truncated);
+
+        // Case 2: transcript_full.jsonl exists but is shorter than transcript.jsonl.
+        let dir_short = tempdir().unwrap();
+        let logs_dir = dir_short.path().join("conv-short/.system_generated/logs");
+        let transcript_short = logs_dir.join("transcript.jsonl");
+        let transcript_full_short = logs_dir.join("transcript_full.jsonl");
+        write_jsonl(&transcript_short, &compact);
+        write_jsonl(&transcript_full_short, &compact[..2]);
+
+        let (_summary, turns_short) = parse_antigravity_session(&transcript_short).unwrap();
+        assert_eq!(turns_short.len(), 1);
+        assert_eq!(
+            turns_short[0].assistant_markdown,
+            "# Cache Overview\n\nTruncated...[truncated]"
+        );
+        assert!(turns_short[0].is_truncated);
+    }
+
+    #[test]
+    fn builds_deterministic_prose_only_handoff_with_budget_warning() {
+        let dir = tempdir().unwrap();
+        let transcript = dir
+            .path()
+            .join("conv-handoff/.system_generated/logs/transcript.jsonl");
+        let records = vec![
+            json!({
+                "step_index": 1,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-22T01:00:01Z",
+                "content": "First question about auth"
+            }),
+            json!({
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-22T01:00:02Z",
+                "thinking": "Internal secret reasoning",
+                "tool_calls": [
+                    {
+                        "id": "tc-secret",
+                        "name": "run_command",
+                        "args": { "command": "secret-tool-json-payload" },
+                        "output": "raw-tool-output-blob"
+                    }
+                ],
+                "content": "First assistant answer."
+            }),
+            json!({
+                "step_index": 3,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-22T01:01:01Z",
+                "content": "Unselected turn prompt"
+            }),
+            json!({
+                "step_index": 4,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-22T01:01:02Z",
+                "content": "Unselected turn reply."
+            }),
+            json!({
+                "step_index": 5,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-22T01:02:01Z",
+                "content": "Third question about rollout"
+            }),
+            json!({
+                "step_index": 6,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-22T01:02:02Z",
+                "content": "Third assistant answer."
+            }),
+        ];
+        write_jsonl(&transcript, &records);
+
+        let (_summary, turns) = parse_antigravity_session(&transcript).unwrap();
+        let selected = vec![turns[0].id.clone(), turns[2].id.clone()];
+
+        let payload_ok = build_antigravity_handoff(&turns, &selected, 10_000);
+        let payload_repeat = build_antigravity_handoff(&turns, &selected, 10_000);
+
+        assert_eq!(payload_ok, payload_repeat);
+        assert_eq!(payload_ok.included_turns, 2);
+        assert_eq!(payload_ok.char_count, payload_ok.markdown.chars().count());
+        assert!(!payload_ok.exceeds_budget);
+
+        assert!(payload_ok.markdown.contains("First question about auth"));
+        assert!(payload_ok.markdown.contains("First assistant answer."));
+        assert!(payload_ok.markdown.contains("Third question about rollout"));
+        assert!(payload_ok.markdown.contains("Third assistant answer."));
+        assert!(!payload_ok.markdown.contains("Unselected turn prompt"));
+        assert!(!payload_ok.markdown.contains("Unselected turn reply."));
+        assert!(!payload_ok.markdown.contains("secret-tool-json-payload"));
+        assert!(!payload_ok.markdown.contains("raw-tool-output-blob"));
+        assert!(!payload_ok.markdown.contains("Internal secret reasoning"));
+
+        let payload_over = build_antigravity_handoff(&turns, &selected, payload_ok.char_count - 1);
+        assert!(payload_over.exceeds_budget);
+        assert_eq!(payload_over.char_count, payload_ok.char_count);
+
+        let payload_exact = build_antigravity_handoff(&turns, &selected, payload_ok.char_count);
+        assert!(!payload_exact.exceeds_budget);
+    }
+
+    #[test]
+    fn hydrates_by_step_index_and_ignores_partial_trailing_line() {
+        let dir = tempdir().unwrap();
+        let logs_dir = dir.path().join("conv-step/.system_generated/logs");
+        let transcript = logs_dir.join("transcript.jsonl");
+        let transcript_full = logs_dir.join("transcript_full.jsonl");
+
+        let mut compact = json!({
+            "step_index": 5,
+            "type": "USER_INPUT",
+            "created_at": "2026-12-22T01:00:01Z",
+            "content": "Ask"
+        })
+        .to_string();
+        compact.push('\n');
+        compact.push_str(
+            &json!({
+                "step_index": 6,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-22T01:00:02Z",
+                "content": "short...",
+                "truncated_fields": ["content"]
+            })
+            .to_string(),
+        );
+        compact.push('\n');
+        compact.push_str("{\"step_index\":7,\"type\":\"USER_INPUT\",\"content\":\"half");
+        fs::create_dir_all(&logs_dir).unwrap();
+        fs::write(&transcript, compact).unwrap();
+
+        // Full file starts with step_index 6 directly on line 0 (shifted line offset).
+        write_jsonl(
+            &transcript_full,
+            &[json!({
+                "step_index": 6,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-22T01:00:02Z",
+                "content": "Full hydrated answer by step_index."
+            })],
+        );
+
+        let (_summary, turns) = parse_antigravity_session(&transcript).unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(
+            turns[0].assistant_markdown,
+            "Full hydrated answer by step_index."
+        );
+        assert!(!turns[0].is_truncated);
+    }
+}

@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use uuid::Uuid;
 
+pub mod antigravity;
 pub mod claude;
+pub mod codex;
 
 #[derive(Debug, Error)]
 pub enum AdapterError {
