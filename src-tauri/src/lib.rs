@@ -15,9 +15,11 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
-use crate::commands::{AppState, OverlayState};
+use crate::commands::{
+    merge_sessions_cache, parse_session_summary, upsert_session_cache_entry, AppState, OverlayState,
+};
 use crate::macos::{MacOsDriver, NOTEFORK_BUNDLE_ID};
-use crate::models::{FrontmostApp, HarnessKind, OverlayContext};
+use crate::models::{FrontmostApp, HarnessKind, OverlayContext, SessionSummary};
 use crate::store::Store;
 use crate::watcher::{SessionIndexer, SessionWatcher, WatchRoots, WatcherEvent};
 
@@ -65,15 +67,14 @@ fn default_db_path(home: &PathBuf) -> PathBuf {
 }
 
 fn match_summoned_session_id(
-    frontmost: Option<&FrontmostApp>,
-    watch_roots: &WatchRoots,
+    effective_app: Option<&FrontmostApp>,
+    summaries: &[SessionSummary],
 ) -> Option<String> {
-    let summaries = SessionIndexer::scan_all(watch_roots);
     if summaries.is_empty() {
         return None;
     }
 
-    if let Some(app) = frontmost {
+    if let Some(app) = effective_app {
         let bid = app.bundle_id.to_ascii_lowercase();
         let name = app.name.to_ascii_lowercase();
         if bid.contains("antigravity") || name.contains("antigravity") {
@@ -94,6 +95,22 @@ fn match_summoned_session_id(
     }
 
     summaries.first().map(|s| s.id.clone())
+}
+
+fn resolve_summon_state(
+    overlay: &mut OverlayState,
+    frontmost: Option<FrontmostApp>,
+    cached_summaries: &[SessionSummary],
+) -> (Option<FrontmostApp>, Option<String>) {
+    if let Some(app_info) = frontmost.filter(|a| a.bundle_id != NOTEFORK_BUNDLE_ID) {
+        overlay.summoned_app = Some(app_info);
+    }
+    overlay.summoned_session_id =
+        match_summoned_session_id(overlay.summoned_app.as_ref(), cached_summaries);
+    (
+        overlay.summoned_app.clone(),
+        overlay.summoned_session_id.clone(),
+    )
 }
 
 fn resize_and_center_overlay(window: &tauri::WebviewWindow) {
@@ -129,23 +146,18 @@ fn toggle_overlay(app: &AppHandle) {
     }
 
     let frontmost = state.driver.frontmost_app();
-    let captured_app = frontmost.filter(|a| a.bundle_id != NOTEFORK_BUNDLE_ID);
-    let summoned_session_id =
-        match_summoned_session_id(captured_app.as_ref(), &state.watch_roots);
+    let cached_summaries = state
+        .sessions_cache
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
 
     let (summoned_app_out, summoned_session_out) = {
         let mut overlay = match state.overlay.lock() {
             Ok(guard) => guard,
             Err(_) => return,
         };
-        if let Some(app_info) = captured_app {
-            overlay.summoned_app = Some(app_info);
-        }
-        overlay.summoned_session_id = summoned_session_id;
-        (
-            overlay.summoned_app.clone(),
-            overlay.summoned_session_id.clone(),
-        )
+        resolve_summon_state(&mut overlay, frontmost, &cached_summaries)
     };
 
     resize_and_center_overlay(&window);
@@ -203,6 +215,7 @@ pub fn run() {
     let prefs = store.get_preferences().unwrap_or_default();
     let driver: Arc<dyn crate::macos::PlatformDriver> = Arc::new(MacOsDriver);
 
+    let sessions_cache = Arc::new(Mutex::new(Vec::new()));
     let app_state = AppState {
         store,
         watch_roots: watch_roots.clone(),
@@ -213,6 +226,7 @@ pub fn run() {
             summoned_session_id: None,
             current_hotkey: Some(prefs.hotkey.clone()),
         }),
+        sessions_cache: Arc::clone(&sessions_cache),
     };
 
     tauri::Builder::default()
@@ -256,13 +270,26 @@ pub fn run() {
                 }
             }
 
+            let init_roots = watch_roots.clone();
+            let init_cache = Arc::clone(&sessions_cache);
+            let _ = std::thread::Builder::new()
+                .name("notefork-initial-index".to_string())
+                .spawn(move || {
+                    let scanned = SessionIndexer::scan_all(&init_roots);
+                    merge_sessions_cache(&init_cache, scanned);
+                });
+
             let watcher_handle = handle.clone();
+            let watcher_cache = Arc::clone(&sessions_cache);
             let watcher = SessionWatcher::start(watch_roots.clone(), move |event| match event {
                 WatcherEvent::SessionUpdated {
                     harness,
                     session_id,
                     path,
                 } => {
+                    if let Some(summary) = parse_session_summary(harness, &path) {
+                        upsert_session_cache_entry(&watcher_cache, summary);
+                    }
                     let _ = watcher_handle.emit(
                         "session-updated",
                         SessionUpdatedEvent {
@@ -273,6 +300,9 @@ pub fn run() {
                     );
                 }
                 WatcherEvent::NewAntigravitySession { session_id, path } => {
+                    if let Some(summary) = parse_session_summary(HarnessKind::Antigravity, &path) {
+                        upsert_session_cache_entry(&watcher_cache, summary);
+                    }
                     let _ = watcher_handle.emit(
                         "pending-link-candidate",
                         PendingLinkCandidateEvent {
@@ -329,4 +359,71 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running NoteFork");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::macos::{ANTIGRAVITY_BUNDLE_ID, GHOSTTY_BUNDLE_ID};
+
+    fn summary(id: &str, harness: HarnessKind, updated_at: &str) -> SessionSummary {
+        SessionSummary {
+            id: id.to_string(),
+            harness,
+            title: id.to_string(),
+            cwd: "/tmp".to_string(),
+            file_path: format!("/tmp/{id}.jsonl"),
+            updated_at: updated_at.to_string(),
+            turn_count: 1,
+            last_context_tokens: None,
+            last_cache_read_tokens: None,
+            branch_parent_id: None,
+            branch_label: None,
+            worktree_path: None,
+        }
+    }
+
+    #[test]
+    fn resolve_summon_state_preserves_app_and_matches_its_harness() {
+        let cached = vec![
+            summary("ghostty-codex", HarnessKind::Codex, "2026-12-22T02:00:00Z"),
+            summary("agy-1", HarnessKind::Antigravity, "2026-12-22T01:00:00Z"),
+        ];
+
+        let mut overlay = OverlayState {
+            summoned_app: Some(FrontmostApp {
+                bundle_id: ANTIGRAVITY_BUNDLE_ID.to_string(),
+                pid: 100,
+                name: "Antigravity".to_string(),
+            }),
+            summoned_session_id: None,
+            current_hotkey: Some("Option+Space".to_string()),
+        };
+
+        // Frontmost is NoteFork itself: keep preserved Antigravity app and match its session.
+        let (app_out, sid_out) = resolve_summon_state(
+            &mut overlay,
+            Some(FrontmostApp {
+                bundle_id: NOTEFORK_BUNDLE_ID.to_string(),
+                pid: 200,
+                name: "NoteFork".to_string(),
+            }),
+            &cached,
+        );
+        assert_eq!(app_out.as_ref().map(|a| a.bundle_id.as_str()), Some(ANTIGRAVITY_BUNDLE_ID));
+        assert_eq!(sid_out.as_deref(), Some("agy-1"));
+
+        // Switching frontmost to Ghostty updates both app and matched session.
+        let (app_out2, sid_out2) = resolve_summon_state(
+            &mut overlay,
+            Some(FrontmostApp {
+                bundle_id: GHOSTTY_BUNDLE_ID.to_string(),
+                pid: 300,
+                name: "Ghostty".to_string(),
+            }),
+            &cached,
+        );
+        assert_eq!(app_out2.as_ref().map(|a| a.bundle_id.as_str()), Some(GHOSTTY_BUNDLE_ID));
+        assert_eq!(sid_out2.as_deref(), Some("ghostty-codex"));
+    }
 }

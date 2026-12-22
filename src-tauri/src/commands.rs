@@ -38,6 +38,71 @@ pub struct AppState {
     pub worktrees_root: PathBuf,
     pub driver: Arc<dyn PlatformDriver>,
     pub overlay: Mutex<OverlayState>,
+    pub sessions_cache: Arc<Mutex<Vec<SessionSummary>>>,
+}
+
+pub(crate) fn sort_summaries(summaries: &mut [SessionSummary]) {
+    summaries.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
+pub(crate) fn update_sessions_cache(
+    cache: &Mutex<Vec<SessionSummary>>,
+    mut summaries: Vec<SessionSummary>,
+) {
+    sort_summaries(&mut summaries);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = summaries;
+    }
+}
+
+pub(crate) fn upsert_session_cache_entry(
+    cache: &Mutex<Vec<SessionSummary>>,
+    summary: SessionSummary,
+) {
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(existing) = guard
+            .iter_mut()
+            .find(|s| s.id == summary.id && s.harness == summary.harness)
+        {
+            *existing = summary;
+        } else {
+            guard.push(summary);
+        }
+        sort_summaries(&mut guard);
+    }
+}
+
+pub(crate) fn merge_sessions_cache(
+    cache: &Mutex<Vec<SessionSummary>>,
+    scanned: Vec<SessionSummary>,
+) {
+    if let Ok(mut guard) = cache.lock() {
+        for incoming in scanned {
+            match guard
+                .iter_mut()
+                .find(|s| s.id == incoming.id && s.harness == incoming.harness)
+            {
+                Some(existing) if existing.updated_at >= incoming.updated_at => {}
+                Some(existing) => *existing = incoming,
+                None => guard.push(incoming),
+            }
+        }
+        sort_summaries(&mut guard);
+    }
+}
+
+pub(crate) fn parse_session_summary(harness: HarnessKind, path: &Path) -> Option<SessionSummary> {
+    match harness {
+        HarnessKind::Claude => claude::parse_claude_session(path).ok().map(|(s, _)| s),
+        HarnessKind::Codex => codex::parse_codex_session(path).ok().map(|(s, _)| s),
+        HarnessKind::Antigravity => antigravity::parse_antigravity_session(path)
+            .ok()
+            .map(|(s, _)| s),
+    }
 }
 
 pub(crate) fn hide_main_window(app: &AppHandle) {
@@ -352,11 +417,14 @@ pub(crate) fn execute_branch_session(
         .map_err(|e| e.to_string())?;
 
     // Always copy opening prompt to clipboard instead of injecting keystrokes into a booting TUI.
-    let opening_prompt_copied = if let Some(prompt) = opening_prompt {
-        driver.set_clipboard(prompt).map_err(|e| e.to_string())?;
-        true
+    // Degrade clipboard failures gracefully so a forked session/worktree is never left stranded.
+    let (opening_prompt_copied, clipboard_failed) = if let Some(prompt) = opening_prompt {
+        match driver.set_clipboard(prompt) {
+            Ok(()) => (true, false),
+            Err(_) => (false, true),
+        }
     } else {
-        false
+        (false, false)
     };
 
     on_before_switch();
@@ -366,6 +434,9 @@ pub(crate) fn execute_branch_session(
 
     let message = if opening_prompt_copied {
         "Branch launched in Ghostty. Opening prompt copied — press Cmd+V once the session loads."
+            .to_string()
+    } else if clipboard_failed {
+        "Branch launched in Ghostty, but failed to copy the opening prompt to clipboard."
             .to_string()
     } else {
         "Branch launched in Ghostty.".to_string()
@@ -445,6 +516,7 @@ pub(crate) fn execute_return_to_branch(
 #[tauri::command(rename_all = "snake_case")]
 pub fn list_sessions(state: State<'_, AppState>) -> Result<Vec<SessionSummary>, String> {
     let mut summaries = SessionIndexer::scan_all(&state.watch_roots);
+    update_sessions_cache(&state.sessions_cache, summaries.clone());
     enrich_summaries(&state.store, &mut summaries);
     Ok(summaries)
 }
@@ -798,6 +870,7 @@ mod tests {
     #[derive(Default)]
     struct StubDriverState {
         trusted: bool,
+        fail_clipboard: bool,
         clipboard: Vec<String>,
         activated: Vec<String>,
         pastes: Vec<bool>,
@@ -829,7 +902,14 @@ mod tests {
             self.state.lock().unwrap().trusted
         }
         fn set_clipboard(&self, text: &str) -> macos::Result<()> {
-            self.state.lock().unwrap().clipboard.push(text.to_string());
+            let mut st = self.state.lock().unwrap();
+            if st.fail_clipboard {
+                return Err(macos::MacOsError::CommandFailed {
+                    program: "pbcopy".to_string(),
+                    stderr: "simulated clipboard failure".to_string(),
+                });
+            }
+            st.clipboard.push(text.to_string());
             Ok(())
         }
         fn activate_app(&self, bundle_id: &str) -> macos::Result<()> {
@@ -1187,6 +1267,129 @@ mod tests {
         let st = driver.state.lock().unwrap();
         assert_eq!(st.cmd_n, 1);
         assert_eq!(st.pastes, vec![false]);
+    }
+
+    #[test]
+    fn branch_session_still_spawns_ghostty_when_opening_prompt_clipboard_fails() {
+        let dir = tempdir().unwrap();
+        let watch_roots = WatchRoots {
+            claude_projects: dir.path().join("claude"),
+            codex_sessions: dir.path().join("codex"),
+            antigravity_brain: dir.path().join("agy"),
+        };
+        let worktrees_root = dir.path().join("wt");
+        let store = Store::open_in_memory().unwrap();
+        let driver = StubDriver::new(true);
+        driver.state.lock().unwrap().fail_clipboard = true;
+
+        let claude_file = watch_roots.claude_projects.join("-tmp-r").join("orig.jsonl");
+        fs::create_dir_all(claude_file.parent().unwrap()).unwrap();
+        let lines = [
+            json!({
+                "type": "user",
+                "uuid": "u1",
+                "parentUuid": null,
+                "sessionId": "orig",
+                "cwd": "/tmp/r",
+                "timestamp": "2026-12-22T01:00:00Z",
+                "message": { "role": "user", "content": "hi" }
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "a1",
+                "parentUuid": "u1",
+                "sessionId": "orig",
+                "cwd": "/tmp/r",
+                "timestamp": "2026-12-22T01:00:05Z",
+                "message": { "role": "assistant", "content": [{ "type": "text", "text": "hello" }] }
+            }),
+        ];
+        fs::write(
+            &claude_file,
+            lines
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let launched = execute_branch_session(
+            &store,
+            &watch_roots,
+            &worktrees_root,
+            &driver,
+            BranchRequest {
+                harness: HarnessKind::Claude,
+                source_session_id: "orig".to_string(),
+                source_file_path: claude_file.to_string_lossy().into_owned(),
+                source_cwd: "/tmp/r".to_string(),
+                target_turn_id: "u1".to_string(),
+                target_turn_index: 1,
+                target_anchor_id: "a1".to_string(),
+                label: "pbcopy-fail".to_string(),
+                notes: "".to_string(),
+                excluded_turn_ids: Vec::new(),
+                selected_turn_ids: Vec::new(),
+                isolate_worktree: false,
+                worktree_base: None,
+                opening_prompt: Some("Explore option C".to_string()),
+                is_latest_turn: true,
+            },
+            || {},
+        )
+        .unwrap();
+
+        assert!(!launched.opening_prompt_copied);
+        assert!(launched.message.contains("failed to copy"));
+        assert!(launched.new_session_id.is_some());
+        assert_eq!(store.list_branch_edges().unwrap().len(), 1);
+        assert_eq!(driver.state.lock().unwrap().ghostty_spawns.len(), 1);
+    }
+
+    #[test]
+    fn sessions_cache_upsert_and_merge_keep_newest_first_without_clobbering() {
+        let make = |id: &str, harness: HarnessKind, updated_at: &str| SessionSummary {
+            id: id.to_string(),
+            harness,
+            title: format!("title-{updated_at}"),
+            cwd: "/tmp".to_string(),
+            file_path: format!("/tmp/{id}.jsonl"),
+            updated_at: updated_at.to_string(),
+            turn_count: 1,
+            last_context_tokens: None,
+            last_cache_read_tokens: None,
+            branch_parent_id: None,
+            branch_label: None,
+            worktree_path: None,
+        };
+
+        let cache = Mutex::new(Vec::new());
+        // Simulate watcher updating s1 before initial scan finishes.
+        upsert_session_cache_entry(&cache, make("s1", HarnessKind::Claude, "2026-12-22T03:00:00Z"));
+        merge_sessions_cache(
+            &cache,
+            vec![
+                make("s1", HarnessKind::Claude, "2026-12-22T01:00:00Z"),
+                make("s2", HarnessKind::Antigravity, "2026-12-22T02:00:00Z"),
+            ],
+        );
+
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.len(), 2);
+        assert_eq!(guard[0].id, "s1");
+        assert_eq!(guard[0].updated_at, "2026-12-22T03:00:00Z");
+        assert_eq!(guard[1].id, "s2");
+        drop(guard);
+
+        update_sessions_cache(
+            &cache,
+            vec![make("s3", HarnessKind::Codex, "2026-12-22T04:00:00Z")],
+        );
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.len(), 1);
+        assert_eq!(guard[0].id, "s3");
     }
 
     #[test]
