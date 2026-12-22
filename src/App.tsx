@@ -7,11 +7,15 @@ import {
   type ReactNode,
 } from "react";
 import { useI18n, normalizeLang } from "./i18n";
+import { BranchModal } from "./components/BranchModal";
 import { BranchTree } from "./components/BranchTree";
 import { DraftCommentsSidebar } from "./components/DraftCommentsSidebar";
 import { MarkdownReader } from "./components/MarkdownReader";
+import { PendingLinkBanner } from "./components/PendingLinkBanner";
+import { SettingsModal } from "./components/SettingsModal";
 import { TopBar, type HarnessFilter } from "./components/TopBar";
 import { TurnOutline } from "./components/TurnOutline";
+import { WorktreeManager } from "./components/WorktreeManager";
 import type { TextAnchor } from "./lib/anchorEngine";
 import {
   DEFAULT_FEEDBACK_TEMPLATE_EN,
@@ -130,10 +134,13 @@ export function App({
   const [commentPopoverOpen, setCommentPopoverOpen] = useState(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
 
-  // Task 9 modal/banner state slots
+  // Task 9 modal/banner state
   const [branchTargetTurn, setBranchTargetTurn] = useState<Turn | null>(null);
   const [worktreesOpen, setWorktreesOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [latestCandidateSessionId, setLatestCandidateSessionId] = useState<string | null>(
+    null,
+  );
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const selectedSessionRef = useRef<SessionSummary | null>(null);
@@ -359,11 +366,23 @@ export function App({
       }
       unlisteners.push(unlistenSummoned);
 
-      const unlistenCandidate = await tauriApi.onPendingLinkCandidate(async () => {
+      const unlistenCandidate = await tauriApi.onPendingLinkCandidate(async (event) => {
         if (!active) {
           return;
         }
-        await refreshPendingLinks();
+        setLatestCandidateSessionId(event.session_id);
+        try {
+          const [freshSessions, freshLinks] = await Promise.all([
+            tauriApi.listSessions(),
+            tauriApi.listPendingLinks(),
+          ]);
+          if (active) {
+            setSessions(freshSessions);
+            setPendingLinks(freshLinks);
+          }
+        } catch {
+          await refreshPendingLinks();
+        }
       });
       if (!active) {
         unlistenCandidate();
@@ -775,6 +794,32 @@ export function App({
     [setLang, showToast, t],
   );
 
+  const handlePendingLinkConfirmed = useCallback(
+    async (edge: BranchEdge, pending: PendingLink) => {
+      setLatestCandidateSessionId((prev) =>
+        prev === edge.child_session_id ? null : prev,
+      );
+      try {
+        const [freshSessions, freshEdges, freshLinks] = await Promise.all([
+          tauriApi.listSessions(),
+          tauriApi.listBranchEdges(),
+          tauriApi.listPendingLinks(),
+        ]);
+        setSessions(freshSessions);
+        setBranchEdges(freshEdges);
+        setPendingLinks(freshLinks);
+      } catch {
+        await refreshPendingLinks();
+      }
+      showToast(t("toast.branchLinked", { label: pending.label }));
+    },
+    [refreshPendingLinks, showToast, t],
+  );
+
+  const handlePendingLinkDismissed = useCallback(async () => {
+    await refreshPendingLinks();
+  }, [refreshPendingLinks]);
+
   return (
     <div className="nf-shell flex h-full w-full flex-col overflow-hidden rounded-xl border nf-border shadow-2xl">
       <TopBar
@@ -790,11 +835,24 @@ export function App({
         onHideOverlay={() => void tauriApi.hideOverlay()}
       />
 
-      {/* Pending Antigravity link banner slot (Task 9) */}
-      {pendingLinks.length > 0 && renderPendingLinksBanner?.({
-        pendingLinks,
-        onRefresh: refreshPendingLinks,
-      })}
+      {/* Pending Antigravity link banner */}
+      {pendingLinks.length > 0 &&
+        (renderPendingLinksBanner ? (
+          renderPendingLinksBanner({
+            pendingLinks,
+            onRefresh: refreshPendingLinks,
+          })
+        ) : (
+          <PendingLinkBanner
+            pendingLinks={pendingLinks}
+            sessions={sessions}
+            branchEdges={branchEdges}
+            candidateSessionId={latestCandidateSessionId}
+            onLinked={handlePendingLinkConfirmed}
+            onDismissed={handlePendingLinkDismissed}
+            onError={(err) => showToast(t("toast.error", { error: err }), "error")}
+          />
+        ))}
 
       {/* Three-column workbench */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -878,29 +936,60 @@ export function App({
         </div>
       )}
 
-      {/* Task 9 modal slots */}
+      {/* Task 9 modals */}
       {branchTargetTurn &&
         selectedSession &&
-        renderBranchModal?.({
-          targetTurn: branchTargetTurn,
-          session: selectedSession,
-          sessionDetail,
-          draftAnnotations,
-          onClose: () => setBranchTargetTurn(null),
-          onLaunched: handleBranchLaunched,
-        })}
+        (renderBranchModal ? (
+          renderBranchModal({
+            targetTurn: branchTargetTurn,
+            session: selectedSession,
+            sessionDetail,
+            draftAnnotations,
+            onClose: () => setBranchTargetTurn(null),
+            onLaunched: handleBranchLaunched,
+          })
+        ) : (
+          <BranchModal
+            targetTurn={branchTargetTurn}
+            session={selectedSession}
+            sessionDetail={sessionDetail}
+            draftAnnotations={draftAnnotations}
+            feedbackTemplate={
+              lang === "zh"
+                ? preferences.feedback_template_zh
+                : preferences.feedback_template_en
+            }
+            onClose={() => setBranchTargetTurn(null)}
+            onLaunched={handleBranchLaunched}
+          />
+        ))}
 
       {worktreesOpen &&
-        renderWorktreesModal?.({
-          onClose: () => setWorktreesOpen(false),
-        })}
+        (renderWorktreesModal ? (
+          renderWorktreesModal({
+            onClose: () => setWorktreesOpen(false),
+          })
+        ) : (
+          <WorktreeManager
+            onClose={() => setWorktreesOpen(false)}
+            onToast={showToast}
+          />
+        ))}
 
       {settingsOpen &&
-        renderSettingsModal?.({
-          preferences,
-          onSaved: handleSettingsSaved,
-          onClose: () => setSettingsOpen(false),
-        })}
+        (renderSettingsModal ? (
+          renderSettingsModal({
+            preferences,
+            onSaved: handleSettingsSaved,
+            onClose: () => setSettingsOpen(false),
+          })
+        ) : (
+          <SettingsModal
+            preferences={preferences}
+            onSaved={handleSettingsSaved}
+            onClose={() => setSettingsOpen(false)}
+          />
+        ))}
     </div>
   );
 }

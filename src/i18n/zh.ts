@@ -96,12 +96,15 @@ export const zh = {
 
   // Branch Modal
   "branchModal.title": "从第 {index} 轮创建分支",
+  "branchModal.defaultLabel": "从第 #{index} 轮分叉",
   "branchModal.label": "分支名称",
   "branchModal.labelPlaceholder": "例如 try-grpc（默认：从第 #{index} 轮分叉）",
   "branchModal.notes": "分支备注（可选）",
   "branchModal.notesPlaceholder": "记录这条分支要探索的方向或目标...",
   "branchModal.pruningTitle": "上下文裁剪（第 1–{index} 轮）",
   "branchModal.compactionLocked": "压缩边界之前的轮次已锁定，以确保 JSONL 结构合法",
+  "branchModal.lockedBadge": "已锁定",
+  "branchModal.targetTurnBadge": "目标轮次",
   "branchModal.cacheWarning":
     "裁剪中间轮次可精简上下文，但被裁剪轮次之后的 Prompt Cache 将重新计算。",
   "branchModal.handoffTurnsTitle": "选择要纳入 Antigravity 交接的轮次",
@@ -115,6 +118,8 @@ export const zh = {
   "branchModal.worktreeBaseCurrent": "当前工作区（HEAD + 未提交更改）",
   "branchModal.worktreeBaseCommit": "指定历史 Git 提交",
   "branchModal.worktreeCommitPlaceholder": "选择一个提交...",
+  "branchModal.noCommits": "未找到提交记录",
+  "branchModal.attachDrafts": "附加 {count} 条待发送批注",
   "branchModal.openingPrompt": "新分支首条提示词（可选）",
   "branchModal.openingPromptPlaceholder":
     "启动分支时会自动复制到剪贴板 — 加载完成后按 Cmd+V 粘贴。",
@@ -125,11 +130,14 @@ export const zh = {
   // Pending Link Banner
   "pendingLink.title": "检测到新的 Antigravity 会话",
   "pendingLink.message": "是否将新创建的 Antigravity 对话关联到分支“{label}”？",
+  "pendingLink.selectCandidate": "候选会话",
+  "pendingLink.noCandidate": "正在等待新的 Antigravity 对话出现...",
   "pendingLink.confirm": "确认关联",
   "pendingLink.dismiss": "忽略",
 
   // Worktree Manager
   "worktrees.title": "关联工作树",
+  "worktrees.loading": "正在加载工作树...",
   "worktrees.empty": "暂无由 NoteFork 创建的 git worktree。",
   "worktrees.dirty": "有未提交更改（{count} 项）",
   "worktrees.clean": "工作区干净",
@@ -140,6 +148,8 @@ export const zh = {
   "worktrees.openGhostty": "在 Ghostty 中打开",
   "worktrees.remove": "移除",
   "worktrees.forceRemove": "强制移除",
+  "worktrees.confirmForceRemove":
+    "该工作树有 {count} 项未提交更改，确定要强制移除吗？",
   "worktrees.close": "关闭",
 
   // Settings Modal
@@ -149,6 +159,7 @@ export const zh = {
   "settings.languageZh": "中文 (Chinese)",
   "settings.hotkey": "全局快捷键",
   "settings.hotkeyHint": "示例：Option+Space、Cmd+Shift+K",
+  "settings.hotkeyRequired": "全局快捷键不能为空。",
   "settings.autoEnter": "发送批注时默认自动按回车",
   "settings.hideDockIcon": "隐藏程序坞图标（仅保留菜单栏）",
   "settings.templateEn": "批注发送模板（英文）",

@@ -96,12 +96,15 @@ export const en = {
 
   // Branch Modal
   "branchModal.title": "Branch from Turn #{index}",
+  "branchModal.defaultLabel": "Branch from #{index}",
   "branchModal.label": "Branch label",
   "branchModal.labelPlaceholder": "e.g. try-grpc (default: Branch from #{index})",
   "branchModal.notes": "Branch notes (optional)",
   "branchModal.notesPlaceholder": "What hypothesis or goal is this branch exploring?",
   "branchModal.pruningTitle": "Context pruning (turns 1–{index})",
   "branchModal.compactionLocked": "Locked before compaction boundary to keep JSONL valid",
+  "branchModal.lockedBadge": "locked",
+  "branchModal.targetTurnBadge": "target",
   "branchModal.cacheWarning":
     "Pruning middle turns cleans context, but prompt cache after the pruned turn will recalculate.",
   "branchModal.handoffTurnsTitle": "Include turns in Antigravity handoff",
@@ -117,6 +120,8 @@ export const en = {
   "branchModal.worktreeBaseCurrent": "Current working tree (HEAD + uncommitted changes)",
   "branchModal.worktreeBaseCommit": "Recent Git commit",
   "branchModal.worktreeCommitPlaceholder": "Select a commit...",
+  "branchModal.noCommits": "No commits found",
+  "branchModal.attachDrafts": "Attach {count} draft comment(s)",
   "branchModal.openingPrompt": "Opening prompt (optional)",
   "branchModal.openingPromptPlaceholder":
     "Copied to clipboard when the branch opens — press Cmd+V to send.",
@@ -127,11 +132,14 @@ export const en = {
   // Pending Link Banner
   "pendingLink.title": "New Antigravity session detected",
   "pendingLink.message": "Link new Antigravity chat to branch \"{label}\"?",
+  "pendingLink.selectCandidate": "Candidate session",
+  "pendingLink.noCandidate": "Waiting for a new Antigravity chat to appear...",
   "pendingLink.confirm": "Link Branch",
   "pendingLink.dismiss": "Dismiss",
 
   // Worktree Manager
   "worktrees.title": "Companion Worktrees",
+  "worktrees.loading": "Loading worktrees...",
   "worktrees.empty": "No NoteFork-managed worktrees yet.",
   "worktrees.dirty": "Dirty ({count} changed)",
   "worktrees.clean": "Clean",
@@ -142,6 +150,8 @@ export const en = {
   "worktrees.openGhostty": "Open in Ghostty",
   "worktrees.remove": "Remove",
   "worktrees.forceRemove": "Force Remove",
+  "worktrees.confirmForceRemove":
+    "Worktree has {count} uncommitted change(s). Force remove anyway?",
   "worktrees.close": "Close",
 
   // Settings Modal
@@ -151,6 +161,7 @@ export const en = {
   "settings.languageZh": "中文 (Chinese)",
   "settings.hotkey": "Global hotkey",
   "settings.hotkeyHint": "Example: Option+Space, Cmd+Shift+K",
+  "settings.hotkeyRequired": "Global hotkey cannot be empty.",
   "settings.autoEnter": "Default Auto-press Enter on dispatch",
   "settings.hideDockIcon": "Hide Dock icon (menu bar only)",
   "settings.templateEn": "Feedback template (English)",

@@ -1,0 +1,274 @@
+import { useEffect, useState, type FormEvent } from "react";
+import { normalizeLang, useI18n } from "../i18n";
+import {
+  DEFAULT_FEEDBACK_TEMPLATE_EN,
+  DEFAULT_FEEDBACK_TEMPLATE_ZH,
+} from "../lib/feedbackFormatter";
+import { tauriApi } from "../lib/tauriApi";
+import type { UserPreferences } from "../types/domain";
+
+export interface SettingsModalProps {
+  preferences: UserPreferences;
+  onSaved: (next: UserPreferences) => void;
+  onClose: () => void;
+}
+
+export function SettingsModal({
+  preferences,
+  onSaved,
+  onClose,
+}: SettingsModalProps) {
+  const { t } = useI18n();
+  const [hotkey, setHotkey] = useState(preferences.hotkey);
+  const [language, setLanguage] = useState<"en" | "zh">(
+    normalizeLang(preferences.language),
+  );
+  const [autoEnter, setAutoEnter] = useState(Boolean(preferences.auto_enter));
+  const [hideDockIcon, setHideDockIcon] = useState(
+    Boolean(preferences.hide_dock_icon),
+  );
+  const [templateEn, setTemplateEn] = useState(preferences.feedback_template_en);
+  const [templateZh, setTemplateZh] = useState(preferences.feedback_template_zh);
+  const [isSaving, setIsSaving] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    setHotkey(preferences.hotkey);
+    setLanguage(normalizeLang(preferences.language));
+    setAutoEnter(Boolean(preferences.auto_enter));
+    setHideDockIcon(Boolean(preferences.hide_dock_icon));
+    setTemplateEn(preferences.feedback_template_en);
+    setTemplateZh(preferences.feedback_template_zh);
+    setErrorMsg(null);
+  }, [preferences]);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!isSaving) {
+          onClose();
+        }
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown, true);
+    return () => window.removeEventListener("keydown", handleKeyDown, true);
+  }, [isSaving, onClose]);
+
+  const handleResetTemplates = () => {
+    setTemplateEn(DEFAULT_FEEDBACK_TEMPLATE_EN);
+    setTemplateZh(DEFAULT_FEEDBACK_TEMPLATE_ZH);
+  };
+
+  const handleSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    const trimmedHotkey = hotkey.trim();
+    if (trimmedHotkey.length === 0) {
+      setErrorMsg(t("settings.hotkeyRequired"));
+      return;
+    }
+
+    setErrorMsg(null);
+    setIsSaving(true);
+    const nextPrefs: UserPreferences = {
+      ...preferences,
+      hotkey: trimmedHotkey,
+      language,
+      auto_enter: autoEnter,
+      hide_dock_icon: hideDockIcon,
+      feedback_template_en: templateEn,
+      feedback_template_zh: templateZh,
+    };
+
+    try {
+      await tauriApi.savePreferences(nextPrefs);
+      onSaved(nextPrefs);
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-40 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[2px]"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !isSaving) {
+          onClose();
+        }
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={t("settings.title")}
+        className="nf-shell flex max-h-[86vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border nf-border shadow-2xl"
+      >
+        {/* Header */}
+        <div className="flex shrink-0 items-center justify-between border-b nf-border px-4 py-3">
+          <h2 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">
+            {t("settings.title")}
+          </h2>
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={isSaving}
+            aria-label={t("common.close")}
+            className="rounded-md px-2 py-1 text-xs text-neutral-500 transition-colors hover:bg-black/[0.06] hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-white/[0.08] dark:hover:text-neutral-100"
+          >
+            ✕
+          </button>
+        </div>
+
+        <form onSubmit={(e) => void handleSubmit(e)} className="flex min-h-0 flex-1 flex-col">
+          <div className="nf-scroll min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-3.5 text-xs">
+            {/* Hotkey & Language */}
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label
+                  htmlFor="nf-settings-hotkey"
+                  className="mb-1 block font-medium text-neutral-700 dark:text-neutral-300"
+                >
+                  {t("settings.hotkey")}
+                </label>
+                <input
+                  id="nf-settings-hotkey"
+                  type="text"
+                  value={hotkey}
+                  onChange={(e) => setHotkey(e.target.value)}
+                  className="w-full rounded-lg border nf-border bg-white/80 px-3 py-1.5 font-mono text-xs outline-none focus:border-blue-500/60 dark:bg-neutral-800/80"
+                />
+                <p className="mt-1 text-[10.5px] text-neutral-500">
+                  {t("settings.hotkeyHint")}
+                </p>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="nf-settings-language"
+                  className="mb-1 block font-medium text-neutral-700 dark:text-neutral-300"
+                >
+                  {t("settings.language")}
+                </label>
+                <select
+                  id="nf-settings-language"
+                  value={language}
+                  onChange={(e) => setLanguage(normalizeLang(e.target.value))}
+                  className="w-full rounded-lg border nf-border bg-white/80 px-3 py-1.5 text-xs outline-none focus:border-blue-500/60 dark:bg-neutral-800/80"
+                >
+                  <option value="en">{t("settings.languageEn")}</option>
+                  <option value="zh">{t("settings.languageZh")}</option>
+                </select>
+              </div>
+            </div>
+
+            {/* Behavior toggles */}
+            <div className="space-y-2 rounded-xl border nf-border bg-white/50 p-3 dark:bg-neutral-900/40">
+              <label className="flex cursor-pointer items-center gap-2 select-none">
+                <input
+                  type="checkbox"
+                  checked={autoEnter}
+                  onChange={(e) => setAutoEnter(e.target.checked)}
+                  className="rounded border-neutral-300 text-blue-600"
+                />
+                <span className="font-medium text-neutral-800 dark:text-neutral-100">
+                  {t("settings.autoEnter")}
+                </span>
+              </label>
+
+              <label className="flex cursor-pointer items-center gap-2 select-none">
+                <input
+                  type="checkbox"
+                  checked={hideDockIcon}
+                  onChange={(e) => setHideDockIcon(e.target.checked)}
+                  className="rounded border-neutral-300 text-blue-600"
+                />
+                <span className="font-medium text-neutral-800 dark:text-neutral-100">
+                  {t("settings.hideDockIcon")}
+                </span>
+              </label>
+            </div>
+
+            {/* Templates */}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] text-neutral-500">
+                  {t("settings.templateHint")}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleResetTemplates}
+                  className="rounded-md border nf-border px-2 py-0.5 text-[11px] font-medium text-neutral-600 transition-colors hover:bg-black/[0.04] hover:text-neutral-900 dark:text-neutral-300 dark:hover:bg-white/[0.06]"
+                >
+                  {t("settings.resetTemplates")}
+                </button>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="nf-settings-template-en"
+                  className="mb-1 block font-medium text-neutral-700 dark:text-neutral-300"
+                >
+                  {t("settings.templateEn")}
+                </label>
+                <textarea
+                  id="nf-settings-template-en"
+                  rows={4}
+                  value={templateEn}
+                  onChange={(e) => setTemplateEn(e.target.value)}
+                  className="w-full resize-y rounded-lg border nf-border bg-white/80 px-3 py-1.5 font-mono text-[11.5px] outline-none focus:border-blue-500/60 dark:bg-neutral-800/80"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="nf-settings-template-zh"
+                  className="mb-1 block font-medium text-neutral-700 dark:text-neutral-300"
+                >
+                  {t("settings.templateZh")}
+                </label>
+                <textarea
+                  id="nf-settings-template-zh"
+                  rows={4}
+                  value={templateZh}
+                  onChange={(e) => setTemplateZh(e.target.value)}
+                  className="w-full resize-y rounded-lg border nf-border bg-white/80 px-3 py-1.5 font-mono text-[11.5px] outline-none focus:border-blue-500/60 dark:bg-neutral-800/80"
+                />
+              </div>
+            </div>
+
+            {errorMsg && (
+              <div
+                role="alert"
+                className="rounded-lg border border-red-400/50 bg-red-500/10 px-3 py-2 text-[11px] text-red-700 dark:text-red-300"
+              >
+                {errorMsg}
+              </div>
+            )}
+          </div>
+
+          {/* Footer */}
+          <div className="flex shrink-0 items-center justify-end gap-2 border-t nf-border px-4 py-3">
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={isSaving}
+              className="rounded-lg border nf-border px-3 py-1.5 text-xs font-medium text-neutral-700 transition-colors hover:bg-black/[0.04] disabled:opacity-50 dark:text-neutral-300 dark:hover:bg-white/[0.06]"
+            >
+              {t("settings.cancel")}
+            </button>
+            <button
+              type="submit"
+              disabled={isSaving}
+              className="rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              {isSaving ? t("settings.saving") : t("settings.save")}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
