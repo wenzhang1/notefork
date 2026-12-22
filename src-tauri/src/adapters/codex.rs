@@ -422,14 +422,19 @@ fn analyze_records(records: &[Value]) -> Analysis {
                 }
             }
             Some("turn_context") => {
-                if turn_completed || turns.is_empty() {
+                let payload_turn_id = rec
+                    .get("payload")
+                    .and_then(|p| p.get("turn_id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let starts_new_turn = turn_completed
+                    || turns.is_empty()
+                    || !pending_preamble.is_empty()
+                    || payload_turn_id
+                        .is_some_and(|tid| turns.last().is_some_and(|cur| cur.id != tid));
+                if starts_new_turn {
                     pending_preamble.push(idx);
-                    if let Some(tid) = rec
-                        .get("payload")
-                        .and_then(|p| p.get("turn_id"))
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
+                    if let Some(tid) = payload_turn_id {
                         pending_turn_id = Some(tid.to_string());
                     }
                 } else if let Some(current) = turns.last_mut() {
@@ -566,16 +571,14 @@ fn analyze_records(records: &[Value]) -> Analysis {
                     .and_then(Value::as_str);
                 match event_type {
                     Some("task_started") => {
-                        if turn_completed || turns.is_empty() {
-                            pending_preamble.push(idx);
-                            if let Some(tid) = rec
-                                .get("payload")
-                                .and_then(|p| p.get("turn_id"))
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
-                            {
-                                pending_turn_id = Some(tid.to_string());
-                            }
+                        pending_preamble.push(idx);
+                        if let Some(tid) = rec
+                            .get("payload")
+                            .and_then(|p| p.get("turn_id"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            pending_turn_id = Some(tid.to_string());
                         }
                     }
                     Some("task_complete") => {
@@ -1401,5 +1404,169 @@ mod tests {
         assert_eq!(turns.len(), 1);
         assert_eq!(turns[0].assistant_markdown, "Hi there");
         assert_eq!(turns[0].native_anchor_id, "line-3");
+    }
+
+    #[test]
+    fn unclosed_turn_does_not_absorb_next_turn_context_or_task_started() {
+        let dir = tempdir().unwrap();
+        let sessions_root = dir.path().join("sessions");
+        let source = sessions_root.join("2026/12/22/rollout-unclosed.jsonl");
+        let records = vec![
+            json!({
+                "timestamp": "2026-12-22T04:00:00Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": "unclosed-1",
+                    "session_id": "unclosed-1",
+                    "cwd": "/repo"
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-22T04:00:01Z",
+                "type": "event_msg",
+                "payload": { "type": "task_started", "turn_id": "t1" }
+            }),
+            json!({
+                "timestamp": "2026-12-22T04:00:02Z",
+                "type": "turn_context",
+                "payload": { "turn_id": "t1", "cwd": "/repo" }
+            }),
+            json!({
+                "timestamp": "2026-12-22T04:00:03Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "id": "u1",
+                    "content": [{ "type": "input_text", "text": "Interrupted turn 1" }]
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-22T04:00:04Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "id": "a1",
+                    "content": [{ "type": "output_text", "text": "Partial answer 1" }]
+                }
+            }),
+            // Turn 1 has no task_complete; Turn 2 starts directly.
+            json!({
+                "timestamp": "2026-12-22T04:01:00Z",
+                "type": "event_msg",
+                "payload": { "type": "task_started", "turn_id": "t2" }
+            }),
+            json!({
+                "timestamp": "2026-12-22T04:01:01Z",
+                "type": "turn_context",
+                "payload": { "turn_id": "t2", "cwd": "/repo" }
+            }),
+            json!({
+                "timestamp": "2026-12-22T04:01:02Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "id": "u2",
+                    "content": [{ "type": "input_text", "text": "Follow-up turn 2" }]
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-22T04:01:03Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "id": "a2",
+                    "content": [{ "type": "output_text", "text": "Answer 2" }]
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-22T04:01:04Z",
+                "type": "event_msg",
+                "payload": { "type": "task_complete", "turn_id": "t2" }
+            }),
+            json!({
+                "timestamp": "2026-12-22T04:02:00Z",
+                "type": "event_msg",
+                "payload": { "type": "task_started", "turn_id": "t3" }
+            }),
+            json!({
+                "timestamp": "2026-12-22T04:02:01Z",
+                "type": "turn_context",
+                "payload": { "turn_id": "t3", "cwd": "/repo" }
+            }),
+            json!({
+                "timestamp": "2026-12-22T04:02:02Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "id": "u3",
+                    "content": [{ "type": "input_text", "text": "Turn 3" }]
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-22T04:02:03Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "id": "a3",
+                    "content": [{ "type": "output_text", "text": "Answer 3" }]
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-22T04:02:04Z",
+                "type": "event_msg",
+                "payload": { "type": "task_complete", "turn_id": "t3" }
+            }),
+        ];
+        write_jsonl(&source, &records);
+
+        let (_summary, turns) = parse_codex_session(&source).unwrap();
+        assert_eq!(turns.len(), 3);
+        assert_eq!(turns[0].id, "t1");
+        assert_eq!(turns[0].native_anchor_id, "a1");
+        assert_eq!(turns[1].id, "t2");
+        assert_eq!(turns[1].native_anchor_id, "t2");
+        assert_eq!(turns[2].id, "t3");
+        assert_eq!(turns[2].native_anchor_id, "t3");
+
+        // Forking at unclosed Turn 1 must omit Turn 2 (and Turn 3) completely.
+        let forked_t1 = fork_codex_session(
+            &source,
+            &sessions_root,
+            &turns[0].native_anchor_id,
+            &[],
+            None,
+        )
+        .unwrap();
+        let raw_t1 = fs::read_to_string(&forked_t1.new_file_path).unwrap();
+        assert!(!raw_t1.contains("Follow-up turn 2"));
+        assert!(!raw_t1.contains("Answer 2"));
+        assert!(!raw_t1.contains("\"turn_id\":\"t2\""));
+        assert!(!raw_t1.contains("\"turn_id\":\"t3\""));
+        let (_s1, t1_turns) = parse_codex_session(&forked_t1.new_file_path).unwrap();
+        assert_eq!(t1_turns.len(), 1);
+        assert_eq!(t1_turns[0].user_text, "Interrupted turn 1");
+
+        // Pruning Turn 2 when forking at Turn 3 must also drop Turn 2's task_started/turn_context.
+        let forked_prune_t2 = fork_codex_session(
+            &source,
+            &sessions_root,
+            &turns[2].native_anchor_id,
+            &[turns[1].id.clone()],
+            None,
+        )
+        .unwrap();
+        let raw_prune = fs::read_to_string(&forked_prune_t2.new_file_path).unwrap();
+        assert!(!raw_prune.contains("\"turn_id\":\"t2\""));
+        assert!(!raw_prune.contains("Follow-up turn 2"));
+        let (_sp, prune_turns) = parse_codex_session(&forked_prune_t2.new_file_path).unwrap();
+        assert_eq!(prune_turns.len(), 2);
+        assert_eq!(prune_turns[0].user_text, "Interrupted turn 1");
+        assert_eq!(prune_turns[1].user_text, "Turn 3");
     }
 }
