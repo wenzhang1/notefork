@@ -1,14 +1,16 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
+import { App } from "./App";
+import { I18nProvider } from "./i18n";
 import "./index.css";
 
 const rootEl = document.getElementById("root");
 if (rootEl) {
   createRoot(rootEl).render(
     <StrictMode>
-      <div className="flex h-full items-center justify-center text-sm text-neutral-500">
-        NoteFork
-      </div>
+      <I18nProvider initialLang="en">
+        <App />
+      </I18nProvider>
     </StrictMode>,
   );
 }

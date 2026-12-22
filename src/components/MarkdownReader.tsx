@@ -1,0 +1,734 @@
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import rehypeHighlight from "rehype-highlight";
+import { useI18n } from "../i18n";
+import {
+  captureTextAnchor,
+  resolveAnchorRange,
+  type TextAnchor,
+} from "../lib/anchorEngine";
+import {
+  computeCachePercent,
+  formatTokens,
+  sortDraftAnnotations,
+  stableTextHash,
+  toSubscriptNumber,
+} from "../lib/formatters";
+import { CommentPopover } from "./CommentPopover";
+import type {
+  Annotation,
+  SessionSummary,
+  ToolCallSummary,
+  Turn,
+} from "../types/domain";
+
+export interface MarkdownReaderProps {
+  session: SessionSummary | null;
+  turns: Turn[];
+  annotations: Annotation[];
+  activeAnnotationId: string | null;
+  scrollRequestNonce?: number;
+  onCreateAnnotation: (anchor: TextAnchor, body: string) => void;
+  onSelectAnnotation: (annotationId: string) => void;
+  onOpenBranchModal: (turn: Turn) => void;
+  onPopoverOpenChange?: (open: boolean) => void;
+  scrollContainerRef?: RefObject<HTMLDivElement | null>;
+}
+
+interface PendingSelection {
+  anchor: TextAnchor;
+  position: { top: number; left: number };
+}
+
+type RenderGroup =
+  | { kind: "steps"; key: string; thinkings: string[]; toolCalls: ToolCallSummary[] }
+  | { kind: "text"; key: string; text: string; isIntermediate: boolean };
+
+function buildRenderGroups(turn: Turn): RenderGroup[] {
+  const groups: RenderGroup[] = [];
+  if (turn.assistant_blocks.length === 0) {
+    if (turn.thinking || turn.tool_calls.length > 0) {
+      groups.push({
+        kind: "steps",
+        key: `${turn.id}-legacy-steps`,
+        thinkings: turn.thinking ? [turn.thinking] : [],
+        toolCalls: turn.tool_calls,
+      });
+    }
+    if (turn.assistant_markdown.trim().length > 0) {
+      groups.push({
+        kind: "text",
+        key: `${turn.id}-legacy-text`,
+        text: turn.assistant_markdown,
+        isIntermediate: false,
+      });
+    }
+    return groups;
+  }
+
+  let currentSteps: { thinkings: string[]; toolCalls: ToolCallSummary[] } | null = null;
+  let stepIndex = 0;
+
+  const flushSteps = () => {
+    if (currentSteps && (currentSteps.thinkings.length > 0 || currentSteps.toolCalls.length > 0)) {
+      groups.push({
+        kind: "steps",
+        key: `${turn.id}-steps-${stepIndex}`,
+        thinkings: currentSteps.thinkings,
+        toolCalls: currentSteps.toolCalls,
+      });
+      stepIndex += 1;
+    }
+    currentSteps = null;
+  };
+
+  turn.assistant_blocks.forEach((block, idx) => {
+    if (block.kind === "thinking") {
+      if (!currentSteps) {
+        currentSteps = { thinkings: [], toolCalls: [] };
+      }
+      currentSteps.thinkings.push(block.text);
+    } else if (block.kind === "tool_call") {
+      if (!currentSteps) {
+        currentSteps = { thinkings: [], toolCalls: [] };
+      }
+      currentSteps.toolCalls.push(block.tool_call);
+    } else {
+      flushSteps();
+      groups.push({
+        kind: "text",
+        key: `${turn.id}-text-${idx}`,
+        text: block.text,
+        isIntermediate: block.is_intermediate,
+      });
+    }
+  });
+  flushSteps();
+
+  return groups;
+}
+
+function CodeBlock({ children }: { children?: ReactNode }) {
+  const { t } = useI18n();
+  const [copied, setCopied] = useState(false);
+  const preRef = useRef<HTMLPreElement | null>(null);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopy = async () => {
+    const codeText = preRef.current?.textContent ?? "";
+    try {
+      await navigator.clipboard?.writeText(codeText);
+    } catch {
+      // Ignore clipboard failures in restricted test environments.
+    }
+    setCopied(true);
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+    }
+    timerRef.current = window.setTimeout(() => setCopied(false), 1600);
+  };
+
+  return (
+    <div className="my-3 overflow-hidden rounded-lg border nf-border">
+      <div
+        className="flex items-center justify-end border-b nf-border px-2.5 py-1"
+        style={{ background: "var(--nf-code-header)" }}
+      >
+        <button
+          type="button"
+          onClick={handleCopy}
+          className="rounded px-1.5 py-0.5 text-[10.5px] font-medium text-neutral-600 transition-colors hover:bg-black/[0.06] dark:text-neutral-300 dark:hover:bg-white/[0.1]"
+        >
+          {copied ? t("reader.copied") : t("reader.copyCode")}
+        </button>
+      </div>
+      <pre ref={preRef}>{children}</pre>
+    </div>
+  );
+}
+
+const MarkdownContent = memo(function MarkdownContent({ text }: { text: string }) {
+  return (
+    <ReactMarkdown
+      remarkPlugins={[remarkGfm]}
+      rehypePlugins={[rehypeHighlight]}
+      components={{
+        pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
+      }}
+    >
+      {text}
+    </ReactMarkdown>
+  );
+});
+
+function clearHighlights(container: HTMLElement) {
+  const badges = container.querySelectorAll("sup[data-nf-badge]");
+  badges.forEach((badge) => badge.remove());
+
+  const marks = container.querySelectorAll("mark[data-nf-mark]");
+  marks.forEach((mark) => {
+    const parent = mark.parentNode;
+    if (!parent) {
+      return;
+    }
+    while (mark.firstChild) {
+      parent.insertBefore(mark.firstChild, mark);
+    }
+    parent.removeChild(mark);
+  });
+
+  container.normalize();
+}
+
+interface TextSegment {
+  node: Text;
+  start: number;
+  end: number;
+}
+
+function collectTextSegments(container: HTMLElement): TextSegment[] {
+  const doc = container.ownerDocument;
+  const walker = doc.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+  const segments: TextSegment[] = [];
+  let offset = 0;
+  let current = walker.nextNode();
+  while (current) {
+    const textNode = current as Text;
+    const len = textNode.data.length;
+    segments.push({ node: textNode, start: offset, end: offset + len });
+    offset += len;
+    current = walker.nextNode();
+  }
+  return segments;
+}
+
+function applyHighlightRange(
+  container: HTMLElement,
+  rangeStart: number,
+  rangeEnd: number,
+  annotationId: string,
+  displayNumber: number,
+  isActive: boolean,
+  onSelect: (annotationId: string) => void,
+): HTMLElement | null {
+  const segments = collectTextSegments(container);
+  const overlapping = segments.filter(
+    (seg) => seg.end > rangeStart && seg.start < rangeEnd,
+  );
+  if (overlapping.length === 0) {
+    return null;
+  }
+
+  let firstMark: HTMLElement | null = null;
+  let lastMark: HTMLElement | null = null;
+
+  // Wrap right-to-left so splitting later text nodes never shifts earlier offsets.
+  for (let i = overlapping.length - 1; i >= 0; i -= 1) {
+    const seg = overlapping[i];
+    const localStart = Math.max(0, rangeStart - seg.start);
+    const localEnd = Math.min(seg.node.data.length, rangeEnd - seg.start);
+    if (localStart >= localEnd) {
+      continue;
+    }
+
+    let targetNode = seg.node;
+    if (localEnd < targetNode.data.length) {
+      targetNode.splitText(localEnd);
+    }
+    if (localStart > 0) {
+      targetNode = targetNode.splitText(localStart);
+    }
+
+    const mark = container.ownerDocument.createElement("mark");
+    mark.setAttribute("data-nf-mark", annotationId);
+    mark.className = isActive
+      ? "nf-highlight nf-highlight-active"
+      : "nf-highlight";
+    mark.addEventListener("click", (e) => {
+      e.stopPropagation();
+      onSelect(annotationId);
+    });
+
+    targetNode.parentNode?.insertBefore(mark, targetNode);
+    mark.appendChild(targetNode);
+
+    if (!lastMark) {
+      lastMark = mark;
+    }
+    firstMark = mark;
+  }
+
+  if (lastMark) {
+    const badge = container.ownerDocument.createElement("sup");
+    badge.setAttribute("data-nf-badge", annotationId);
+    badge.className = "nf-highlight-badge";
+    badge.textContent = toSubscriptNumber(displayNumber);
+    badge.addEventListener("click", (e) => {
+      e.stopPropagation();
+      onSelect(annotationId);
+    });
+    lastMark.parentNode?.insertBefore(badge, lastMark.nextSibling);
+  }
+
+  return firstMark;
+}
+
+interface HighlightableProseBlockProps {
+  turnId: string;
+  text: string;
+  isIntermediate: boolean;
+  annotations: Annotation[];
+  annotationNumberById: Record<string, number>;
+  activeAnnotationId: string | null;
+  scrollRequestNonce: number;
+  onSelectAnnotation: (annotationId: string) => void;
+  onSelectionCapture: (container: HTMLElement, turnId: string) => void;
+}
+
+function HighlightableProseBlock({
+  turnId,
+  text,
+  isIntermediate,
+  annotations,
+  annotationNumberById,
+  activeAnnotationId,
+  scrollRequestNonce,
+  onSelectAnnotation,
+  onSelectionCapture,
+}: HighlightableProseBlockProps) {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const contentHash = useMemo(() => stableTextHash(text), [text]);
+  const lastScrolledKeyRef = useRef<string>("");
+
+  useLayoutEffect(() => {
+    const el = hostRef.current;
+    if (!el) {
+      return;
+    }
+
+    const fullText = el.textContent ?? "";
+    const resolved = annotations
+      .map((ann) => {
+        const match = resolveAnchorRange(fullText, ann);
+        if (!match) {
+          return null;
+        }
+        return { ann, start: match.start, end: match.end };
+      })
+      .filter(
+        (entry): entry is { ann: Annotation; start: number; end: number } =>
+          entry !== null,
+      )
+      // Apply descending so earlier offsets remain untouched across multiple marks.
+      .sort((a, b) => b.start - a.start);
+
+    // Avoid overlapping DOM splits corrupting adjacent ranges; keep higher-priority (earlier start) first.
+    const accepted: Array<{ ann: Annotation; start: number; end: number }> = [];
+    for (const candidate of resolved) {
+      const overlaps = accepted.some(
+        (item) => candidate.start < item.end && candidate.end > item.start,
+      );
+      if (!overlaps) {
+        accepted.push(candidate);
+      }
+    }
+
+    let activeMark: HTMLElement | null = null;
+    for (const item of accepted) {
+      const displayNum = annotationNumberById[item.ann.id] ?? 1;
+      const isActive = item.ann.id === activeAnnotationId;
+      const firstMark = applyHighlightRange(
+        el,
+        item.start,
+        item.end,
+        item.ann.id,
+        displayNum,
+        isActive,
+        onSelectAnnotation,
+      );
+      if (isActive && firstMark) {
+        activeMark = firstMark;
+      }
+    }
+
+    const scrollKey = `${activeAnnotationId ?? ""}:${scrollRequestNonce}`;
+    if (activeMark && activeAnnotationId && scrollKey !== lastScrolledKeyRef.current) {
+      lastScrolledKeyRef.current = scrollKey;
+      activeMark.scrollIntoView?.({ behavior: "smooth", block: "center" });
+    }
+
+    return () => {
+      clearHighlights(el);
+    };
+  }, [
+    annotations,
+    annotationNumberById,
+    activeAnnotationId,
+    scrollRequestNonce,
+    onSelectAnnotation,
+    contentHash,
+  ]);
+
+  return (
+    <div
+      key={contentHash}
+      ref={hostRef}
+      data-turn-prose={turnId}
+      onMouseUp={() => {
+        if (hostRef.current) {
+          onSelectionCapture(hostRef.current, turnId);
+        }
+      }}
+      className={
+        isIntermediate
+          ? "nf-prose my-2.5 border-l-2 nf-border pl-3.5 text-[13.5px] text-neutral-600 dark:text-neutral-300"
+          : "nf-prose"
+      }
+    >
+      <MarkdownContent text={text} />
+    </div>
+  );
+}
+
+interface CollapsedStepsPillProps {
+  thinkings: string[];
+  toolCalls: ToolCallSummary[];
+}
+
+function CollapsedStepsPill({ thinkings, toolCalls }: CollapsedStepsPillProps) {
+  const { t } = useI18n();
+  const [expanded, setExpanded] = useState(false);
+
+  const labelParts: string[] = [];
+  if (thinkings.length > 0) {
+    labelParts.push(t("reader.thinking"));
+  }
+  if (toolCalls.length === 1) {
+    labelParts.push(t("reader.toolCallSingle"));
+  } else if (toolCalls.length > 1) {
+    labelParts.push(t("reader.toolCalls", { count: toolCalls.length }));
+  }
+
+  return (
+    <div data-nf-ignore-anchor="true" className="my-2.5">
+      <button
+        type="button"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((prev) => !prev)}
+        className="inline-flex items-center gap-1.5 rounded-full border nf-border bg-black/[0.03] px-2.5 py-1 text-[11.5px] font-medium text-neutral-600 transition-colors hover:bg-black/[0.06] dark:bg-white/[0.05] dark:text-neutral-300 dark:hover:bg-white/[0.09]"
+      >
+        <span aria-hidden="true" className="text-[10px]">
+          {expanded ? "▾" : "▸"}
+        </span>
+        <span>{labelParts.join(" · ")}</span>
+      </button>
+
+      {expanded && (
+        <div className="mt-2 space-y-2 rounded-lg border nf-border bg-black/[0.02] p-2.5 text-xs dark:bg-white/[0.03]">
+          {thinkings.map((thought, idx) => (
+            <div key={`think-${idx}`} className="rounded-md bg-black/[0.03] p-2 dark:bg-white/[0.04]">
+              <div className="mb-1 text-[10.5px] font-semibold uppercase tracking-wide text-neutral-500">
+                {t("reader.thinking")}
+              </div>
+              <p className="whitespace-pre-wrap text-[12px] text-neutral-600 dark:text-neutral-300">
+                {thought}
+              </p>
+            </div>
+          ))}
+          {toolCalls.map((tc) => (
+            <div
+              key={tc.id}
+              className="rounded-md border nf-border bg-white/75 p-2 dark:bg-neutral-900/60"
+            >
+              <div className="flex items-center gap-2">
+                <span className="font-mono text-[11px] font-semibold text-neutral-800 dark:text-neutral-100">
+                  {tc.name}
+                </span>
+                {tc.is_error && (
+                  <span className="rounded bg-red-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-red-700 dark:text-red-300">
+                    {t("reader.toolError")}
+                  </span>
+                )}
+              </div>
+              {tc.input_summary && (
+                <div className="mt-1">
+                  <span className="mr-1.5 text-[10px] font-medium uppercase text-neutral-400">
+                    {t("reader.toolInput")}
+                  </span>
+                  <code className="break-all font-mono text-[11px] text-neutral-600 dark:text-neutral-300">
+                    {tc.input_summary}
+                  </code>
+                </div>
+              )}
+              {tc.output_summary && (
+                <div className="mt-1">
+                  <span className="mr-1.5 text-[10px] font-medium uppercase text-neutral-400">
+                    {t("reader.toolOutput")}
+                  </span>
+                  <code className="break-all font-mono text-[11px] text-neutral-500 dark:text-neutral-400">
+                    {tc.output_summary}
+                  </code>
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function MarkdownReader({
+  session,
+  turns,
+  annotations,
+  activeAnnotationId,
+  scrollRequestNonce = 0,
+  onCreateAnnotation,
+  onSelectAnnotation,
+  onOpenBranchModal,
+  onPopoverOpenChange,
+  scrollContainerRef,
+}: MarkdownReaderProps) {
+  const { t } = useI18n();
+  const [pendingSelection, setPendingSelection] = useState<PendingSelection | null>(
+    null,
+  );
+
+  useEffect(() => {
+    onPopoverOpenChange?.(pendingSelection !== null);
+  }, [pendingSelection, onPopoverOpenChange]);
+
+  useEffect(() => {
+    setPendingSelection(null);
+  }, [session?.id]);
+
+  const turnIndexById = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const turn of turns) {
+      map[turn.id] = turn.index;
+    }
+    return map;
+  }, [turns]);
+
+  const draftAnnotations = useMemo(
+    () =>
+      sortDraftAnnotations(
+        annotations.filter((ann) => ann.status === "draft"),
+        turnIndexById,
+      ),
+    [annotations, turnIndexById],
+  );
+
+  const annotationNumberById = useMemo(() => {
+    const map: Record<string, number> = {};
+    draftAnnotations.forEach((ann, idx) => {
+      map[ann.id] = idx + 1;
+    });
+    return map;
+  }, [draftAnnotations]);
+
+  const annotationsByTurn = useMemo(() => {
+    const map: Record<string, Annotation[]> = {};
+    for (const ann of draftAnnotations) {
+      const list = map[ann.turn_id] ?? [];
+      list.push(ann);
+      map[ann.turn_id] = list;
+    }
+    return map;
+  }, [draftAnnotations]);
+
+  const handleSelectionCapture = useCallback(
+    (container: HTMLElement, turnId: string) => {
+      const selection = window.getSelection();
+      if (!selection || selection.rangeCount === 0 || selection.isCollapsed) {
+        return;
+      }
+      const range = selection.getRangeAt(0);
+      const anchor = captureTextAnchor(container, range, turnId);
+      if (!anchor) {
+        return;
+      }
+      const rect = range.getBoundingClientRect();
+      setPendingSelection({
+        anchor,
+        position: {
+          top: rect.bottom > 0 ? rect.bottom + 8 : 120,
+          left: rect.left > 0 ? rect.left : 280,
+        },
+      });
+    },
+    [],
+  );
+
+  const handleSaveComment = useCallback(
+    (body: string) => {
+      if (!pendingSelection) {
+        return;
+      }
+      onCreateAnnotation(pendingSelection.anchor, body);
+      setPendingSelection(null);
+      window.getSelection()?.removeAllRanges();
+    },
+    [pendingSelection, onCreateAnnotation],
+  );
+
+  const handleCancelComment = useCallback(() => {
+    setPendingSelection(null);
+  }, []);
+
+  return (
+    <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
+      <div
+        ref={scrollContainerRef}
+        className="nf-scroll min-h-0 flex-1 overflow-y-auto px-7 py-6"
+      >
+        {!session ? (
+          <div className="flex h-full items-center justify-center text-sm text-neutral-500">
+            {t("reader.empty")}
+          </div>
+        ) : (
+          <div className="mx-auto max-w-[740px] space-y-8 pb-16">
+            {turns.map((turn) => {
+              const groups = buildRenderGroups(turn);
+              const turnAnnotations = annotationsByTurn[turn.id] ?? [];
+              const cachePct = computeCachePercent(
+                turn.last_context_tokens,
+                turn.last_cache_read_tokens,
+              );
+              const ctxBadge =
+                turn.last_context_tokens !== null
+                  ? cachePct !== null
+                    ? t("turn.ctxBadge", {
+                        ctx: formatTokens(turn.last_context_tokens),
+                        cache: cachePct,
+                      })
+                    : t("turn.ctxOnlyBadge", {
+                        ctx: formatTokens(turn.last_context_tokens),
+                      })
+                  : null;
+              const tooltip = t("turn.tokensTooltip", {
+                input: formatTokens(turn.last_context_tokens),
+                cache: formatTokens(turn.last_cache_read_tokens),
+                output: formatTokens(turn.total_output_tokens),
+              });
+
+              return (
+                <article
+                  key={turn.id}
+                  id={`turn-${turn.id}`}
+                  data-turn-id={turn.id}
+                  className="scroll-mt-5"
+                >
+                  {/* Turn metadata header */}
+                  <div className="mb-3 flex flex-wrap items-center gap-2 border-b nf-border pb-2">
+                    <span className="text-xs font-semibold text-neutral-800 dark:text-neutral-100">
+                      {t("reader.turnHeader", { index: turn.index })}
+                    </span>
+                    <span className="text-xs text-neutral-400">·</span>
+                    <span className="text-xs text-neutral-500 dark:text-neutral-400">
+                      {t("reader.assistantLabel")}
+                    </span>
+                    {ctxBadge && (
+                      <span
+                        title={tooltip}
+                        className="rounded-md bg-black/[0.045] px-1.5 py-0.5 text-[10.5px] font-medium text-neutral-600 dark:bg-white/[0.07] dark:text-neutral-300"
+                      >
+                        {ctxBadge}
+                      </span>
+                    )}
+                    {turn.is_before_compaction && (
+                      <span className="rounded-md bg-violet-500/12 px-1.5 py-0.5 text-[10.5px] font-medium text-violet-700 dark:text-violet-300">
+                        {t("turnOutline.compactionBadge")}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onOpenBranchModal(turn)}
+                      className="ml-auto rounded-md border nf-border px-2 py-0.5 text-[11px] font-medium text-neutral-600 transition-colors hover:bg-black/[0.04] hover:text-neutral-900 dark:text-neutral-300 dark:hover:bg-white/[0.07] dark:hover:text-neutral-50"
+                    >
+                      {t("reader.branchFromTurn", { index: turn.index })}
+                    </button>
+                  </div>
+
+                  {/* User prompt */}
+                  {turn.user_text.trim().length > 0 && (
+                    <div className="mb-4 rounded-xl bg-black/[0.03] px-4 py-2.5 dark:bg-white/[0.045]">
+                      <div className="mb-0.5 text-[10.5px] font-semibold uppercase tracking-wide text-neutral-500 dark:text-neutral-400">
+                        {t("reader.userLabel")}
+                      </div>
+                      <p className="whitespace-pre-wrap text-[13.5px] leading-relaxed text-neutral-800 dark:text-neutral-200">
+                        {turn.user_text}
+                      </p>
+                    </div>
+                  )}
+
+                  {turn.is_truncated && (
+                    <div className="mb-3 rounded-lg border border-amber-400/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+                      {t("reader.truncatedWarning")}
+                    </div>
+                  )}
+
+                  {/* Assistant content blocks */}
+                  <div className="space-y-1">
+                    {groups.map((group) =>
+                      group.kind === "steps" ? (
+                        <CollapsedStepsPill
+                          key={group.key}
+                          thinkings={group.thinkings}
+                          toolCalls={group.toolCalls}
+                        />
+                      ) : (
+                        <HighlightableProseBlock
+                          key={group.key}
+                          turnId={turn.id}
+                          text={group.text}
+                          isIntermediate={group.isIntermediate}
+                          annotations={turnAnnotations}
+                          annotationNumberById={annotationNumberById}
+                          activeAnnotationId={activeAnnotationId}
+                          scrollRequestNonce={scrollRequestNonce}
+                          onSelectAnnotation={onSelectAnnotation}
+                          onSelectionCapture={handleSelectionCapture}
+                        />
+                      ),
+                    )}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {pendingSelection && (
+        <CommentPopover
+          mode="add"
+          quote={pendingSelection.anchor.quote}
+          position={pendingSelection.position}
+          onSave={handleSaveComment}
+          onCancel={handleCancelComment}
+        />
+      )}
+    </main>
+  );
+}

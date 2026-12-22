@@ -1,0 +1,895 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { useI18n, normalizeLang } from "./i18n";
+import { BranchTree } from "./components/BranchTree";
+import { DraftCommentsSidebar } from "./components/DraftCommentsSidebar";
+import { MarkdownReader } from "./components/MarkdownReader";
+import { TopBar, type HarnessFilter } from "./components/TopBar";
+import { TurnOutline } from "./components/TurnOutline";
+import type { TextAnchor } from "./lib/anchorEngine";
+import {
+  DEFAULT_FEEDBACK_TEMPLATE_EN,
+  DEFAULT_FEEDBACK_TEMPLATE_ZH,
+  formatFeedbackPrompt,
+} from "./lib/feedbackFormatter";
+import { sortDraftAnnotations } from "./lib/formatters";
+import { tauriApi } from "./lib/tauriApi";
+import type {
+  Annotation,
+  BranchEdge,
+  BranchLaunchResult,
+  OverlayContext,
+  PendingLink,
+  SessionDetail,
+  SessionSummary,
+  Turn,
+  UserPreferences,
+} from "./types/domain";
+
+const DEFAULT_PREFERENCES: UserPreferences = {
+  language: "en",
+  hotkey: "Option+Space",
+  auto_enter: false,
+  feedback_template_en: DEFAULT_FEEDBACK_TEMPLATE_EN,
+  feedback_template_zh: DEFAULT_FEEDBACK_TEMPLATE_ZH,
+  hide_dock_icon: true,
+};
+
+interface ToastMessage {
+  id: number;
+  text: string;
+  tone: "info" | "error";
+}
+
+export interface AppProps {
+  onOpenBranchModal?: (turn: Turn, session: SessionSummary) => void;
+  onOpenWorktrees?: () => void;
+  onOpenSettings?: () => void;
+  renderPendingLinksBanner?: (props: {
+    pendingLinks: PendingLink[];
+    onRefresh: () => Promise<void>;
+  }) => ReactNode;
+  renderBranchModal?: (props: {
+    targetTurn: Turn;
+    session: SessionSummary;
+    sessionDetail: SessionDetail | null;
+    draftAnnotations: Annotation[];
+    onClose: () => void;
+    onLaunched: (result: BranchLaunchResult) => Promise<void>;
+  }) => ReactNode;
+  renderWorktreesModal?: (props: { onClose: () => void }) => ReactNode;
+  renderSettingsModal?: (props: {
+    preferences: UserPreferences;
+    onSaved: (next: UserPreferences) => void;
+    onClose: () => void;
+  }) => ReactNode;
+}
+
+function createAnnotationId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `ann-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function pickInitialSession(
+  sessions: SessionSummary[],
+  overlayContext: OverlayContext | null,
+): SessionSummary | null {
+  if (sessions.length === 0) {
+    return null;
+  }
+  if (overlayContext?.summoned_session_id) {
+    const matched = sessions.find(
+      (s) => s.id === overlayContext.summoned_session_id,
+    );
+    if (matched) {
+      return matched;
+    }
+  }
+  return sessions[0];
+}
+
+export function App({
+  onOpenBranchModal,
+  onOpenWorktrees,
+  onOpenSettings,
+  renderPendingLinksBanner,
+  renderBranchModal,
+  renderWorktreesModal,
+  renderSettingsModal,
+}: AppProps = {}) {
+  const { lang, setLang, t } = useI18n();
+
+  const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [branchEdges, setBranchEdges] = useState<BranchEdge[]>([]);
+  const [pendingLinks, setPendingLinks] = useState<PendingLink[]>([]);
+  const [harnessFilter, setHarnessFilter] = useState<HarnessFilter>("all");
+  const [selectedSession, setSelectedSession] = useState<SessionSummary | null>(null);
+  const [sessionDetail, setSessionDetail] = useState<SessionDetail | null>(null);
+  const [annotations, setAnnotations] = useState<Annotation[]>([]);
+  const [preferences, setPreferences] = useState<UserPreferences>(DEFAULT_PREFERENCES);
+  const [overlayContext, setOverlayContext] = useState<OverlayContext | null>(null);
+
+  const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
+  const [activeAnnotationId, setActiveAnnotationId] = useState<string | null>(null);
+  const [scrollRequestNonce, setScrollRequestNonce] = useState(0);
+  const [extraNote, setExtraNote] = useState("");
+  const [autoEnter, setAutoEnter] = useState(false);
+
+  const [mismatchPending, setMismatchPending] = useState(false);
+  const [accessibilityMissing, setAccessibilityMissing] = useState(false);
+  const [isSending, setIsSending] = useState(false);
+  const [returningSessionId, setReturningSessionId] = useState<string | null>(null);
+  const [commentPopoverOpen, setCommentPopoverOpen] = useState(false);
+  const [toast, setToast] = useState<ToastMessage | null>(null);
+
+  // Task 9 modal/banner state slots
+  const [branchTargetTurn, setBranchTargetTurn] = useState<Turn | null>(null);
+  const [worktreesOpen, setWorktreesOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const selectedSessionRef = useRef<SessionSummary | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const popoverOpenRef = useRef(false);
+  const tRef = useRef(t);
+
+  selectedSessionRef.current = selectedSession;
+  popoverOpenRef.current = commentPopoverOpen;
+  tRef.current = t;
+
+  const showToast = useCallback((text: string, tone: "info" | "error" = "info") => {
+    setToast({ id: Date.now(), text, tone });
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+    }, 4500);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  const refreshPendingLinks = useCallback(async () => {
+    try {
+      const links = await tauriApi.listPendingLinks();
+      setPendingLinks(links);
+    } catch {
+      // Non-fatal background refresh failure.
+    }
+  }, []);
+
+  const loadSessionDetail = useCallback(
+    async (session: SessionSummary, preserveScroll: boolean) => {
+      const savedScrollTop = preserveScroll
+        ? scrollContainerRef.current?.scrollTop ?? null
+        : null;
+      try {
+        const detail = await tauriApi.getSessionDetail(
+          session.harness,
+          session.file_path,
+        );
+        if (selectedSessionRef.current?.id !== session.id) {
+          return;
+        }
+        setSessionDetail(detail);
+        if (preserveScroll && savedScrollTop !== null) {
+          requestAnimationFrame(() => {
+            if (scrollContainerRef.current) {
+              scrollContainerRef.current.scrollTop = savedScrollTop;
+            }
+          });
+        } else if (detail.turns.length > 0) {
+          setActiveTurnId(detail.turns[0].id);
+        }
+      } catch (err) {
+        showToast(tRef.current("toast.error", { error: String(err) }), "error");
+      }
+    },
+    [showToast],
+  );
+
+  const loadSessionAnnotations = useCallback(async (sessionId: string) => {
+    try {
+      const list = await tauriApi.listAnnotations(sessionId, true);
+      if (selectedSessionRef.current?.id !== sessionId) {
+        return;
+      }
+      setAnnotations(list);
+    } catch {
+      // Keep current list on transient fetch errors.
+    }
+  }, []);
+
+  // Initial bootstrap load
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const [sessionsRes, edgesRes, linksRes, prefsRes, ctxRes] =
+        await Promise.allSettled([
+          tauriApi.listSessions(),
+          tauriApi.listBranchEdges(),
+          tauriApi.listPendingLinks(),
+          tauriApi.getPreferences(),
+          tauriApi.getOverlayContext(),
+        ]);
+
+      if (cancelled) {
+        return;
+      }
+
+      const loadedSessions =
+        sessionsRes.status === "fulfilled" && Array.isArray(sessionsRes.value)
+          ? sessionsRes.value
+          : [];
+      const loadedEdges =
+        edgesRes.status === "fulfilled" && Array.isArray(edgesRes.value)
+          ? edgesRes.value
+          : [];
+      const loadedLinks =
+        linksRes.status === "fulfilled" && Array.isArray(linksRes.value)
+          ? linksRes.value
+          : [];
+      const loadedPrefs =
+        prefsRes.status === "fulfilled" && prefsRes.value
+          ? prefsRes.value
+          : DEFAULT_PREFERENCES;
+      const loadedCtx =
+        ctxRes.status === "fulfilled" && ctxRes.value ? ctxRes.value : null;
+
+      setSessions(loadedSessions);
+      setBranchEdges(loadedEdges);
+      setPendingLinks(loadedLinks);
+      setPreferences(loadedPrefs);
+      setLang(normalizeLang(loadedPrefs.language));
+      setAutoEnter(Boolean(loadedPrefs.auto_enter));
+      setOverlayContext(loadedCtx);
+
+      const initial = pickInitialSession(loadedSessions, loadedCtx);
+      if (initial) {
+        setSelectedSession(initial);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [setLang]);
+
+  // Load detail + annotations whenever selectedSession id changes
+  const selectedSessionId = selectedSession?.id ?? null;
+  const selectedSessionRefForLoad = selectedSession;
+  useEffect(() => {
+    if (!selectedSessionRefForLoad) {
+      setSessionDetail(null);
+      setAnnotations([]);
+      return;
+    }
+    setMismatchPending(false);
+    setAccessibilityMissing(false);
+    setActiveAnnotationId(null);
+    void loadSessionDetail(selectedSessionRefForLoad, false);
+    void loadSessionAnnotations(selectedSessionRefForLoad.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedSessionId, loadSessionDetail, loadSessionAnnotations]);
+
+  // Live Tauri event subscriptions
+  useEffect(() => {
+    let active = true;
+    const unlisteners: Array<() => void> = [];
+
+    const register = async () => {
+      const unlistenUpdated = await tauriApi.onSessionUpdated(async (event) => {
+        if (!active) {
+          return;
+        }
+        try {
+          const [freshSessions, freshEdges] = await Promise.all([
+            tauriApi.listSessions(),
+            tauriApi.listBranchEdges(),
+          ]);
+          if (active) {
+            setSessions(freshSessions);
+            setBranchEdges(freshEdges);
+          }
+        } catch {
+          // Ignore transient refresh failures.
+        }
+
+        const current = selectedSessionRef.current;
+        if (
+          active &&
+          current &&
+          (current.id === event.session_id || current.file_path === event.path)
+        ) {
+          await loadSessionDetail(current, true);
+        }
+      });
+
+      const unlistenSummoned = await tauriApi.onOverlaySummoned(async (ctx) => {
+        if (!active) {
+          return;
+        }
+        setOverlayContext(ctx);
+        try {
+          const [freshSessions, freshEdges, freshLinks] = await Promise.all([
+            tauriApi.listSessions(),
+            tauriApi.listBranchEdges(),
+            tauriApi.listPendingLinks(),
+          ]);
+          if (!active) {
+            return;
+          }
+          setSessions(freshSessions);
+          setBranchEdges(freshEdges);
+          setPendingLinks(freshLinks);
+          if (ctx.summoned_session_id && !popoverOpenRef.current) {
+            const match = freshSessions.find(
+              (s) => s.id === ctx.summoned_session_id,
+            );
+            if (match) {
+              setSelectedSession(match);
+            }
+          }
+        } catch {
+          // Ignore transient refresh failures.
+        }
+      });
+
+      const unlistenCandidate = await tauriApi.onPendingLinkCandidate(async () => {
+        if (!active) {
+          return;
+        }
+        await refreshPendingLinks();
+      });
+
+      unlisteners.push(unlistenUpdated, unlistenSummoned, unlistenCandidate);
+    };
+
+    void register();
+
+    return () => {
+      active = false;
+      for (const unlisten of unlisteners) {
+        unlisten();
+      }
+    };
+  }, [loadSessionDetail, refreshPendingLinks]);
+
+  // Global Esc handling: close active popover/modal first, else hide overlay
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) {
+        return;
+      }
+      if (branchTargetTurn !== null) {
+        event.preventDefault();
+        setBranchTargetTurn(null);
+        return;
+      }
+      if (worktreesOpen) {
+        event.preventDefault();
+        setWorktreesOpen(false);
+        return;
+      }
+      if (settingsOpen) {
+        event.preventDefault();
+        setSettingsOpen(false);
+        return;
+      }
+      if (mismatchPending) {
+        event.preventDefault();
+        setMismatchPending(false);
+        return;
+      }
+      if (commentPopoverOpen) {
+        return;
+      }
+      event.preventDefault();
+      void tauriApi.hideOverlay();
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [
+    branchTargetTurn,
+    worktreesOpen,
+    settingsOpen,
+    mismatchPending,
+    commentPopoverOpen,
+  ]);
+
+  const filteredSessions = useMemo(() => {
+    if (harnessFilter === "all") {
+      return sessions;
+    }
+    return sessions.filter((s) => s.harness === harnessFilter);
+  }, [sessions, harnessFilter]);
+
+  const turns = sessionDetail?.turns ?? [];
+
+  const turnIndexById = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const turn of turns) {
+      map[turn.id] = turn.index;
+    }
+    return map;
+  }, [turns]);
+
+  const draftAnnotations = useMemo(
+    () =>
+      sortDraftAnnotations(
+        annotations.filter((ann) => ann.status === "draft"),
+        turnIndexById,
+      ),
+    [annotations, turnIndexById],
+  );
+
+  const sentCount = useMemo(
+    () => annotations.filter((ann) => ann.status === "sent").length,
+    [annotations],
+  );
+
+  const commentCountsByTurn = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const ann of draftAnnotations) {
+      counts[ann.turn_id] = (counts[ann.turn_id] ?? 0) + 1;
+    }
+    return counts;
+  }, [draftAnnotations]);
+
+  const handleToggleLang = useCallback(async () => {
+    const nextLang = lang === "en" ? "zh" : "en";
+    setLang(nextLang);
+    const nextPrefs: UserPreferences = {
+      ...preferences,
+      language: nextLang,
+    };
+    setPreferences(nextPrefs);
+    try {
+      await tauriApi.savePreferences(nextPrefs);
+    } catch (err) {
+      showToast(t("toast.error", { error: String(err) }), "error");
+    }
+  }, [lang, preferences, setLang, showToast, t]);
+
+  const handleSelectSession = useCallback((session: SessionSummary) => {
+    setSelectedSession(session);
+  }, []);
+
+  const handleSelectTurn = useCallback((turn: Turn) => {
+    setActiveTurnId(turn.id);
+    const el = document.getElementById(`turn-${turn.id}`);
+    el?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+  }, []);
+
+  const handleSelectAnnotation = useCallback(
+    (annotationId: string) => {
+      setActiveAnnotationId(annotationId);
+      setScrollRequestNonce((n) => n + 1);
+      const target = annotations.find((a) => a.id === annotationId);
+      if (target) {
+        setActiveTurnId(target.turn_id);
+      }
+    },
+    [annotations],
+  );
+
+  const handleLocateAnnotation = useCallback((annotation: Annotation) => {
+    setActiveTurnId(annotation.turn_id);
+    setActiveAnnotationId(annotation.id);
+    setScrollRequestNonce((n) => n + 1);
+  }, []);
+
+  const handleCreateAnnotation = useCallback(
+    async (anchor: TextAnchor, body: string) => {
+      const current = selectedSessionRef.current;
+      if (!current) {
+        return;
+      }
+      const ann: Annotation = {
+        id: createAnnotationId(),
+        session_id: current.id,
+        turn_id: anchor.turn_id,
+        quote: anchor.quote,
+        prefix: anchor.prefix,
+        suffix: anchor.suffix,
+        start_offset: anchor.start_offset,
+        end_offset: anchor.end_offset,
+        body,
+        status: "draft",
+        batch_id: null,
+        created_at: new Date().toISOString(),
+        sent_at: null,
+      };
+      setAnnotations((prev) => [...prev, ann]);
+      setActiveAnnotationId(ann.id);
+      try {
+        await tauriApi.saveAnnotation(ann);
+      } catch (err) {
+        setAnnotations((prev) => prev.filter((item) => item.id !== ann.id));
+        showToast(t("toast.error", { error: String(err) }), "error");
+      }
+    },
+    [showToast, t],
+  );
+
+  const handleUpdateAnnotation = useCallback(
+    async (ann: Annotation, newBody: string) => {
+      const updated: Annotation = { ...ann, body: newBody };
+      setAnnotations((prev) =>
+        prev.map((item) => (item.id === ann.id ? updated : item)),
+      );
+      try {
+        await tauriApi.saveAnnotation(updated);
+      } catch (err) {
+        setAnnotations((prev) =>
+          prev.map((item) => (item.id === ann.id ? ann : item)),
+        );
+        showToast(t("toast.error", { error: String(err) }), "error");
+      }
+    },
+    [showToast, t],
+  );
+
+  const handleDeleteAnnotation = useCallback(
+    async (annotationId: string) => {
+      const snapshot = annotations;
+      setAnnotations((prev) => prev.filter((item) => item.id !== annotationId));
+      if (activeAnnotationId === annotationId) {
+        setActiveAnnotationId(null);
+      }
+      try {
+        await tauriApi.deleteAnnotation(annotationId);
+      } catch (err) {
+        setAnnotations(snapshot);
+        showToast(t("toast.error", { error: String(err) }), "error");
+      }
+    },
+    [annotations, activeAnnotationId, showToast, t],
+  );
+
+  const buildFormattedFeedback = useCallback(() => {
+    const template =
+      lang === "zh"
+        ? preferences.feedback_template_zh
+        : preferences.feedback_template_en;
+    return formatFeedbackPrompt(
+      draftAnnotations,
+      turnIndexById,
+      extraNote,
+      template,
+      lang,
+    );
+  }, [lang, preferences, draftAnnotations, turnIndexById, extraNote]);
+
+  const handleCopyOnly = useCallback(async () => {
+    const formatted = buildFormattedFeedback();
+    try {
+      await navigator.clipboard?.writeText(formatted);
+    } catch {
+      // Ignore clipboard permission errors in non-browser/test environments.
+    }
+    setMismatchPending(false);
+    showToast(t("toast.feedbackCopied"));
+  }, [buildFormattedFeedback, showToast, t]);
+
+  const dispatchDrafts = useCallback(
+    async (forcePaste: boolean) => {
+      if (!selectedSession) {
+        return;
+      }
+      const summonedId = overlayContext?.summoned_session_id;
+      if (summonedId && selectedSession.id !== summonedId && !forcePaste) {
+        setMismatchPending(true);
+        return;
+      }
+
+      const formatted = buildFormattedFeedback();
+      const draftIds = draftAnnotations.map((ann) => ann.id);
+      setIsSending(true);
+      try {
+        const result = await tauriApi.dispatchFeedback(
+          selectedSession.id,
+          draftIds,
+          formatted,
+          autoEnter,
+          forcePaste,
+        );
+
+        if (result.status === "accessibility_missing") {
+          setMismatchPending(false);
+          setAccessibilityMissing(true);
+          return;
+        }
+        if (result.status === "session_mismatch") {
+          setMismatchPending(true);
+          return;
+        }
+        if (result.status === "copied_only") {
+          setMismatchPending(false);
+          showToast(t("toast.feedbackCopied"));
+          return;
+        }
+
+        // "sent": mark dispatched draft comments as sent and clear extra note
+        const sentSet = new Set(draftIds);
+        const now = new Date().toISOString();
+        setAnnotations((prev) =>
+          prev.map((item) =>
+            sentSet.has(item.id)
+              ? {
+                  ...item,
+                  status: "sent",
+                  batch_id: result.batch_id,
+                  sent_at: now,
+                }
+              : item,
+          ),
+        );
+        setExtraNote("");
+        setMismatchPending(false);
+        setAccessibilityMissing(false);
+        setActiveAnnotationId(null);
+        showToast(
+          t("toast.feedbackSent", {
+            app: result.target_app ?? overlayContext?.summoned_app?.name ?? "app",
+          }),
+        );
+      } catch (err) {
+        showToast(t("toast.error", { error: String(err) }), "error");
+      } finally {
+        setIsSending(false);
+      }
+    },
+    [
+      selectedSession,
+      overlayContext,
+      buildFormattedFeedback,
+      draftAnnotations,
+      autoEnter,
+      showToast,
+      t,
+    ],
+  );
+
+  const handleReturnToBranch = useCallback(
+    async (session: SessionSummary) => {
+      setReturningSessionId(session.id);
+      try {
+        const result = await tauriApi.returnToBranch(
+          session.harness,
+          session.id,
+          session.worktree_path ?? session.cwd,
+          session.title,
+        );
+        if (result.already_running) {
+          showToast(
+            result.message ||
+              t("toast.alreadyRunning", { app: result.activated_app }),
+          );
+        } else if (result.message) {
+          showToast(result.message);
+        }
+      } catch (err) {
+        showToast(t("toast.error", { error: String(err) }), "error");
+      } finally {
+        setReturningSessionId(null);
+      }
+    },
+    [showToast, t],
+  );
+
+  const handleOpenBranch = useCallback(
+    (turn: Turn) => {
+      if (!selectedSession) {
+        return;
+      }
+      setBranchTargetTurn(turn);
+      onOpenBranchModal?.(turn, selectedSession);
+    },
+    [selectedSession, onOpenBranchModal],
+  );
+
+  const handleOpenWorktrees = useCallback(() => {
+    setWorktreesOpen(true);
+    onOpenWorktrees?.();
+  }, [onOpenWorktrees]);
+
+  const handleOpenSettings = useCallback(() => {
+    setSettingsOpen(true);
+    onOpenSettings?.();
+  }, [onOpenSettings]);
+
+  const handleOpenAccessibilitySettings = useCallback(async () => {
+    try {
+      await tauriApi.openAccessibilitySettings();
+    } catch (err) {
+      showToast(t("toast.error", { error: String(err) }), "error");
+    }
+  }, [showToast, t]);
+
+  const handleBranchLaunched = useCallback(
+    async (result: BranchLaunchResult) => {
+      setBranchTargetTurn(null);
+      try {
+        const [freshSessions, freshEdges, freshLinks] = await Promise.all([
+          tauriApi.listSessions(),
+          tauriApi.listBranchEdges(),
+          tauriApi.listPendingLinks(),
+        ]);
+        setSessions(freshSessions);
+        setBranchEdges(freshEdges);
+        setPendingLinks(freshLinks);
+        if (result.new_session_id) {
+          const next = freshSessions.find((s) => s.id === result.new_session_id);
+          if (next) {
+            setSelectedSession(next);
+          }
+        }
+      } catch {
+        // Ignore refresh failures; toast still surfaces launch status.
+      }
+      if (result.opening_prompt_copied) {
+        showToast(t("toast.openingPromptCopied"));
+      } else {
+        showToast(result.message || t("toast.branchLaunched"));
+      }
+    },
+    [showToast, t],
+  );
+
+  const handleSettingsSaved = useCallback(
+    (next: UserPreferences) => {
+      setPreferences(next);
+      setLang(normalizeLang(next.language));
+      setAutoEnter(Boolean(next.auto_enter));
+      setSettingsOpen(false);
+      showToast(t("toast.settingsSaved"));
+    },
+    [setLang, showToast, t],
+  );
+
+  return (
+    <div className="nf-shell flex h-full w-full flex-col overflow-hidden rounded-xl border nf-border shadow-2xl">
+      <TopBar
+        harnessFilter={harnessFilter}
+        onHarnessFilterChange={setHarnessFilter}
+        sessions={filteredSessions}
+        selectedSession={selectedSession}
+        onSelectSession={handleSelectSession}
+        overlayContext={overlayContext}
+        onToggleLang={() => void handleToggleLang()}
+        onOpenWorktrees={handleOpenWorktrees}
+        onOpenSettings={handleOpenSettings}
+        onHideOverlay={() => void tauriApi.hideOverlay()}
+      />
+
+      {/* Pending Antigravity link banner slot (Task 9) */}
+      {pendingLinks.length > 0 && renderPendingLinksBanner?.({
+        pendingLinks,
+        onRefresh: refreshPendingLinks,
+      })}
+
+      {/* Three-column workbench */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        {/* Left column: Branch Tree + Turn Outline */}
+        <aside className="nf-sidebar flex w-[256px] shrink-0 flex-col overflow-hidden border-r nf-border">
+          <BranchTree
+            sessions={sessions}
+            branchEdges={branchEdges}
+            selectedSession={selectedSession}
+            onSelectSession={handleSelectSession}
+            onReturnToBranch={(session) => void handleReturnToBranch(session)}
+            returningSessionId={returningSessionId}
+          />
+          <TurnOutline
+            turns={turns}
+            activeTurnId={activeTurnId}
+            commentCountsByTurn={commentCountsByTurn}
+            onSelectTurn={handleSelectTurn}
+          />
+        </aside>
+
+        {/* Center column: Markdown Reader */}
+        <MarkdownReader
+          session={selectedSession}
+          turns={turns}
+          annotations={annotations}
+          activeAnnotationId={activeAnnotationId}
+          scrollRequestNonce={scrollRequestNonce}
+          onCreateAnnotation={(anchor, body) =>
+            void handleCreateAnnotation(anchor, body)
+          }
+          onSelectAnnotation={handleSelectAnnotation}
+          onOpenBranchModal={handleOpenBranch}
+          onPopoverOpenChange={setCommentPopoverOpen}
+          scrollContainerRef={scrollContainerRef}
+        />
+
+        {/* Right column: Draft Comments Sidebar */}
+        <DraftCommentsSidebar
+          annotations={draftAnnotations}
+          sentCount={sentCount}
+          turnIndexById={turnIndexById}
+          activeAnnotationId={activeAnnotationId}
+          extraNote={extraNote}
+          onExtraNoteChange={setExtraNote}
+          autoEnter={autoEnter}
+          onAutoEnterChange={setAutoEnter}
+          overlayContext={overlayContext}
+          selectedSession={selectedSession}
+          mismatchPending={mismatchPending}
+          accessibilityMissing={accessibilityMissing}
+          isSending={isSending}
+          onLocate={handleLocateAnnotation}
+          onUpdateAnnotation={(ann, body) =>
+            void handleUpdateAnnotation(ann, body)
+          }
+          onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}
+          onSend={() => void dispatchDrafts(false)}
+          onCopyOnly={() => void handleCopyOnly()}
+          onPasteAnyway={() => void dispatchDrafts(true)}
+          onCancelMismatch={() => setMismatchPending(false)}
+          onOpenAccessibilitySettings={() =>
+            void handleOpenAccessibilitySettings()
+          }
+          onDismissAccessibility={() => setAccessibilityMissing(false)}
+        />
+      </div>
+
+      {/* Toast notification */}
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed bottom-4 left-1/2 z-50 max-w-lg -translate-x-1/2 rounded-full border px-4 py-2 text-xs font-medium shadow-lg backdrop-blur-md ${
+            toast.tone === "error"
+              ? "border-red-400/50 bg-red-600/95 text-white"
+              : "nf-border bg-neutral-900/92 text-white dark:bg-neutral-100/95 dark:text-neutral-900"
+          }`}
+        >
+          {toast.text}
+        </div>
+      )}
+
+      {/* Task 9 modal slots */}
+      {branchTargetTurn &&
+        selectedSession &&
+        renderBranchModal?.({
+          targetTurn: branchTargetTurn,
+          session: selectedSession,
+          sessionDetail,
+          draftAnnotations,
+          onClose: () => setBranchTargetTurn(null),
+          onLaunched: handleBranchLaunched,
+        })}
+
+      {worktreesOpen &&
+        renderWorktreesModal?.({
+          onClose: () => setWorktreesOpen(false),
+        })}
+
+      {settingsOpen &&
+        renderSettingsModal?.({
+          preferences,
+          onSaved: handleSettingsSaved,
+          onClose: () => setSettingsOpen(false),
+        })}
+    </div>
+  );
+}
+
+export default App;
