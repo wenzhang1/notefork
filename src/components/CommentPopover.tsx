@@ -21,6 +21,8 @@ export function CommentPopover({
   const { t } = useI18n();
   const [body, setBody] = useState(initialBody);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const onCancelRef = useRef(onCancel);
+  onCancelRef.current = onCancel;
 
   useEffect(() => {
     setBody(initialBody);
@@ -28,6 +30,18 @@ export function CommentPopover({
 
   useEffect(() => {
     textareaRef.current?.focus();
+  }, []);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        onCancelRef.current();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown, true);
+    return () => window.removeEventListener("keydown", handleKeyDown, true);
   }, []);
 
   const handleSubmit = () => {
@@ -57,11 +71,7 @@ export function CommentPopover({
       className="z-50 w-80 rounded-xl border nf-border bg-white p-3 shadow-2xl dark:bg-neutral-900"
       onMouseUp={(e) => e.stopPropagation()}
       onKeyDown={(e) => {
-        if (e.key === "Escape") {
-          e.preventDefault();
-          e.stopPropagation();
-          onCancel();
-        } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+        if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
           e.preventDefault();
           e.stopPropagation();
           handleSubmit();

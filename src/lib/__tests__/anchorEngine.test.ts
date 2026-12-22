@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { captureTextAnchor, resolveAnchorRange } from "../anchorEngine";
+import {
+  captureTextAnchor,
+  getAnchorableTextContent,
+  resolveAnchorRange,
+} from "../anchorEngine";
 
 describe("anchorEngine", () => {
   it("disambiguates repeated identical substrings using prefix, suffix, and start_offset (Review Focus #2)", () => {
@@ -88,6 +92,31 @@ describe("anchorEngine", () => {
 
       const resolved = resolveAnchorRange(container.textContent ?? "", anchor!);
       expect(resolved).toEqual({ start: 27, end: 36 });
+    } finally {
+      container.remove();
+    }
+  });
+
+  it("excludes ignored UI chrome buttons and highlight badges from anchor offsets", () => {
+    const container = document.createElement("div");
+    container.innerHTML =
+      '<div data-nf-ignore-anchor="true"><button type="button">Copy</button></div>' +
+      '<p>Hello <mark>world</mark><sup class="nf-highlight-badge">₁</sup> again.</p>';
+    document.body.appendChild(container);
+
+    try {
+      expect(getAnchorableTextContent(container)).toBe("Hello world again.");
+      const targetText = container.querySelector("p")!.lastChild!; // " again."
+      const range = document.createRange();
+      range.setStart(targetText, 1);
+      range.setEnd(targetText, 6); // "again"
+
+      const anchor = captureTextAnchor(container, range, "turn-1");
+      expect(anchor).not.toBeNull();
+      expect(anchor!.quote).toBe("again");
+      expect(anchor!.start_offset).toBe(12);
+      expect(anchor!.end_offset).toBe(17);
+      expect(anchor!.prefix).toBe("Hello world ");
     } finally {
       container.remove();
     }

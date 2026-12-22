@@ -15,6 +15,8 @@ import rehypeHighlight from "rehype-highlight";
 import { useI18n } from "../i18n";
 import {
   captureTextAnchor,
+  getAnchorableTextContent,
+  isIgnoredAnchorNode,
   resolveAnchorRange,
   type TextAnchor,
 } from "../lib/anchorEngine";
@@ -150,11 +152,13 @@ function CodeBlock({ children }: { children?: ReactNode }) {
   return (
     <div className="my-3 overflow-hidden rounded-lg border nf-border">
       <div
+        data-nf-ignore-anchor="true"
         className="flex items-center justify-end border-b nf-border px-2.5 py-1"
         style={{ background: "var(--nf-code-header)" }}
       >
         <button
           type="button"
+          data-nf-ignore-anchor="true"
           onClick={handleCopy}
           className="rounded px-1.5 py-0.5 text-[10.5px] font-medium text-neutral-600 transition-colors hover:bg-black/[0.06] dark:text-neutral-300 dark:hover:bg-white/[0.1]"
         >
@@ -205,6 +209,43 @@ interface TextSegment {
   end: number;
 }
 
+const BLOCK_SEPARATOR = "\n";
+
+function getTurnProseLayout(
+  container: HTMLElement,
+  turnId: string,
+): { turnText: string; blockBase: number; blockEnd: number } {
+  const article = container.closest("[data-turn-id]");
+  const blocks = article
+    ? Array.from(article.querySelectorAll<HTMLElement>("[data-turn-prose]")).filter(
+        (node) => node.getAttribute("data-turn-prose") === turnId,
+      )
+    : [container];
+
+  let cursor = 0;
+  let blockBase = 0;
+  let blockEnd = 0;
+  const parts: string[] = [];
+
+  for (const block of blocks) {
+    const text = getAnchorableTextContent(block);
+    const start = cursor;
+    const end = start + text.length;
+    if (block === container) {
+      blockBase = start;
+      blockEnd = end;
+    }
+    parts.push(text);
+    cursor = end + BLOCK_SEPARATOR.length;
+  }
+
+  return {
+    turnText: parts.join(BLOCK_SEPARATOR),
+    blockBase,
+    blockEnd,
+  };
+}
+
 function collectTextSegments(container: HTMLElement): TextSegment[] {
   const doc = container.ownerDocument;
   const walker = doc.createTreeWalker(container, NodeFilter.SHOW_TEXT);
@@ -212,10 +253,12 @@ function collectTextSegments(container: HTMLElement): TextSegment[] {
   let offset = 0;
   let current = walker.nextNode();
   while (current) {
-    const textNode = current as Text;
-    const len = textNode.data.length;
-    segments.push({ node: textNode, start: offset, end: offset + len });
-    offset += len;
+    if (!isIgnoredAnchorNode(current, container)) {
+      const textNode = current as Text;
+      const len = textNode.data.length;
+      segments.push({ node: textNode, start: offset, end: offset + len });
+      offset += len;
+    }
     current = walker.nextNode();
   }
   return segments;
@@ -325,25 +368,28 @@ function HighlightableProseBlock({
       return;
     }
 
-    const fullText = el.textContent ?? "";
-    const resolved = annotations
+    const { turnText, blockBase, blockEnd } = getTurnProseLayout(el, turnId);
+    const sortedAsc = annotations
       .map((ann) => {
-        const match = resolveAnchorRange(fullText, ann);
-        if (!match) {
+        const match = resolveAnchorRange(turnText, ann);
+        if (!match || match.start < blockBase || match.end > blockEnd) {
           return null;
         }
-        return { ann, start: match.start, end: match.end };
+        return {
+          ann,
+          start: match.start - blockBase,
+          end: match.end - blockBase,
+        };
       })
       .filter(
         (entry): entry is { ann: Annotation; start: number; end: number } =>
           entry !== null,
       )
-      // Apply descending so earlier offsets remain untouched across multiple marks.
-      .sort((a, b) => b.start - a.start);
+      .sort((a, b) => a.start - b.start || a.end - b.end);
 
-    // Avoid overlapping DOM splits corrupting adjacent ranges; keep higher-priority (earlier start) first.
+    // Avoid overlapping DOM splits corrupting adjacent ranges; keep earlier-start range first.
     const accepted: Array<{ ann: Annotation; start: number; end: number }> = [];
-    for (const candidate of resolved) {
+    for (const candidate of sortedAsc) {
       const overlaps = accepted.some(
         (item) => candidate.start < item.end && candidate.end > item.start,
       );
@@ -351,6 +397,9 @@ function HighlightableProseBlock({
         accepted.push(candidate);
       }
     }
+
+    // Apply descending so earlier offsets remain untouched across multiple marks.
+    accepted.sort((a, b) => b.start - a.start);
 
     let activeMark: HTMLElement | null = null;
     for (const item of accepted) {
@@ -380,6 +429,7 @@ function HighlightableProseBlock({
       clearHighlights(el);
     };
   }, [
+    turnId,
     annotations,
     annotationNumberById,
     activeAnnotationId,
@@ -564,16 +614,25 @@ export function MarkdownReader({
         return;
       }
       const range = selection.getRangeAt(0);
-      const anchor = captureTextAnchor(container, range, turnId);
-      if (!anchor) {
+      const localAnchor = captureTextAnchor(container, range, turnId);
+      if (!localAnchor) {
         return;
       }
-      const rect = range.getBoundingClientRect();
+      const { blockBase } = getTurnProseLayout(container, turnId);
+      const anchor: TextAnchor = {
+        ...localAnchor,
+        start_offset: localAnchor.start_offset + blockBase,
+        end_offset: localAnchor.end_offset + blockBase,
+      };
+      const rect =
+        typeof range.getBoundingClientRect === "function"
+          ? range.getBoundingClientRect()
+          : null;
       setPendingSelection({
         anchor,
         position: {
-          top: rect.bottom > 0 ? rect.bottom + 8 : 120,
-          left: rect.left > 0 ? rect.left : 280,
+          top: rect && rect.bottom > 0 ? rect.bottom + 8 : 120,
+          left: rect && rect.left > 0 ? rect.left : 280,
         },
       });
     },

@@ -10,6 +10,43 @@ export interface TextAnchor {
 }
 
 const CONTEXT_WINDOW_CHARS = 32;
+const IGNORED_ANCHOR_SELECTOR =
+  '[data-nf-ignore-anchor="true"], button, .nf-highlight-badge';
+
+export function isIgnoredAnchorNode(
+  node: Node,
+  container: HTMLElement,
+): boolean {
+  let current: Node | null =
+    node.nodeType === Node.ELEMENT_NODE ? node : node.parentNode;
+  while (current && current !== container) {
+    if (
+      current.nodeType === Node.ELEMENT_NODE &&
+      (current as Element).matches(IGNORED_ANCHOR_SELECTOR)
+    ) {
+      return true;
+    }
+    current = current.parentNode;
+  }
+  return false;
+}
+
+export function getAnchorableTextContent(container: HTMLElement): string {
+  const doc = container.ownerDocument;
+  if (!doc) {
+    return "";
+  }
+  const walker = doc.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+  let text = "";
+  let current = walker.nextNode();
+  while (current) {
+    if (!isIgnoredAnchorNode(current, container)) {
+      text += current.textContent ?? "";
+    }
+    current = walker.nextNode();
+  }
+  return text;
+}
 
 function getOffsetWithinContainer(
   container: HTMLElement,
@@ -25,28 +62,52 @@ function getOffsetWithinContainer(
     return null;
   }
 
+  if (isIgnoredAnchorNode(targetNode, container)) {
+    return null;
+  }
+
   // Fast and exact path when the boundary node is a Text node inside container.
   if (targetNode.nodeType === Node.TEXT_NODE) {
     const walker = doc.createTreeWalker(container, NodeFilter.SHOW_TEXT);
     let offset = 0;
     let current = walker.nextNode();
     while (current) {
-      if (current === targetNode) {
-        const len = (current.textContent ?? "").length;
-        return offset + Math.max(0, Math.min(targetOffset, len));
+      if (!isIgnoredAnchorNode(current, container)) {
+        if (current === targetNode) {
+          const len = (current.textContent ?? "").length;
+          return offset + Math.max(0, Math.min(targetOffset, len));
+        }
+        offset += (current.textContent ?? "").length;
       }
-      offset += (current.textContent ?? "").length;
       current = walker.nextNode();
     }
     return null;
   }
 
-  // Element boundary fallback using Range.toString() length.
+  // Element boundary fallback skipping ignored UI chrome nodes.
   try {
     const preRange = doc.createRange();
     preRange.setStart(container, 0);
     preRange.setEnd(targetNode, targetOffset);
-    return preRange.toString().length;
+    const walker = doc.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+    let offset = 0;
+    let current = walker.nextNode();
+    while (current) {
+      if (!isIgnoredAnchorNode(current, container)) {
+        const len = (current.textContent ?? "").length;
+        if (len > 0) {
+          const startPos = preRange.comparePoint(current, 0);
+          const endPos = preRange.comparePoint(current, len);
+          if (startPos === 0 && endPos === 0) {
+            offset += len;
+          } else if (startPos > 0) {
+            break;
+          }
+        }
+      }
+      current = walker.nextNode();
+    }
+    return offset;
   } catch {
     return null;
   }
@@ -81,7 +142,7 @@ export function captureTextAnchor(
     return null;
   }
 
-  const fullText = container.textContent ?? "";
+  const fullText = getAnchorableTextContent(container);
   const quote = fullText.slice(startOffset, endOffset);
   if (quote.trim().length === 0) {
     return null;

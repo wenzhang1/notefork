@@ -1,3 +1,4 @@
+import { StrictMode } from "react";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -582,5 +583,247 @@ describe("Workbench UI", () => {
       expect(getDetailCallsAfter).toBeGreaterThan(getDetailCallsBefore);
     });
     expect(screen.getByText("Can we use stateless JWT instead?")).toBeInTheDocument();
+  });
+
+  it("cleans_up_deferred_event_listeners_under_strict_mode", async () => {
+    let resolveFirstMount!: (fn: () => void) => void;
+    const firstMountUnlisten = vi.fn();
+    const secondMountUnlistens: ReturnType<typeof vi.fn>[] = [];
+    let callCount = 0;
+
+    mockListen.mockImplementation(async (eventName: string, handler: ListenerHandler) => {
+      eventHandlers[eventName] = handler;
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise<() => void>((resolve) => {
+          resolveFirstMount = resolve;
+        });
+      }
+      const unlisten = vi.fn();
+      secondMountUnlistens.push(unlisten);
+      return unlisten;
+    });
+
+    const { unmount } = render(
+      <StrictMode>
+        <I18nProvider initialLang="en">
+          <App />
+        </I18nProvider>
+      </StrictMode>,
+    );
+
+    await waitFor(() => {
+      expect(secondMountUnlistens.length).toBeGreaterThanOrEqual(3);
+    });
+
+    // Resolve first mount's deferred listen() after StrictMode already ran its cleanup.
+    await act(async () => {
+      resolveFirstMount(firstMountUnlisten);
+    });
+
+    await waitFor(() => {
+      expect(firstMountUnlisten).toHaveBeenCalledTimes(1);
+    });
+    // Second mount's listeners stay active until unmount.
+    for (const fn of secondMountUnlistens) {
+      expect(fn).not.toHaveBeenCalled();
+    }
+
+    unmount();
+    for (const fn of secondMountUnlistens) {
+      expect(fn).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("keeps_earlier_start_highlight_when_ranges_overlap", async () => {
+    const earlierAnn: Annotation = {
+      ...draftAnnotation,
+      id: "ann-earlier",
+      quote: "use Redis sessions",
+      prefix: "First, we ",
+      suffix: " for revocation",
+      start_offset: 87,
+      end_offset: 105,
+    };
+    const laterOverlappingAnn: Annotation = {
+      ...draftAnnotation,
+      id: "ann-later",
+      quote: "Redis sessions for",
+      prefix: "First, we use ",
+      suffix: " revocation and",
+      start_offset: 91,
+      end_offset: 109,
+    };
+
+    setupMockBackend({
+      annotationsBySession: {
+        "sess-main": [laterOverlappingAnn, earlierAnn],
+        "sess-grpc": [],
+      },
+    });
+
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByText("Migration Plan", { selector: "h2" })).toBeInTheDocument();
+    });
+
+    await waitFor(() => {
+      const marks = document.querySelectorAll("mark.nf-highlight");
+      expect(marks).toHaveLength(1);
+      expect(marks[0]).toHaveAttribute("data-nf-mark", "ann-earlier");
+      expect(marks[0].textContent).toBe("use Redis sessions");
+    });
+  });
+
+  it("scopes_multi_block_annotations_with_turn_wide_offsets_without_duplicates", async () => {
+    const user = userEvent.setup();
+    const repeatedDetail: SessionDetail = {
+      summary: sessionMain,
+      is_git_repo: true,
+      git_repo_root: "/Users/dev/project",
+      turns: [
+        {
+          ...mainDetail.turns[0],
+          assistant_blocks: [
+            { kind: "text", text: "We could use Redis here.", is_intermediate: true },
+            { kind: "text", text: "We could use Redis here.", is_intermediate: false },
+          ],
+        },
+      ],
+    };
+    mockInvoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_session_detail") return repeatedDetail;
+      if (cmd === "list_sessions") return [sessionMain];
+      if (cmd === "list_annotations") return [];
+      if (cmd === "list_branch_edges") return [];
+      if (cmd === "list_pending_links") return [];
+      if (cmd === "get_preferences_cmd") return basePrefs;
+      if (cmd === "get_overlay_context") return defaultOverlayContext;
+      if (cmd === "save_annotation") return undefined;
+      void args;
+      return undefined;
+    });
+
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(document.querySelectorAll("[data-turn-prose='turn-1']")).toHaveLength(2);
+    });
+
+    const blocks = document.querySelectorAll("[data-turn-prose='turn-1']");
+    const secondBlock = blocks[1] as HTMLElement;
+    const textNode = secondBlock.querySelector("p")!.firstChild!;
+    const range = document.createRange();
+    range.setStart(textNode, 9);
+    range.setEnd(textNode, 18); // "use Redis"
+
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    fireEvent.mouseUp(secondBlock);
+
+    const dialog = await screen.findByRole("dialog", { name: "Add Comment" });
+    await user.type(within(dialog).getByRole("textbox"), "Comment on second block");
+    await user.click(within(dialog).getByRole("button", { name: /Save/ }));
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "save_annotation",
+        expect.objectContaining({
+          ann: expect.objectContaining({
+            quote: "use Redis",
+            // block 0 ("We could use Redis here." = 24 chars) + "\n" (1) + local start (9) = 34
+            start_offset: 34,
+            end_offset: 43,
+          }),
+        }),
+      );
+    });
+
+    // Only block 1 should carry the highlight and badge — zero duplicates in block 0.
+    expect(blocks[0].querySelectorAll("mark.nf-highlight")).toHaveLength(0);
+    expect(blocks[0].querySelectorAll("sup.nf-highlight-badge")).toHaveLength(0);
+    expect(blocks[1].querySelectorAll("mark.nf-highlight")).toHaveLength(1);
+    expect(blocks[1].querySelectorAll("sup.nf-highlight-badge")).toHaveLength(1);
+  });
+
+  it("ignores_codeblock_copy_button_text_and_closes_unfocused_popover_on_escape", async () => {
+    const user = userEvent.setup();
+    const codeDetail: SessionDetail = {
+      summary: sessionMain,
+      is_git_repo: true,
+      git_repo_root: "/Users/dev/project",
+      turns: [
+        {
+          ...mainDetail.turns[0],
+          assistant_blocks: [
+            {
+              kind: "text",
+              text: "```ts\nconst x = 1;\n```\n\nReview target phrase here.",
+              is_intermediate: false,
+            },
+          ],
+        },
+      ],
+    };
+    const codeAnn: Annotation = {
+      ...draftAnnotation,
+      id: "ann-after-code",
+      quote: "target phrase",
+      prefix: "Review ",
+      suffix: " here.",
+      start_offset: 20,
+      end_offset: 33,
+    };
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_session_detail") return codeDetail;
+      if (cmd === "list_sessions") return [sessionMain];
+      if (cmd === "list_annotations") return [codeAnn];
+      if (cmd === "list_branch_edges") return [];
+      if (cmd === "list_pending_links") return [];
+      if (cmd === "get_preferences_cmd") return basePrefs;
+      if (cmd === "get_overlay_context") return defaultOverlayContext;
+      return undefined;
+    });
+
+    renderWorkbench();
+
+    await waitFor(() => {
+      const mark = document.querySelector("mark.nf-highlight");
+      expect(mark?.textContent).toBe("target phrase");
+    });
+
+    // Click Copy so button text changes from "Copy" to "Copied" (different length).
+    await user.click(screen.getByRole("button", { name: "Copy" }));
+    expect(screen.getByRole("button", { name: "Copied" })).toBeInTheDocument();
+    expect(document.querySelector("mark.nf-highlight")?.textContent).toBe(
+      "target phrase",
+    );
+
+    // Open CommentPopover, blur focus away to document.body, press Escape.
+    const block = document.querySelector("[data-turn-prose='turn-1']") as HTMLElement;
+    const pText = Array.from(block.querySelectorAll("p")).find((p) =>
+      p.textContent?.includes("Review "),
+    )!.firstChild!;
+    const range = document.createRange();
+    range.setStart(pText, 0);
+    range.setEnd(pText, 6); // "Review"
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    fireEvent.mouseUp(block);
+
+    await screen.findByRole("dialog", { name: "Add Comment" });
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Add Comment" }),
+      ).not.toBeInTheDocument();
+    });
+    expect(mockInvoke).not.toHaveBeenCalledWith("hide_overlay_cmd", undefined);
   });
 });

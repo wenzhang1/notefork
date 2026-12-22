@@ -318,6 +318,11 @@ export function App({
           await loadSessionDetail(current, true);
         }
       });
+      if (!active) {
+        unlistenUpdated();
+        return;
+      }
+      unlisteners.push(unlistenUpdated);
 
       const unlistenSummoned = await tauriApi.onOverlaySummoned(async (ctx) => {
         if (!active) {
@@ -348,6 +353,11 @@ export function App({
           // Ignore transient refresh failures.
         }
       });
+      if (!active) {
+        unlistenSummoned();
+        return;
+      }
+      unlisteners.push(unlistenSummoned);
 
       const unlistenCandidate = await tauriApi.onPendingLinkCandidate(async () => {
         if (!active) {
@@ -355,8 +365,11 @@ export function App({
         }
         await refreshPendingLinks();
       });
-
-      unlisteners.push(unlistenUpdated, unlistenSummoned, unlistenCandidate);
+      if (!active) {
+        unlistenCandidate();
+        return;
+      }
+      unlisteners.push(unlistenCandidate);
     };
 
     void register();
