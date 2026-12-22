@@ -1,0 +1,870 @@
+use std::io::Write;
+use std::process::{Command, Stdio};
+#[cfg(target_os = "macos")]
+use std::thread;
+#[cfg(target_os = "macos")]
+use std::time::Duration;
+
+use thiserror::Error;
+
+pub use crate::models::{DispatchResult, DispatchStatus, FrontmostApp, HarnessKind};
+
+pub const GHOSTTY_BUNDLE_ID: &str = "com.mitchellh.ghostty";
+pub const ANTIGRAVITY_BUNDLE_ID: &str = "com.google.antigravity";
+pub const NOTEFORK_BUNDLE_ID: &str = "com.notefork.app";
+
+#[cfg(target_os = "macos")]
+const FOCUS_SETTLE_DELAY: Duration = Duration::from_millis(80);
+#[cfg(target_os = "macos")]
+const AUTO_ENTER_DEBOUNCE: Duration = Duration::from_millis(120);
+#[cfg(target_os = "macos")]
+const NEW_CHAT_SETTLE_DELAY: Duration = Duration::from_millis(220);
+
+#[derive(Debug, Error)]
+pub enum MacOsError {
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid session id: {0}")]
+    InvalidSessionId(String),
+    #[error("unsupported harness for shell resume: {0}")]
+    UnsupportedHarness(HarnessKind),
+    #[error("command failed ({program}): {stderr}")]
+    CommandFailed { program: String, stderr: String },
+    #[error("utf8 error: {0}")]
+    Utf8(#[from] std::string::FromUtf8Error),
+}
+
+pub type Result<T> = std::result::Result<T, MacOsError>;
+
+#[derive(Debug, Clone)]
+pub struct DispatchRequest {
+    pub viewed_session_id: String,
+    pub summoned_session_id: Option<String>,
+    pub summoned_app: Option<FrontmostApp>,
+    pub formatted_text: String,
+    pub auto_enter: bool,
+    pub force_paste: bool,
+}
+
+pub trait PlatformDriver: Send + Sync {
+    fn frontmost_app(&self) -> Option<FrontmostApp>;
+    fn is_accessibility_trusted(&self) -> bool;
+    fn set_clipboard(&self, text: &str) -> Result<()>;
+    fn activate_app(&self, bundle_id: &str) -> Result<()>;
+    fn send_paste(&self, auto_enter: bool) -> Result<()>;
+    fn send_cmd_n(&self) -> Result<()>;
+    fn list_running_cmdlines(&self) -> Result<Vec<String>>;
+    fn spawn_ghostty(&self, cwd: &str, command: &str) -> Result<()>;
+    fn open_accessibility_settings(&self) -> Result<()>;
+    fn reveal_in_finder(&self, path: &str) -> Result<()>;
+}
+
+pub struct MacOsDriver;
+
+#[cfg(target_os = "macos")]
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn AXIsProcessTrusted() -> bool;
+}
+
+#[cfg(target_os = "macos")]
+impl PlatformDriver for MacOsDriver {
+    fn frontmost_app(&self) -> Option<FrontmostApp> {
+        let script = r#"
+ObjC.import("AppKit");
+const app = $.NSWorkspace.sharedWorkspace.frontmostApplication;
+if (!app) {
+  "";
+} else {
+  const bid = app.bundleIdentifier ? ObjC.unwrap(app.bundleIdentifier) : "";
+  const pid = app.processIdentifier;
+  const name = app.localizedName ? ObjC.unwrap(app.localizedName) : "";
+  [bid, String(pid), name].join("\t");
+}
+"#;
+        let out = Command::new("osascript")
+            .args(["-l", "JavaScript", "-e", script])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8(out.stdout).ok()?;
+        parse_frontmost_output(&stdout)
+    }
+
+    fn is_accessibility_trusted(&self) -> bool {
+        unsafe { AXIsProcessTrusted() }
+    }
+
+    fn set_clipboard(&self, text: &str) -> Result<()> {
+        let mut child = Command::new("pbcopy")
+            .env("LC_CTYPE", "UTF-8")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes())?;
+        }
+        let out = child.wait_with_output()?;
+        if !out.status.success() {
+            return Err(MacOsError::CommandFailed {
+                program: "pbcopy".to_string(),
+                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn activate_app(&self, bundle_id: &str) -> Result<()> {
+        if bundle_id.trim().is_empty() {
+            return Err(MacOsError::CommandFailed {
+                program: "open".to_string(),
+                stderr: "empty bundle identifier".to_string(),
+            });
+        }
+        run_checked("open", &["-b", bundle_id])
+    }
+
+    fn send_paste(&self, auto_enter: bool) -> Result<()> {
+        thread::sleep(FOCUS_SETTLE_DELAY);
+        run_checked(
+            "osascript",
+            &[
+                "-e",
+                r#"tell application "System Events" to keystroke "v" using command down"#,
+            ],
+        )?;
+        if auto_enter {
+            thread::sleep(AUTO_ENTER_DEBOUNCE);
+            run_checked(
+                "osascript",
+                &[
+                    "-e",
+                    r#"tell application "System Events" to key code 36"#,
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn send_cmd_n(&self) -> Result<()> {
+        thread::sleep(FOCUS_SETTLE_DELAY);
+        run_checked(
+            "osascript",
+            &[
+                "-e",
+                r#"tell application "System Events" to keystroke "n" using command down"#,
+            ],
+        )?;
+        thread::sleep(NEW_CHAT_SETTLE_DELAY);
+        Ok(())
+    }
+
+    fn list_running_cmdlines(&self) -> Result<Vec<String>> {
+        let out = Command::new("ps")
+            .args(["-axww", "-o", "args="])
+            .output()?;
+        if !out.status.success() {
+            return Err(MacOsError::CommandFailed {
+                program: "ps".to_string(),
+                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            });
+        }
+        let stdout = String::from_utf8(out.stdout)?;
+        Ok(stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect())
+    }
+
+    fn spawn_ghostty(&self, cwd: &str, command: &str) -> Result<()> {
+        let args = build_ghostty_args(cwd, command);
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_checked("open", &arg_refs)
+    }
+
+    fn open_accessibility_settings(&self) -> Result<()> {
+        run_checked(
+            "open",
+            &["x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"],
+        )
+    }
+
+    fn reveal_in_finder(&self, path: &str) -> Result<()> {
+        run_checked("open", &["-R", path])
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl PlatformDriver for MacOsDriver {
+    fn frontmost_app(&self) -> Option<FrontmostApp> {
+        None
+    }
+
+    fn is_accessibility_trusted(&self) -> bool {
+        false
+    }
+
+    fn set_clipboard(&self, _text: &str) -> Result<()> {
+        Err(MacOsError::CommandFailed {
+            program: "pbcopy".to_string(),
+            stderr: "macOS only".to_string(),
+        })
+    }
+
+    fn activate_app(&self, _bundle_id: &str) -> Result<()> {
+        Err(MacOsError::CommandFailed {
+            program: "open".to_string(),
+            stderr: "macOS only".to_string(),
+        })
+    }
+
+    fn send_paste(&self, _auto_enter: bool) -> Result<()> {
+        Err(MacOsError::CommandFailed {
+            program: "osascript".to_string(),
+            stderr: "macOS only".to_string(),
+        })
+    }
+
+    fn send_cmd_n(&self) -> Result<()> {
+        Err(MacOsError::CommandFailed {
+            program: "osascript".to_string(),
+            stderr: "macOS only".to_string(),
+        })
+    }
+
+    fn list_running_cmdlines(&self) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    fn spawn_ghostty(&self, _cwd: &str, _command: &str) -> Result<()> {
+        Err(MacOsError::CommandFailed {
+            program: "open".to_string(),
+            stderr: "macOS only".to_string(),
+        })
+    }
+
+    fn open_accessibility_settings(&self) -> Result<()> {
+        Err(MacOsError::CommandFailed {
+            program: "open".to_string(),
+            stderr: "macOS only".to_string(),
+        })
+    }
+
+    fn reveal_in_finder(&self, _path: &str) -> Result<()> {
+        Err(MacOsError::CommandFailed {
+            program: "open".to_string(),
+            stderr: "macOS only".to_string(),
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_checked(program: &str, args: &[&str]) -> Result<()> {
+    let out = Command::new(program).args(args).output()?;
+    if !out.status.success() {
+        return Err(MacOsError::CommandFailed {
+            program: program.to_string(),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_frontmost_output(raw: &str) -> Option<FrontmostApp> {
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.splitn(3, '\t');
+    let bundle_id = parts.next()?.to_string();
+    let pid = parts.next()?.trim().parse::<i32>().ok()?;
+    let name = parts.next().unwrap_or_default().to_string();
+    if bundle_id.is_empty() && name.is_empty() {
+        return None;
+    }
+    Some(FrontmostApp {
+        bundle_id,
+        pid,
+        name,
+    })
+}
+
+pub fn posix_shell_quote(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 2);
+    out.push('\'');
+    for ch in input.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+pub fn build_shell_resume_command(harness: HarnessKind, session_id: &str) -> Result<String> {
+    if session_id.is_empty() || session_id.chars().any(char::is_control) {
+        return Err(MacOsError::InvalidSessionId(session_id.to_string()));
+    }
+    let quoted_id = posix_shell_quote(session_id);
+    match harness {
+        HarnessKind::Claude => Ok(format!("claude --resume {quoted_id}")),
+        HarnessKind::Codex => Ok(format!("codex resume {quoted_id}")),
+        HarnessKind::Antigravity => Err(MacOsError::UnsupportedHarness(harness)),
+    }
+}
+
+pub fn build_ghostty_args(cwd: &str, command: &str) -> Vec<String> {
+    let trimmed_cmd = command.trim();
+    let mut args = vec![
+        "-na".to_string(),
+        "Ghostty.app".to_string(),
+        "--args".to_string(),
+    ];
+
+    let shell_script = if cwd.is_empty() {
+        if trimmed_cmd.is_empty() {
+            "exec /bin/zsh".to_string()
+        } else {
+            format!("{trimmed_cmd}; exec /bin/zsh")
+        }
+    } else {
+        args.push(format!("--working-directory={cwd}"));
+        let quoted_cwd = posix_shell_quote(cwd);
+        if trimmed_cmd.is_empty() {
+            format!("cd {quoted_cwd}; exec /bin/zsh")
+        } else {
+            format!("cd {quoted_cwd} && {trimmed_cmd}; exec /bin/zsh")
+        }
+    };
+
+    args.push("-e".to_string());
+    args.push("/bin/zsh".to_string());
+    args.push("-ic".to_string());
+    args.push(shell_script);
+    args
+}
+
+pub fn is_session_running(
+    cmdlines: &[String],
+    harness: HarnessKind,
+    session_id: &str,
+) -> bool {
+    if session_id.is_empty() || harness == HarnessKind::Antigravity {
+        return false;
+    }
+
+    cmdlines
+        .iter()
+        .any(|line| cmdline_matches_session(line, harness, session_id))
+}
+
+fn cmdline_matches_session(line: &str, harness: HarnessKind, session_id: &str) -> bool {
+    let tokens = tokenize_cmdline(line);
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+    let bin = basename(first);
+
+    match harness {
+        HarnessKind::Claude => {
+            let is_claude_bin = bin == "claude"
+                || (matches!(bin, "node" | "bun")
+                    && tokens
+                        .get(1)
+                        .is_some_and(|arg| arg.contains("claude-code") || basename(arg) == "claude" || basename(arg) == "claude.js"));
+            if !is_claude_bin {
+                return false;
+            }
+            let resume_eq = format!("--resume={session_id}");
+            let session_eq = format!("--session-id={session_id}");
+            tokens[1..]
+                .windows(2)
+                .any(|w| matches!(w[0].as_str(), "--resume" | "-r" | "--session-id") && w[1] == session_id)
+                || tokens[1..].iter().any(|tok| tok == &resume_eq || tok == &session_eq)
+        }
+        HarnessKind::Codex => {
+            let is_codex_bin = bin == "codex"
+                || (matches!(bin, "node" | "bun")
+                    && tokens.get(1).is_some_and(|arg| arg.contains("codex")));
+            if !is_codex_bin {
+                return false;
+            }
+            let resume_eq = format!("--resume={session_id}");
+            tokens[1..]
+                .windows(2)
+                .any(|w| matches!(w[0].as_str(), "resume" | "--resume") && w[1] == session_id)
+                || tokens[1..].iter().any(|tok| tok == &resume_eq)
+        }
+        HarnessKind::Antigravity => false,
+    }
+}
+
+fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn tokenize_cmdline(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut has_token = false;
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' if !in_single => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                    has_token = true;
+                }
+            }
+            '\'' if !in_double => {
+                in_single = !in_single;
+                has_token = true;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                has_token = true;
+            }
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if has_token {
+                    tokens.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                has_token = true;
+            }
+        }
+    }
+
+    if has_token {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+pub fn is_session_mismatch(
+    viewed_session_id: &str,
+    summoned_session_id: Option<&str>,
+    force_paste: bool,
+) -> bool {
+    if force_paste {
+        return false;
+    }
+    matches!(summoned_session_id, Some(summoned) if summoned != viewed_session_id)
+}
+
+pub fn dispatch_feedback(driver: &dyn PlatformDriver, req: DispatchRequest) -> DispatchResult {
+    if is_session_mismatch(
+        &req.viewed_session_id,
+        req.summoned_session_id.as_deref(),
+        req.force_paste,
+    ) {
+        let target_app = req.summoned_app.map(|a| a.name);
+        return DispatchResult {
+            status: DispatchStatus::SessionMismatch,
+            message: "Viewing a different session than the one active when NoteFork was summoned."
+                .to_string(),
+            target_app,
+            copied_to_clipboard: false,
+            batch_id: None,
+        };
+    }
+
+    if !driver.is_accessibility_trusted() {
+        let copied = driver.set_clipboard(&req.formatted_text).is_ok();
+        let target_app = req.summoned_app.as_ref().map(|a| a.name.clone());
+        if let Some(ref app) = req.summoned_app {
+            let _ = driver.activate_app(&app.bundle_id);
+        }
+        return DispatchResult {
+            status: DispatchStatus::AccessibilityMissing,
+            message:
+                "macOS Accessibility permission is required for auto-paste. Feedback was copied to clipboard."
+                    .to_string(),
+            target_app,
+            copied_to_clipboard: copied,
+            batch_id: None,
+        };
+    }
+
+    if let Err(err) = driver.set_clipboard(&req.formatted_text) {
+        return DispatchResult {
+            status: DispatchStatus::CopiedOnly,
+            message: format!("Failed to copy feedback to clipboard: {err}"),
+            target_app: req.summoned_app.map(|a| a.name),
+            copied_to_clipboard: false,
+            batch_id: None,
+        };
+    }
+
+    let Some(app) = req.summoned_app else {
+        return DispatchResult {
+            status: DispatchStatus::CopiedOnly,
+            message: "Feedback copied to clipboard (no target app captured).".to_string(),
+            target_app: None,
+            copied_to_clipboard: true,
+            batch_id: None,
+        };
+    };
+
+    if let Err(err) = driver.activate_app(&app.bundle_id) {
+        return DispatchResult {
+            status: DispatchStatus::CopiedOnly,
+            message: format!(
+                "Feedback copied to clipboard, but failed to activate {}: {err}",
+                app.name
+            ),
+            target_app: Some(app.name),
+            copied_to_clipboard: true,
+            batch_id: None,
+        };
+    }
+
+    if let Err(err) = driver.send_paste(req.auto_enter) {
+        return DispatchResult {
+            status: DispatchStatus::CopiedOnly,
+            message: format!(
+                "Feedback copied to clipboard, but failed to paste into {}: {err}",
+                app.name
+            ),
+            target_app: Some(app.name),
+            copied_to_clipboard: true,
+            batch_id: None,
+        };
+    }
+
+    DispatchResult {
+        status: DispatchStatus::Sent,
+        message: if req.auto_enter {
+            format!("Sent feedback to {} and pressed Enter.", app.name)
+        } else {
+            format!("Pasted feedback into {}.", app.name)
+        },
+        target_app: Some(app.name),
+        copied_to_clipboard: true,
+        batch_id: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+    use std::sync::Mutex;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct MockState {
+        frontmost: Option<FrontmostApp>,
+        trusted: bool,
+        clipboard_writes: Vec<String>,
+        activated_apps: Vec<String>,
+        paste_calls: Vec<bool>,
+        cmd_n_calls: usize,
+        running_cmdlines: Vec<String>,
+        spawned_ghostty: Vec<(String, String)>,
+        opened_accessibility_settings: usize,
+        revealed_paths: Vec<String>,
+    }
+
+    struct MockDriver {
+        state: Mutex<MockState>,
+    }
+
+    impl MockDriver {
+        fn new(trusted: bool) -> Self {
+            Self {
+                state: Mutex::new(MockState {
+                    trusted,
+                    ..MockState::default()
+                }),
+            }
+        }
+    }
+
+    impl PlatformDriver for MockDriver {
+        fn frontmost_app(&self) -> Option<FrontmostApp> {
+            self.state.lock().unwrap().frontmost.clone()
+        }
+
+        fn is_accessibility_trusted(&self) -> bool {
+            self.state.lock().unwrap().trusted
+        }
+
+        fn set_clipboard(&self, text: &str) -> Result<()> {
+            self.state
+                .lock()
+                .unwrap()
+                .clipboard_writes
+                .push(text.to_string());
+            Ok(())
+        }
+
+        fn activate_app(&self, bundle_id: &str) -> Result<()> {
+            self.state
+                .lock()
+                .unwrap()
+                .activated_apps
+                .push(bundle_id.to_string());
+            Ok(())
+        }
+
+        fn send_paste(&self, auto_enter: bool) -> Result<()> {
+            self.state.lock().unwrap().paste_calls.push(auto_enter);
+            Ok(())
+        }
+
+        fn send_cmd_n(&self) -> Result<()> {
+            self.state.lock().unwrap().cmd_n_calls += 1;
+            Ok(())
+        }
+
+        fn list_running_cmdlines(&self) -> Result<Vec<String>> {
+            Ok(self.state.lock().unwrap().running_cmdlines.clone())
+        }
+
+        fn spawn_ghostty(&self, cwd: &str, command: &str) -> Result<()> {
+            self.state
+                .lock()
+                .unwrap()
+                .spawned_ghostty
+                .push((cwd.to_string(), command.to_string()));
+            Ok(())
+        }
+
+        fn open_accessibility_settings(&self) -> Result<()> {
+            self.state.lock().unwrap().opened_accessibility_settings += 1;
+            Ok(())
+        }
+
+        fn reveal_in_finder(&self, path: &str) -> Result<()> {
+            self.state
+                .lock()
+                .unwrap()
+                .revealed_paths
+                .push(path.to_string());
+            Ok(())
+        }
+    }
+
+    fn ghostty_app() -> FrontmostApp {
+        FrontmostApp {
+            bundle_id: GHOSTTY_BUNDLE_ID.to_string(),
+            pid: 4242,
+            name: "Ghostty".to_string(),
+        }
+    }
+
+    #[test]
+    fn shell_quoting_handles_spaces_quotes_and_unicode() {
+        let evil_id = "abc'def ghi; $(touch /tmp/pwn) 笔记";
+        let claude_cmd = build_shell_resume_command(HarnessKind::Claude, evil_id).unwrap();
+        assert_eq!(
+            claude_cmd,
+            "claude --resume 'abc'\\''def ghi; $(touch /tmp/pwn) 笔记'"
+        );
+
+        let codex_cmd = build_shell_resume_command(HarnessKind::Codex, "sess-123").unwrap();
+        assert_eq!(codex_cmd, "codex resume 'sess-123'");
+
+        assert!(build_shell_resume_command(HarnessKind::Antigravity, "conv-1").is_err());
+        assert!(build_shell_resume_command(HarnessKind::Claude, "").is_err());
+        assert!(build_shell_resume_command(HarnessKind::Claude, "bad\nid").is_err());
+
+        let args = build_ghostty_args("/Users/a b/c'd/笔记", "claude --resume abc");
+        assert_eq!(args[0], "-na");
+        assert_eq!(args[1], "Ghostty.app");
+        assert_eq!(args[2], "--args");
+        assert_eq!(args[3], "--working-directory=/Users/a b/c'd/笔记");
+        assert_eq!(args[4], "-e");
+        assert_eq!(args[5], "/bin/zsh");
+        assert_eq!(args[6], "-ic");
+        assert_eq!(
+            args[7],
+            "cd '/Users/a b/c'\\''d/笔记' && claude --resume abc; exec /bin/zsh"
+        );
+
+        let syntax = Command::new("/bin/sh")
+            .args(["-n", "-c", &args[7]])
+            .output()
+            .expect("run sh -n");
+        assert!(
+            syntax.status.success(),
+            "shell syntax failed: {}",
+            String::from_utf8_lossy(&syntax.stderr)
+        );
+        let resume_syntax = Command::new("/bin/sh")
+            .args(["-n", "-c", &claude_cmd])
+            .output()
+            .expect("run sh -n on resume cmd");
+        assert!(
+            resume_syntax.status.success(),
+            "resume shell syntax failed: {}",
+            String::from_utf8_lossy(&resume_syntax.stderr)
+        );
+
+        let bare_args = build_ghostty_args("/Users/a b/c'd/笔记", "");
+        assert_eq!(
+            bare_args[7],
+            "cd '/Users/a b/c'\\''d/笔记'; exec /bin/zsh"
+        );
+    }
+
+    #[test]
+    fn dispatch_feedback_returns_accessibility_missing_and_copies_clipboard() {
+        let driver = MockDriver::new(false);
+        let res = dispatch_feedback(
+            &driver,
+            DispatchRequest {
+                viewed_session_id: "s-1".to_string(),
+                summoned_session_id: Some("s-1".to_string()),
+                summoned_app: Some(ghostty_app()),
+                formatted_text: "Review feedback: fix bug".to_string(),
+                auto_enter: false,
+                force_paste: false,
+            },
+        );
+
+        assert_eq!(res.status, DispatchStatus::AccessibilityMissing);
+        assert!(res.copied_to_clipboard);
+        assert_eq!(res.target_app.as_deref(), Some("Ghostty"));
+        assert!(res.batch_id.is_none());
+
+        let state = driver.state.lock().unwrap();
+        assert_eq!(state.clipboard_writes, vec!["Review feedback: fix bug"]);
+        assert_eq!(state.activated_apps, vec![GHOSTTY_BUNDLE_ID]);
+        assert!(
+            state.paste_calls.is_empty(),
+            "send_paste must NOT be called when Accessibility is missing"
+        );
+    }
+
+    #[test]
+    fn dispatch_feedback_guards_session_mismatch_unless_forced() {
+        let driver = MockDriver::new(true);
+        let blocked = dispatch_feedback(
+            &driver,
+            DispatchRequest {
+                viewed_session_id: "s-browsed".to_string(),
+                summoned_session_id: Some("s-summoned".to_string()),
+                summoned_app: Some(ghostty_app()),
+                formatted_text: "Wrong target?".to_string(),
+                auto_enter: false,
+                force_paste: false,
+            },
+        );
+        assert_eq!(blocked.status, DispatchStatus::SessionMismatch);
+        assert!(!blocked.copied_to_clipboard);
+        {
+            let state = driver.state.lock().unwrap();
+            assert!(state.clipboard_writes.is_empty());
+            assert!(state.activated_apps.is_empty());
+            assert!(state.paste_calls.is_empty());
+        }
+
+        let forced = dispatch_feedback(
+            &driver,
+            DispatchRequest {
+                viewed_session_id: "s-browsed".to_string(),
+                summoned_session_id: Some("s-summoned".to_string()),
+                summoned_app: Some(ghostty_app()),
+                formatted_text: "Paste anyway".to_string(),
+                auto_enter: false,
+                force_paste: true,
+            },
+        );
+        assert_eq!(forced.status, DispatchStatus::Sent);
+        assert!(forced.copied_to_clipboard);
+        let state = driver.state.lock().unwrap();
+        assert_eq!(state.clipboard_writes, vec!["Paste anyway"]);
+        assert_eq!(state.activated_apps, vec![GHOSTTY_BUNDLE_ID]);
+        assert_eq!(state.paste_calls, vec![false]);
+    }
+
+    #[test]
+    fn dispatch_feedback_respects_auto_enter_flag() {
+        let driver_no_enter = MockDriver::new(true);
+        let r1 = dispatch_feedback(
+            &driver_no_enter,
+            DispatchRequest {
+                viewed_session_id: "s-1".to_string(),
+                summoned_session_id: Some("s-1".to_string()),
+                summoned_app: Some(ghostty_app()),
+                formatted_text: "draft 1".to_string(),
+                auto_enter: false,
+                force_paste: false,
+            },
+        );
+        assert_eq!(r1.status, DispatchStatus::Sent);
+        assert_eq!(driver_no_enter.state.lock().unwrap().paste_calls, vec![false]);
+
+        let driver_enter = MockDriver::new(true);
+        let r2 = dispatch_feedback(
+            &driver_enter,
+            DispatchRequest {
+                viewed_session_id: "s-1".to_string(),
+                summoned_session_id: Some("s-1".to_string()),
+                summoned_app: Some(ghostty_app()),
+                formatted_text: "draft 2".to_string(),
+                auto_enter: true,
+                force_paste: false,
+            },
+        );
+        assert_eq!(r2.status, DispatchStatus::Sent);
+        assert_eq!(driver_enter.state.lock().unwrap().paste_calls, vec![true]);
+    }
+
+    #[test]
+    fn duplicate_writer_guard_detects_active_claude_and_codex_sessions() {
+        let cmdlines = vec![
+            "/opt/homebrew/bin/claude --resume claude-123 --model sonnet".to_string(),
+            "node /usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js --resume=claude-node".to_string(),
+            "claude --resume 'claude-quoted'".to_string(),
+            "/opt/homebrew/bin/codex resume codex-789".to_string(),
+            "node /opt/codex/bin/codex.js --profile dev resume codex-node".to_string(),
+            "grep claude --resume fake-grep".to_string(),
+            "vim /Users/u/.claude/projects/p/claude-vim.jsonl".to_string(),
+            "claude --resume claude-1234".to_string(),
+            "codex resume codex-7890".to_string(),
+        ];
+
+        assert!(is_session_running(&cmdlines, HarnessKind::Claude, "claude-123"));
+        assert!(is_session_running(&cmdlines, HarnessKind::Claude, "claude-node"));
+        assert!(is_session_running(&cmdlines, HarnessKind::Claude, "claude-quoted"));
+        assert!(is_session_running(&cmdlines, HarnessKind::Codex, "codex-789"));
+        assert!(is_session_running(&cmdlines, HarnessKind::Codex, "codex-node"));
+
+        // Exact-token match must reject prefix collisions, wrong harnesses, and non-harness processes.
+        assert!(!is_session_running(&cmdlines, HarnessKind::Claude, "claude-12"));
+        assert!(!is_session_running(&cmdlines, HarnessKind::Codex, "codex-78"));
+        assert!(!is_session_running(&cmdlines, HarnessKind::Codex, "claude-123"));
+        assert!(!is_session_running(&cmdlines, HarnessKind::Claude, "codex-789"));
+        assert!(!is_session_running(&cmdlines, HarnessKind::Claude, "fake-grep"));
+        assert!(!is_session_running(&cmdlines, HarnessKind::Claude, "claude-vim"));
+        assert!(!is_session_running(&cmdlines, HarnessKind::Antigravity, "claude-123"));
+        assert!(!is_session_running(&cmdlines, HarnessKind::Claude, ""));
+    }
+
+    #[test]
+    fn parses_frontmost_app_output_safely() {
+        let parsed = parse_frontmost_output("com.mitchellh.ghostty\t1234\tGhostty\n").unwrap();
+        assert_eq!(parsed.bundle_id, "com.mitchellh.ghostty");
+        assert_eq!(parsed.pid, 1234);
+        assert_eq!(parsed.name, "Ghostty");
+        assert!(parse_frontmost_output("").is_none());
+        assert!(parse_frontmost_output("\tnot-a-pid\tApp").is_none());
+    }
+}

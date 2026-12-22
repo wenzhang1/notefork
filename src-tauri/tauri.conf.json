@@ -20,6 +20,8 @@
         "resizable": true,
         "center": true,
         "alwaysOnTop": true,
+        "visibleOnAllWorkspaces": true,
+        "skipTaskbar": true,
         "decorations": false
       }
     ],
