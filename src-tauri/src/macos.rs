@@ -20,6 +20,17 @@ const AUTO_ENTER_DEBOUNCE: Duration = Duration::from_millis(120);
 #[cfg(target_os = "macos")]
 const NEW_CHAT_SETTLE_DELAY: Duration = Duration::from_millis(220);
 
+#[cfg(target_os = "macos")]
+const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
+#[cfg(target_os = "macos")]
+const K_CG_HID_EVENT_TAP: u32 = 0;
+#[cfg(target_os = "macos")]
+const K_VK_ANSI_V: u16 = 9;
+#[cfg(target_os = "macos")]
+const K_VK_ANSI_N: u16 = 45;
+#[cfg(target_os = "macos")]
+const K_VK_RETURN: u16 = 36;
+
 #[derive(Debug, Error)]
 pub enum MacOsError {
     #[error("io error: {0}")]
@@ -65,6 +76,45 @@ pub struct MacOsDriver;
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXIsProcessTrusted() -> bool;
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGEventCreateKeyboardEvent(
+        source: *const std::ffi::c_void,
+        virtual_key: u16,
+        key_down: bool,
+    ) -> *mut std::ffi::c_void;
+    fn CGEventSetFlags(event: *mut std::ffi::c_void, flags: u64);
+    fn CGEventPost(tap: u32, event: *mut std::ffi::c_void);
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFRelease(cf: *const std::ffi::c_void);
+}
+
+#[cfg(target_os = "macos")]
+fn post_key_event(virtual_key: u16, flags: u64) -> Result<()> {
+    for key_down in [true, false] {
+        unsafe {
+            let event = CGEventCreateKeyboardEvent(std::ptr::null(), virtual_key, key_down);
+            if event.is_null() {
+                return Err(MacOsError::CommandFailed {
+                    program: "CGEventCreateKeyboardEvent".to_string(),
+                    stderr: format!(
+                        "failed to allocate keyboard event for key code {virtual_key}"
+                    ),
+                });
+            }
+            CGEventSetFlags(event, flags);
+            CGEventPost(K_CG_HID_EVENT_TAP, event);
+            CFRelease(event);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -130,35 +180,17 @@ if (!app) {
 
     fn send_paste(&self, auto_enter: bool) -> Result<()> {
         thread::sleep(FOCUS_SETTLE_DELAY);
-        run_checked(
-            "osascript",
-            &[
-                "-e",
-                r#"tell application "System Events" to keystroke "v" using command down"#,
-            ],
-        )?;
+        post_key_event(K_VK_ANSI_V, K_CG_EVENT_FLAG_MASK_COMMAND)?;
         if auto_enter {
             thread::sleep(AUTO_ENTER_DEBOUNCE);
-            run_checked(
-                "osascript",
-                &[
-                    "-e",
-                    r#"tell application "System Events" to key code 36"#,
-                ],
-            )?;
+            post_key_event(K_VK_RETURN, 0)?;
         }
         Ok(())
     }
 
     fn send_cmd_n(&self) -> Result<()> {
         thread::sleep(FOCUS_SETTLE_DELAY);
-        run_checked(
-            "osascript",
-            &[
-                "-e",
-                r#"tell application "System Events" to keystroke "n" using command down"#,
-            ],
-        )?;
+        post_key_event(K_VK_ANSI_N, K_CG_EVENT_FLAG_MASK_COMMAND)?;
         thread::sleep(NEW_CHAT_SETTLE_DELAY);
         Ok(())
     }
@@ -226,14 +258,14 @@ impl PlatformDriver for MacOsDriver {
 
     fn send_paste(&self, _auto_enter: bool) -> Result<()> {
         Err(MacOsError::CommandFailed {
-            program: "osascript".to_string(),
+            program: "CGEvent".to_string(),
             stderr: "macOS only".to_string(),
         })
     }
 
     fn send_cmd_n(&self) -> Result<()> {
         Err(MacOsError::CommandFailed {
-            program: "osascript".to_string(),
+            program: "CGEvent".to_string(),
             stderr: "macOS only".to_string(),
         })
     }
@@ -458,18 +490,31 @@ fn tokenize_cmdline(line: &str) -> Vec<String> {
 pub fn is_session_mismatch(
     viewed_session_id: &str,
     summoned_session_id: Option<&str>,
+    summoned_app: Option<&FrontmostApp>,
     force_paste: bool,
 ) -> bool {
     if force_paste {
         return false;
     }
-    matches!(summoned_session_id, Some(summoned) if summoned != viewed_session_id)
+    match summoned_session_id {
+        Some(summoned) => summoned != viewed_session_id,
+        None => summoned_app.is_some(),
+    }
 }
 
 pub fn dispatch_feedback(driver: &dyn PlatformDriver, req: DispatchRequest) -> DispatchResult {
+    dispatch_feedback_with_hook(driver, req, || {})
+}
+
+pub fn dispatch_feedback_with_hook(
+    driver: &dyn PlatformDriver,
+    req: DispatchRequest,
+    on_before_switch: impl FnOnce(),
+) -> DispatchResult {
     if is_session_mismatch(
         &req.viewed_session_id,
         req.summoned_session_id.as_deref(),
+        req.summoned_app.as_ref(),
         req.force_paste,
     ) {
         let target_app = req.summoned_app.map(|a| a.name);
@@ -484,16 +529,29 @@ pub fn dispatch_feedback(driver: &dyn PlatformDriver, req: DispatchRequest) -> D
     }
 
     if !driver.is_accessibility_trusted() {
-        let copied = driver.set_clipboard(&req.formatted_text).is_ok();
         let target_app = req.summoned_app.as_ref().map(|a| a.name.clone());
-        if let Some(ref app) = req.summoned_app {
-            let _ = driver.activate_app(&app.bundle_id);
-        }
+        let (copied, message) = match driver.set_clipboard(&req.formatted_text) {
+            Ok(()) => {
+                if let Some(ref app) = req.summoned_app {
+                    on_before_switch();
+                    let _ = driver.activate_app(&app.bundle_id);
+                }
+                (
+                    true,
+                    "macOS Accessibility permission is required for auto-paste. Feedback was copied to clipboard."
+                        .to_string(),
+                )
+            }
+            Err(err) => (
+                false,
+                format!(
+                    "macOS Accessibility permission is required for auto-paste, and failed to copy feedback to clipboard: {err}"
+                ),
+            ),
+        };
         return DispatchResult {
             status: DispatchStatus::AccessibilityMissing,
-            message:
-                "macOS Accessibility permission is required for auto-paste. Feedback was copied to clipboard."
-                    .to_string(),
+            message,
             target_app,
             copied_to_clipboard: copied,
             batch_id: None,
@@ -519,6 +577,8 @@ pub fn dispatch_feedback(driver: &dyn PlatformDriver, req: DispatchRequest) -> D
             batch_id: None,
         };
     };
+
+    on_before_switch();
 
     if let Err(err) = driver.activate_app(&app.bundle_id) {
         return DispatchResult {
@@ -792,6 +852,45 @@ mod tests {
         assert_eq!(state.clipboard_writes, vec!["Paste anyway"]);
         assert_eq!(state.activated_apps, vec![GHOSTTY_BUNDLE_ID]);
         assert_eq!(state.paste_calls, vec![false]);
+    }
+
+    #[test]
+    fn dispatch_feedback_guards_unmatched_summoned_app_when_session_id_is_none() {
+        let driver = MockDriver::new(true);
+        let finder = FrontmostApp {
+            bundle_id: "com.apple.finder".to_string(),
+            pid: 99,
+            name: "Finder".to_string(),
+        };
+        let blocked = dispatch_feedback(
+            &driver,
+            DispatchRequest {
+                viewed_session_id: "s-viewed".to_string(),
+                summoned_session_id: None,
+                summoned_app: Some(finder),
+                formatted_text: "Do not paste into Finder".to_string(),
+                auto_enter: false,
+                force_paste: false,
+            },
+        );
+        assert_eq!(blocked.status, DispatchStatus::SessionMismatch);
+        assert!(!blocked.copied_to_clipboard);
+        assert!(driver.state.lock().unwrap().activated_apps.is_empty());
+        assert!(driver.state.lock().unwrap().paste_calls.is_empty());
+
+        let no_app = dispatch_feedback(
+            &driver,
+            DispatchRequest {
+                viewed_session_id: "s-viewed".to_string(),
+                summoned_session_id: None,
+                summoned_app: None,
+                formatted_text: "Copy only".to_string(),
+                auto_enter: false,
+                force_paste: false,
+            },
+        );
+        assert_eq!(no_app.status, DispatchStatus::CopiedOnly);
+        assert!(no_app.copied_to_clipboard);
     }
 
     #[test]

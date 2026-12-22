@@ -437,6 +437,15 @@ impl Store {
         Ok(())
     }
 
+    pub fn clear_branch_worktree_path(&self, wt_path: &str) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE branch_edges SET worktree_path = NULL WHERE worktree_path = ?1",
+            params![wt_path],
+        )?;
+        Ok(())
+    }
+
     pub fn get_preferences(&self) -> Result<UserPreferences> {
         let conn = self.lock()?;
         let prefs = conn.query_row(
@@ -640,6 +649,9 @@ mod tests {
 
         store.delete_worktree(&wt.path).unwrap();
         assert!(store.list_worktrees().unwrap().is_empty());
+
+        store.clear_branch_worktree_path("/tmp/wt/try-grpc").unwrap();
+        assert!(store.list_branch_edges().unwrap()[0].worktree_path.is_none());
     }
 
     #[test]

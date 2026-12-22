@@ -826,4 +826,103 @@ describe("Workbench UI", () => {
     });
     expect(mockInvoke).not.toHaveBeenCalledWith("hide_overlay_cmd", undefined);
   });
+
+  it("clears_extra_note_on_session_switch_and_syncs_selected_session_on_update", async () => {
+    const user = userEvent.setup();
+    setupMockBackend();
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("Extra note (optional)")).toBeInTheDocument();
+    });
+
+    const noteInput = screen.getByLabelText("Extra note (optional)");
+    await user.type(noteInput, "Note for main session");
+    expect(noteInput).toHaveValue("Note for main session");
+
+    // Manual session switch clears extraNote.
+    await user.click(screen.getByRole("button", { name: /try-grpc/i }));
+    await waitFor(() => {
+      expect(screen.getByLabelText("Extra note (optional)")).toHaveValue("");
+    });
+
+    // Type a note on child session, then overlay-summoned switches back to main -> clears extraNote.
+    await user.type(screen.getByLabelText("Extra note (optional)"), "Child-only note");
+    expect(screen.getByLabelText("Extra note (optional)")).toHaveValue("Child-only note");
+    await act(async () => {
+      eventHandlers["overlay-summoned"]?.({
+        payload: {
+          summoned_app: {
+            bundle_id: "com.mitchellh.ghostty",
+            pid: 4242,
+            name: "Ghostty",
+          },
+          summoned_session_id: "sess-main",
+          accessibility_trusted: true,
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByLabelText("Extra note (optional)")).toHaveValue("");
+    });
+
+    // Keep an extra note while the SAME session updates -> syncs title/branch_label without clearing note.
+    await user.type(screen.getByLabelText("Extra note (optional)"), "Keep during refresh");
+    const prevImpl = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "list_sessions") {
+        return [
+          {
+            ...sessionMain,
+            title: "Auth Refactor (Renamed)",
+            branch_label: "main-v2",
+          },
+          sessionChild,
+        ];
+      }
+      return prevImpl(cmd, args);
+    });
+    await act(async () => {
+      eventHandlers["session-updated"]?.({
+        payload: {
+          harness: "claude",
+          session_id: "sess-main",
+          path: sessionMain.file_path,
+        },
+      });
+    });
+
+    const header = document.querySelector("header")!;
+    await waitFor(() => {
+      expect(within(header).getByText("Auth Refactor (Renamed)")).toBeInTheDocument();
+      expect(within(header).getByText("main-v2")).toBeInTheDocument();
+    });
+    expect(screen.getByLabelText("Extra note (optional)")).toHaveValue("Keep during refresh");
+  });
+
+  it("triggers_mismatch_guard_when_summoned_app_has_no_matched_session_id", async () => {
+    const user = userEvent.setup();
+    setupMockBackend({
+      overlayContext: {
+        summoned_app: {
+          bundle_id: "com.apple.finder",
+          pid: 555,
+          name: "Finder",
+        },
+        summoned_session_id: null,
+        accessibility_trusted: true,
+      },
+    });
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByText(/Draft Comments \(1\)/)).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /Send to Finder/i }));
+    await waitFor(() => {
+      expect(screen.getByText("Session mismatch detected")).toBeInTheDocument();
+    });
+    expect(mockInvoke).not.toHaveBeenCalledWith("dispatch_feedback_cmd", expect.anything());
+  });
 });

@@ -189,6 +189,9 @@ export function DraftCommentsSidebar({
                     className="space-y-1.5"
                     onClick={(e) => e.stopPropagation()}
                     onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) {
+                        return;
+                      }
                       if (e.key === "Escape") {
                         e.preventDefault();
                         e.stopPropagation();

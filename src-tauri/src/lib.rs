@@ -7,6 +7,7 @@ pub mod store;
 pub mod watcher;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
@@ -70,31 +71,27 @@ fn match_summoned_session_id(
     effective_app: Option<&FrontmostApp>,
     summaries: &[SessionSummary],
 ) -> Option<String> {
+    let app = effective_app?;
     if summaries.is_empty() {
         return None;
     }
 
-    if let Some(app) = effective_app {
-        let bid = app.bundle_id.to_ascii_lowercase();
-        let name = app.name.to_ascii_lowercase();
-        if bid.contains("antigravity") || name.contains("antigravity") {
-            if let Some(s) = summaries
-                .iter()
-                .find(|s| s.harness == HarnessKind::Antigravity)
-            {
-                return Some(s.id.clone());
-            }
-        } else if bid.contains("ghostty") || name.contains("ghostty") {
-            if let Some(s) = summaries
-                .iter()
-                .find(|s| matches!(s.harness, HarnessKind::Claude | HarnessKind::Codex))
-            {
-                return Some(s.id.clone());
-            }
-        }
+    let bid = app.bundle_id.to_ascii_lowercase();
+    let name = app.name.to_ascii_lowercase();
+    if bid.contains("antigravity") || name.contains("antigravity") {
+        return summaries
+            .iter()
+            .find(|s| s.harness == HarnessKind::Antigravity)
+            .map(|s| s.id.clone());
+    }
+    if bid.contains("ghostty") || name.contains("ghostty") {
+        return summaries
+            .iter()
+            .find(|s| matches!(s.harness, HarnessKind::Claude | HarnessKind::Codex))
+            .map(|s| s.id.clone());
     }
 
-    summaries.first().map(|s| s.id.clone())
+    None
 }
 
 fn resolve_summon_state(
@@ -216,17 +213,19 @@ pub fn run() {
     let driver: Arc<dyn crate::macos::PlatformDriver> = Arc::new(MacOsDriver);
 
     let sessions_cache = Arc::new(Mutex::new(Vec::new()));
+    let initial_scan_done = Arc::new(AtomicBool::new(false));
     let app_state = AppState {
-        store,
+        store: Arc::new(store),
         watch_roots: watch_roots.clone(),
         worktrees_root,
         driver,
-        overlay: Mutex::new(OverlayState {
+        overlay: Arc::new(Mutex::new(OverlayState {
             summoned_app: None,
             summoned_session_id: None,
             current_hotkey: Some(prefs.hotkey.clone()),
-        }),
+        })),
         sessions_cache: Arc::clone(&sessions_cache),
+        initial_scan_done: Arc::clone(&initial_scan_done),
     };
 
     tauri::Builder::default()
@@ -272,11 +271,13 @@ pub fn run() {
 
             let init_roots = watch_roots.clone();
             let init_cache = Arc::clone(&sessions_cache);
+            let init_done = Arc::clone(&initial_scan_done);
             let _ = std::thread::Builder::new()
                 .name("notefork-initial-index".to_string())
                 .spawn(move || {
                     let scanned = SessionIndexer::scan_all(&init_roots);
                     merge_sessions_cache(&init_cache, scanned);
+                    init_done.store(true, Ordering::Release);
                 });
 
             let watcher_handle = handle.clone();
@@ -425,5 +426,48 @@ mod tests {
         );
         assert_eq!(app_out2.as_ref().map(|a| a.bundle_id.as_str()), Some(GHOSTTY_BUNDLE_ID));
         assert_eq!(sid_out2.as_deref(), Some("ghostty-codex"));
+    }
+
+    #[test]
+    fn match_summoned_session_id_returns_none_on_cross_harness_or_unrecognized_host() {
+        let only_claude = vec![summary("c-1", HarnessKind::Claude, "2026-12-22T02:00:00Z")];
+        let only_agy = vec![summary("a-1", HarnessKind::Antigravity, "2026-12-22T02:00:00Z")];
+        let both = vec![
+            summary("c-1", HarnessKind::Claude, "2026-12-22T02:00:00Z"),
+            summary("a-1", HarnessKind::Antigravity, "2026-12-22T01:00:00Z"),
+        ];
+
+        let ghostty = FrontmostApp {
+            bundle_id: GHOSTTY_BUNDLE_ID.to_string(),
+            pid: 1,
+            name: "Ghostty".to_string(),
+        };
+        let agy = FrontmostApp {
+            bundle_id: ANTIGRAVITY_BUNDLE_ID.to_string(),
+            pid: 2,
+            name: "Antigravity".to_string(),
+        };
+        let finder = FrontmostApp {
+            bundle_id: "com.apple.finder".to_string(),
+            pid: 3,
+            name: "Finder".to_string(),
+        };
+        let chrome = FrontmostApp {
+            bundle_id: "com.google.Chrome".to_string(),
+            pid: 4,
+            name: "Google Chrome".to_string(),
+        };
+        let vscode = FrontmostApp {
+            bundle_id: "com.microsoft.VSCode".to_string(),
+            pid: 5,
+            name: "Visual Studio Code".to_string(),
+        };
+
+        assert_eq!(match_summoned_session_id(Some(&ghostty), &only_agy), None);
+        assert_eq!(match_summoned_session_id(Some(&agy), &only_claude), None);
+        assert_eq!(match_summoned_session_id(Some(&finder), &both), None);
+        assert_eq!(match_summoned_session_id(Some(&chrome), &both), None);
+        assert_eq!(match_summoned_session_id(Some(&vscode), &both), None);
+        assert_eq!(match_summoned_session_id(None, &both), None);
     }
 }

@@ -170,6 +170,15 @@ export function App({
     };
   }, []);
 
+  const syncSelectedSession = useCallback((freshSessions: SessionSummary[]) => {
+    setSelectedSession((prev) => {
+      if (!prev) {
+        return prev;
+      }
+      return freshSessions.find((s) => s.id === prev.id) ?? prev;
+    });
+  }, []);
+
   const refreshPendingLinks = useCallback(async () => {
     try {
       const links = await tauriApi.listPendingLinks();
@@ -280,6 +289,7 @@ export function App({
   const selectedSessionId = selectedSession?.id ?? null;
   const selectedSessionRefForLoad = selectedSession;
   useEffect(() => {
+    setExtraNote("");
     if (!selectedSessionRefForLoad) {
       setSessionDetail(null);
       setAnnotations([]);
@@ -303,14 +313,17 @@ export function App({
         if (!active) {
           return;
         }
+        let refreshedSessions: SessionSummary[] | null = null;
         try {
           const [freshSessions, freshEdges] = await Promise.all([
             tauriApi.listSessions(),
             tauriApi.listBranchEdges(),
           ]);
           if (active) {
+            refreshedSessions = freshSessions;
             setSessions(freshSessions);
             setBranchEdges(freshEdges);
+            syncSelectedSession(freshSessions);
           }
         } catch {
           // Ignore transient refresh failures.
@@ -322,7 +335,9 @@ export function App({
           current &&
           (current.id === event.session_id || current.file_path === event.path)
         ) {
-          await loadSessionDetail(current, true);
+          const latest =
+            refreshedSessions?.find((s) => s.id === current.id) ?? current;
+          await loadSessionDetail(latest, true);
         }
       });
       if (!active) {
@@ -354,7 +369,11 @@ export function App({
             );
             if (match) {
               setSelectedSession(match);
+            } else {
+              syncSelectedSession(freshSessions);
             }
+          } else {
+            syncSelectedSession(freshSessions);
           }
         } catch {
           // Ignore transient refresh failures.
@@ -379,6 +398,7 @@ export function App({
           if (active) {
             setSessions(freshSessions);
             setPendingLinks(freshLinks);
+            syncSelectedSession(freshSessions);
           }
         } catch {
           await refreshPendingLinks();
@@ -399,11 +419,14 @@ export function App({
         unlisten();
       }
     };
-  }, [loadSessionDetail, refreshPendingLinks]);
+  }, [loadSessionDetail, refreshPendingLinks, syncSelectedSession]);
 
   // Global Esc handling: close active popover/modal first, else hide overlay
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) {
+        return;
+      }
       if (event.key !== "Escape" || event.defaultPrevented) {
         return;
       }
@@ -624,7 +647,12 @@ export function App({
         return;
       }
       const summonedId = overlayContext?.summoned_session_id;
-      if (summonedId && selectedSession.id !== summonedId && !forcePaste) {
+      const hasSummonedApp = Boolean(overlayContext?.summoned_app);
+      if (
+        !forcePaste &&
+        ((summonedId && selectedSession.id !== summonedId) ||
+          (!summonedId && hasSummonedApp))
+      ) {
         setMismatchPending(true);
         return;
       }
@@ -644,6 +672,9 @@ export function App({
         if (result.status === "accessibility_missing") {
           setMismatchPending(false);
           setAccessibilityMissing(true);
+          if (!result.copied_to_clipboard) {
+            showToast(result.message, "error");
+          }
           return;
         }
         if (result.status === "session_mismatch") {
@@ -652,7 +683,11 @@ export function App({
         }
         if (result.status === "copied_only") {
           setMismatchPending(false);
-          showToast(t("toast.feedbackCopied"));
+          if (result.copied_to_clipboard) {
+            showToast(t("toast.feedbackCopied"));
+          } else {
+            showToast(result.message, "error");
+          }
           return;
         }
 
@@ -713,7 +748,9 @@ export function App({
               t("toast.alreadyRunning", { app: result.activated_app }),
           );
         } else if (result.message) {
-          showToast(result.message);
+          const isClipboardFailure =
+            session.harness === "antigravity" && !result.copied_identifier;
+          showToast(result.message, isClipboardFailure ? "error" : "info");
         }
       } catch (err) {
         showToast(t("toast.error", { error: String(err) }), "error");
@@ -769,7 +806,11 @@ export function App({
           const next = freshSessions.find((s) => s.id === result.new_session_id);
           if (next) {
             setSelectedSession(next);
+          } else {
+            syncSelectedSession(freshSessions);
           }
+        } else {
+          syncSelectedSession(freshSessions);
         }
       } catch {
         // Ignore refresh failures; toast still surfaces launch status.
@@ -780,8 +821,22 @@ export function App({
         showToast(result.message || t("toast.branchLaunched"));
       }
     },
-    [showToast, t],
+    [showToast, syncSelectedSession, t],
   );
+
+  const handleWorktreeRemoved = useCallback(async () => {
+    try {
+      const [freshSessions, freshEdges] = await Promise.all([
+        tauriApi.listSessions(),
+        tauriApi.listBranchEdges(),
+      ]);
+      setSessions(freshSessions);
+      setBranchEdges(freshEdges);
+      syncSelectedSession(freshSessions);
+    } catch {
+      // Non-fatal background refresh failure.
+    }
+  }, [syncSelectedSession]);
 
   const handleSettingsSaved = useCallback(
     (next: UserPreferences) => {
@@ -808,12 +863,13 @@ export function App({
         setSessions(freshSessions);
         setBranchEdges(freshEdges);
         setPendingLinks(freshLinks);
+        syncSelectedSession(freshSessions);
       } catch {
         await refreshPendingLinks();
       }
       showToast(t("toast.branchLinked", { label: pending.label }));
     },
-    [refreshPendingLinks, showToast, t],
+    [refreshPendingLinks, showToast, syncSelectedSession, t],
   );
 
   const handlePendingLinkDismissed = useCallback(async () => {
@@ -973,6 +1029,7 @@ export function App({
           <WorktreeManager
             onClose={() => setWorktreesOpen(false)}
             onToast={showToast}
+            onRemoved={handleWorktreeRemoved}
           />
         ))}
 

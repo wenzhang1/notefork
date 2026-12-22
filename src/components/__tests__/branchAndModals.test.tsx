@@ -762,6 +762,12 @@ describe("BranchModal, PendingLinkBanner, WorktreeManager & SettingsModal", () =
     });
 
     // Removing a dirty worktree prompts for Force Remove confirmation
+    const sessionsCallsBeforeRemove = mockInvoke.mock.calls.filter(
+      ([cmd]) => cmd === "list_sessions",
+    ).length;
+    const edgesCallsBeforeRemove = mockInvoke.mock.calls.filter(
+      ([cmd]) => cmd === "list_branch_edges",
+    ).length;
     await user.click(within(wtDialog).getAllByRole("button", { name: /^Remove$/i })[0]);
     expect(mockInvoke).not.toHaveBeenCalledWith("remove_worktree_cmd", expect.anything());
     expect(
@@ -775,6 +781,14 @@ describe("BranchModal, PendingLinkBanner, WorktreeManager & SettingsModal", () =
         wt_path: dirtyWorktree.record.path,
         force: true,
       });
+    });
+    await waitFor(() => {
+      expect(
+        mockInvoke.mock.calls.filter(([cmd]) => cmd === "list_sessions").length,
+      ).toBeGreaterThan(sessionsCallsBeforeRemove);
+      expect(
+        mockInvoke.mock.calls.filter(([cmd]) => cmd === "list_branch_edges").length,
+      ).toBeGreaterThan(edgesCallsBeforeRemove);
     });
 
     // When non-force removal fails on a clean/missing worktree (changed_files === 0),
@@ -845,5 +859,34 @@ describe("BranchModal, PendingLinkBanner, WorktreeManager & SettingsModal", () =
       expect(screen.getByText("分支树")).toBeInTheDocument();
     });
     expect(screen.getByRole("checkbox", { name: /自动按回车发送/i })).toBeChecked();
+  });
+
+  it("ignores_escape_during_ime_composition_for_open_modals", async () => {
+    const user = userEvent.setup();
+    createMockBackend();
+    renderApp();
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Branch from Turn #3/i })).toBeInTheDocument();
+    });
+    await user.click(screen.getByRole("button", { name: /Branch from Turn #3/i }));
+    const dialog = await screen.findByRole("dialog", { name: /Branch from Turn #3/i });
+
+    // Esc with isComposing: true must leave the modal open and not hide overlay.
+    fireEvent.keyDown(window, { key: "Escape", isComposing: true });
+    expect(dialog).toBeInTheDocument();
+    expect(mockInvoke).not.toHaveBeenCalledWith("hide_overlay_cmd", undefined);
+
+    // Esc with keyCode: 229 (IME candidate dismiss) must also leave the modal open.
+    fireEvent.keyDown(window, { key: "Escape", keyCode: 229 });
+    expect(dialog).toBeInTheDocument();
+    expect(mockInvoke).not.toHaveBeenCalledWith("hide_overlay_cmd", undefined);
+
+    // Normal Esc closes the modal cleanly without hiding the overlay.
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: /Branch from Turn #3/i })).not.toBeInTheDocument();
+    });
+    expect(mockInvoke).not.toHaveBeenCalledWith("hide_overlay_cmd", undefined);
   });
 });

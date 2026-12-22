@@ -872,6 +872,12 @@ fn rewrite_session_meta(
         }
         if let Some(cwd) = new_cwd {
             payload_obj.insert("cwd".to_string(), Value::String(cwd.to_string()));
+            if payload_obj.contains_key("runtime_workspace_roots") {
+                payload_obj.insert(
+                    "runtime_workspace_roots".to_string(),
+                    serde_json::json!([cwd]),
+                );
+            }
         }
     }
 }
@@ -1190,6 +1196,10 @@ mod tests {
         assert_eq!(meta["payload"]["session_id"], forked.new_session_id);
         assert_eq!(meta["payload"]["parent_thread_id"], "old-id");
         assert_eq!(meta["payload"]["cwd"], "/tmp/wt/codex");
+        assert_eq!(
+            meta["payload"]["runtime_workspace_roots"],
+            json!(["/tmp/wt/codex"])
+        );
 
         // Every turn_context record has its cwd rewritten.
         let turn_contexts: Vec<&Value> = forked_records
@@ -1568,5 +1578,67 @@ mod tests {
         assert_eq!(prune_turns.len(), 2);
         assert_eq!(prune_turns[0].user_text, "Interrupted turn 1");
         assert_eq!(prune_turns[1].user_text, "Turn 3");
+    }
+
+    #[test]
+    fn fork_rewrites_runtime_workspace_roots_on_worktree_fork() {
+        let dir = tempdir().unwrap();
+        let sessions_root = dir.path().join("sessions");
+        let source = sessions_root.join("2026/12/22/rollout-2026-12-22T05-00-00-roots-1.jsonl");
+        let records = vec![
+            json!({
+                "timestamp": "2026-12-22T05:00:00Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": "roots-1",
+                    "session_id": "roots-1",
+                    "cwd": "/Users/dev/orig-repo",
+                    "runtime_workspace_roots": ["/Users/dev/orig-repo", "/Users/dev/other"]
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-22T05:00:01Z",
+                "type": "turn_context",
+                "payload": { "turn_id": "t1", "cwd": "/Users/dev/orig-repo" }
+            }),
+            json!({
+                "timestamp": "2026-12-22T05:00:02Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "id": "u1",
+                    "content": [{ "type": "input_text", "text": "Start" }]
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-22T05:00:03Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "id": "a1",
+                    "content": [{ "type": "output_text", "text": "Done" }]
+                }
+            }),
+        ];
+        write_jsonl(&source, &records);
+
+        let (_summary, turns) = parse_codex_session(&source).unwrap();
+        let forked = fork_codex_session(
+            &source,
+            &sessions_root,
+            &turns[0].native_anchor_id,
+            &[],
+            Some("/tmp/wt/isolated-codex"),
+        )
+        .unwrap();
+
+        let forked_records = read_jsonl(&forked.new_file_path);
+        assert_eq!(
+            forked_records[0]["payload"]["runtime_workspace_roots"],
+            json!(["/tmp/wt/isolated-codex"])
+        );
+        assert_eq!(forked_records[0]["payload"]["cwd"], "/tmp/wt/isolated-codex");
     }
 }

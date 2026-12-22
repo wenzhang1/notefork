@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
@@ -33,12 +34,13 @@ pub struct OverlayState {
 }
 
 pub struct AppState {
-    pub store: Store,
+    pub store: Arc<Store>,
     pub watch_roots: WatchRoots,
     pub worktrees_root: PathBuf,
     pub driver: Arc<dyn PlatformDriver>,
-    pub overlay: Mutex<OverlayState>,
+    pub overlay: Arc<Mutex<OverlayState>>,
     pub sessions_cache: Arc<Mutex<Vec<SessionSummary>>>,
+    pub initial_scan_done: Arc<AtomicBool>,
 }
 
 pub(crate) fn sort_summaries(summaries: &mut [SessionSummary]) {
@@ -47,16 +49,6 @@ pub(crate) fn sort_summaries(summaries: &mut [SessionSummary]) {
             .cmp(&a.updated_at)
             .then_with(|| a.id.cmp(&b.id))
     });
-}
-
-pub(crate) fn update_sessions_cache(
-    cache: &Mutex<Vec<SessionSummary>>,
-    mut summaries: Vec<SessionSummary>,
-) {
-    sort_summaries(&mut summaries);
-    if let Ok(mut guard) = cache.lock() {
-        *guard = summaries;
-    }
 }
 
 pub(crate) fn upsert_session_cache_entry(
@@ -175,16 +167,7 @@ pub(crate) fn execute_dispatch_feedback(
     annotation_ids: &[String],
     on_before_switch: impl FnOnce(),
 ) -> Result<DispatchResult, String> {
-    if !macos::is_session_mismatch(
-        &req.viewed_session_id,
-        req.summoned_session_id.as_deref(),
-        req.force_paste,
-    ) && req.summoned_app.is_some()
-    {
-        on_before_switch();
-    }
-
-    let mut result = macos::dispatch_feedback(driver, req);
+    let mut result = macos::dispatch_feedback_with_hook(driver, req, on_before_switch);
     if result.status == DispatchStatus::Sent {
         let batch_id = Uuid::new_v4().to_string();
         let sent_at = Utc::now().to_rfc3339();
@@ -235,6 +218,7 @@ pub(crate) fn execute_branch_session(
 
             let trusted = driver.is_accessibility_trusted();
             let mut opening_prompt_copied = false;
+            let mut opening_prompt_clipboard_failed = false;
             let pasted = if trusted && copied_fork {
                 driver.send_paste(auto_enter).is_ok()
             } else {
@@ -245,20 +229,35 @@ pub(crate) fn execute_branch_session(
                 if pasted {
                     #[cfg(not(test))]
                     std::thread::sleep(std::time::Duration::from_millis(120));
-                    opening_prompt_copied = driver.set_clipboard(prompt).is_ok();
+                    if driver.set_clipboard(prompt).is_ok() {
+                        opening_prompt_copied = true;
+                    } else {
+                        opening_prompt_clipboard_failed = true;
+                    }
                 }
             }
 
             let message = if !trusted {
-                "Accessibility permission is missing. /fork was copied to clipboard — switch to Antigravity and press Cmd+V."
-                    .to_string()
+                if copied_fork {
+                    "Accessibility permission is missing. /fork was copied to clipboard — switch to Antigravity and press Cmd+V."
+                        .to_string()
+                } else {
+                    "Accessibility permission is missing and failed to copy /fork to clipboard — switch to Antigravity and type /fork manually."
+                        .to_string()
+                }
             } else if pasted && opening_prompt_copied {
                 "Pasted /fork into Antigravity. Opening prompt copied — press Cmd+V once the forked chat opens."
                     .to_string()
+            } else if pasted && opening_prompt_clipboard_failed {
+                "Pasted /fork into Antigravity, but failed to copy the opening prompt to clipboard."
+                    .to_string()
             } else if pasted {
                 "Pasted /fork into Antigravity.".to_string()
-            } else {
+            } else if copied_fork {
                 "Copied /fork to clipboard and switched to Antigravity.".to_string()
+            } else {
+                "Switched to Antigravity, but failed to copy /fork to clipboard — type /fork manually."
+                    .to_string()
             };
 
             return Ok(BranchLaunchResult {
@@ -327,13 +326,20 @@ pub(crate) fn execute_branch_session(
         };
 
         let message = if !trusted {
-            "Accessibility permission is missing. Context handoff copied to clipboard — press Cmd+N and Cmd+V in Antigravity."
-                .to_string()
+            if copied {
+                "Accessibility permission is missing. Context handoff copied to clipboard — press Cmd+N and Cmd+V in Antigravity."
+                    .to_string()
+            } else {
+                "Accessibility permission is missing and failed to copy context handoff to clipboard."
+                    .to_string()
+            }
         } else if pasted {
             "Opened a new Antigravity chat and pasted context handoff. Link it from the pending banner once detected."
                 .to_string()
-        } else {
+        } else if copied {
             "Context handoff copied to clipboard and switched to Antigravity.".to_string()
+        } else {
+            "Switched to Antigravity, but failed to copy context handoff to clipboard.".to_string()
         };
 
         return Ok(BranchLaunchResult {
@@ -468,17 +474,29 @@ pub(crate) fn execute_return_to_branch(
         } else {
             format!("{} ({session_id})", title.trim())
         };
-        let _ = driver.set_clipboard(&identifier);
+        let copied = driver.set_clipboard(&identifier).is_ok();
         on_before_switch();
         driver
             .activate_app(ANTIGRAVITY_BUNDLE_ID)
             .map_err(|e| e.to_string())?;
+        let (copied_identifier, message) = if copied {
+            (
+                Some(identifier),
+                "Switched to Antigravity and copied conversation identifier to clipboard."
+                    .to_string(),
+            )
+        } else {
+            (
+                None,
+                "Switched to Antigravity, but failed to copy conversation identifier to clipboard."
+                    .to_string(),
+            )
+        };
         return Ok(ReturnBranchResult {
             already_running: false,
             activated_app: "Antigravity".to_string(),
-            copied_identifier: Some(identifier),
-            message: "Switched to Antigravity and copied conversation identifier to clipboard."
-                .to_string(),
+            copied_identifier,
+            message,
         });
     }
 
@@ -513,41 +531,83 @@ pub(crate) fn execute_return_to_branch(
     })
 }
 
-#[tauri::command(rename_all = "snake_case")]
-pub fn list_sessions(state: State<'_, AppState>) -> Result<Vec<SessionSummary>, String> {
-    let mut summaries = SessionIndexer::scan_all(&state.watch_roots);
-    update_sessions_cache(&state.sessions_cache, summaries.clone());
-    enrich_summaries(&state.store, &mut summaries);
-    Ok(summaries)
+pub(crate) fn list_sessions_from_cache(
+    store: &Store,
+    watch_roots: &WatchRoots,
+    sessions_cache: &Mutex<Vec<SessionSummary>>,
+    initial_scan_done: &AtomicBool,
+) -> Vec<SessionSummary> {
+    if !initial_scan_done.load(Ordering::Acquire) {
+        let scanned = SessionIndexer::scan_all(watch_roots);
+        merge_sessions_cache(sessions_cache, scanned);
+        initial_scan_done.store(true, Ordering::Release);
+    }
+    let mut summaries = sessions_cache
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+    enrich_summaries(store, &mut summaries);
+    summaries
 }
 
-#[tauri::command(rename_all = "snake_case")]
-pub fn get_session_detail(
+pub(crate) fn execute_remove_worktree(
+    store: &Store,
+    repo_root: &Path,
+    wt_path: &str,
+    force: bool,
+) -> Result<(), String> {
+    git::remove_worktree(repo_root, Path::new(wt_path), force).map_err(|e| e.to_string())?;
+    store.delete_worktree(wt_path).map_err(|e| e.to_string())?;
+    store
+        .clear_branch_worktree_path(wt_path)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub async fn list_sessions(state: State<'_, AppState>) -> Result<Vec<SessionSummary>, String> {
+    let store = Arc::clone(&state.store);
+    let watch_roots = state.watch_roots.clone();
+    let sessions_cache = Arc::clone(&state.sessions_cache);
+    let initial_scan_done = Arc::clone(&state.initial_scan_done);
+    tauri::async_runtime::spawn_blocking(move || {
+        list_sessions_from_cache(&store, &watch_roots, &sessions_cache, &initial_scan_done)
+    })
+    .await
+    .map_err(|e| format!("list_sessions task failed: {e}"))
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub async fn get_session_detail(
     harness: HarnessKind,
     file_path: String,
     state: State<'_, AppState>,
 ) -> Result<SessionDetail, String> {
-    let path = Path::new(&file_path);
-    let (mut summary, turns) = match harness {
-        HarnessKind::Claude => claude::parse_claude_session(path),
-        HarnessKind::Codex => codex::parse_codex_session(path),
-        HarnessKind::Antigravity => antigravity::parse_antigravity_session(path),
-    }
-    .map_err(|e| e.to_string())?;
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = Path::new(&file_path);
+        let (mut summary, turns) = match harness {
+            HarnessKind::Claude => claude::parse_claude_session(path),
+            HarnessKind::Codex => codex::parse_codex_session(path),
+            HarnessKind::Antigravity => antigravity::parse_antigravity_session(path),
+        }
+        .map_err(|e| e.to_string())?;
 
-    enrich_summaries(&state.store, std::slice::from_mut(&mut summary));
-    let git_repo_root = if summary.cwd.is_empty() {
-        None
-    } else {
-        git::detect_repo_root(Path::new(&summary.cwd))
-    };
+        enrich_summaries(&store, std::slice::from_mut(&mut summary));
+        let git_repo_root = if summary.cwd.is_empty() {
+            None
+        } else {
+            git::detect_repo_root(Path::new(&summary.cwd))
+        };
 
-    Ok(SessionDetail {
-        summary,
-        turns,
-        is_git_repo: git_repo_root.is_some(),
-        git_repo_root: git_repo_root.map(|p| p.to_string_lossy().into_owned()),
+        Ok(SessionDetail {
+            summary,
+            turns,
+            is_git_repo: git_repo_root.is_some(),
+            git_repo_root: git_repo_root.map(|p| p.to_string_lossy().into_owned()),
+        })
     })
+    .await
+    .map_err(|e| format!("get_session_detail task failed: {e}"))?
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -575,8 +635,8 @@ pub fn delete_annotation(id: String, state: State<'_, AppState>) -> Result<(), S
     state.store.delete_annotation(&id).map_err(|e| e.to_string())
 }
 
-#[tauri::command(rename_all = "snake_case")]
-pub fn dispatch_feedback_cmd(
+#[tauri::command(async, rename_all = "snake_case")]
+pub async fn dispatch_feedback_cmd(
     session_id: String,
     annotation_ids: Vec<String>,
     formatted_text: String,
@@ -602,29 +662,51 @@ pub fn dispatch_feedback_cmd(
         force_paste,
     };
 
-    execute_dispatch_feedback(&state.store, state.driver.as_ref(), req, &annotation_ids, || {
-        hide_main_window(&app);
+    let store = Arc::clone(&state.store);
+    let driver = Arc::clone(&state.driver);
+    tauri::async_runtime::spawn_blocking(move || {
+        execute_dispatch_feedback(&store, driver.as_ref(), req, &annotation_ids, || {
+            hide_main_window(&app);
+        })
     })
+    .await
+    .map_err(|e| format!("dispatch_feedback_cmd task failed: {e}"))?
 }
 
-#[tauri::command(rename_all = "snake_case")]
-pub fn branch_session_cmd(
+#[tauri::command(async, rename_all = "snake_case")]
+pub async fn branch_session_cmd(
     req: BranchRequest,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<BranchLaunchResult, String> {
-    execute_branch_session(
-        &state.store,
-        &state.watch_roots,
-        &state.worktrees_root,
-        state.driver.as_ref(),
-        req,
-        || hide_main_window(&app),
-    )
+    let store = Arc::clone(&state.store);
+    let watch_roots = state.watch_roots.clone();
+    let worktrees_root = state.worktrees_root.clone();
+    let driver = Arc::clone(&state.driver);
+    let sessions_cache = Arc::clone(&state.sessions_cache);
+    let initial_scan_done = Arc::clone(&state.initial_scan_done);
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = execute_branch_session(
+            &store,
+            &watch_roots,
+            &worktrees_root,
+            driver.as_ref(),
+            req,
+            || hide_main_window(&app),
+        )?;
+        // Refresh cache with the newly forked session so list_sessions sees it immediately.
+        if result.new_session_id.is_some() && initial_scan_done.load(Ordering::Acquire) {
+            let scanned = SessionIndexer::scan_all(&watch_roots);
+            merge_sessions_cache(&sessions_cache, scanned);
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(|e| format!("branch_session_cmd task failed: {e}"))?
 }
 
-#[tauri::command(rename_all = "snake_case")]
-pub fn return_to_branch_cmd(
+#[tauri::command(async, rename_all = "snake_case")]
+pub async fn return_to_branch_cmd(
     harness: HarnessKind,
     session_id: String,
     cwd: String,
@@ -632,9 +714,14 @@ pub fn return_to_branch_cmd(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ReturnBranchResult, String> {
-    execute_return_to_branch(state.driver.as_ref(), harness, session_id, cwd, title, || {
-        hide_main_window(&app);
+    let driver = Arc::clone(&state.driver);
+    tauri::async_runtime::spawn_blocking(move || {
+        execute_return_to_branch(driver.as_ref(), harness, session_id, cwd, title, || {
+            hide_main_window(&app);
+        })
     })
+    .await
+    .map_err(|e| format!("return_to_branch_cmd task failed: {e}"))?
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -706,67 +793,77 @@ pub fn dismiss_pending_link(pending_id: String, state: State<'_, AppState>) -> R
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command(rename_all = "snake_case")]
-pub fn list_git_commits(cwd: String) -> Result<Vec<GitCommitInfo>, String> {
-    let Some(repo_root) = git::detect_repo_root(Path::new(&cwd)) else {
-        return Ok(Vec::new());
-    };
-    git::list_recent_commits(&repo_root, RECENT_COMMITS_LIMIT).map_err(|e| e.to_string())
+#[tauri::command(async, rename_all = "snake_case")]
+pub async fn list_git_commits(cwd: String) -> Result<Vec<GitCommitInfo>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(repo_root) = git::detect_repo_root(Path::new(&cwd)) else {
+            return Ok(Vec::new());
+        };
+        git::list_recent_commits(&repo_root, RECENT_COMMITS_LIMIT).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("list_git_commits task failed: {e}"))?
 }
 
-#[tauri::command(rename_all = "snake_case")]
-pub fn list_worktrees_cmd(state: State<'_, AppState>) -> Result<Vec<WorktreeView>, String> {
-    let records = state.store.list_worktrees().map_err(|e| e.to_string())?;
-    let views = records
-        .into_iter()
-        .map(|record| {
-            let path = Path::new(&record.path);
-            let status = git::inspect_worktree_status(path).unwrap_or_else(|_| WorktreeStatus {
-                path: record.path.clone(),
-                is_dirty: false,
-                changed_files: 0,
-                exists: path.exists(),
-            });
-            WorktreeView { record, status }
-        })
-        .collect();
-    Ok(views)
+#[tauri::command(async, rename_all = "snake_case")]
+pub async fn list_worktrees_cmd(state: State<'_, AppState>) -> Result<Vec<WorktreeView>, String> {
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || {
+        let records = store.list_worktrees().map_err(|e| e.to_string())?;
+        let views = records
+            .into_iter()
+            .map(|record| {
+                let path = Path::new(&record.path);
+                let status = git::inspect_worktree_status(path).unwrap_or_else(|_| WorktreeStatus {
+                    path: record.path.clone(),
+                    is_dirty: false,
+                    changed_files: 0,
+                    exists: path.exists(),
+                });
+                WorktreeView { record, status }
+            })
+            .collect();
+        Ok(views)
+    })
+    .await
+    .map_err(|e| format!("list_worktrees_cmd task failed: {e}"))?
 }
 
-#[tauri::command(rename_all = "snake_case")]
-pub fn remove_worktree_cmd(
+#[tauri::command(async, rename_all = "snake_case")]
+pub async fn remove_worktree_cmd(
     repo_root: String,
     wt_path: String,
     force: bool,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    git::remove_worktree(Path::new(&repo_root), Path::new(&wt_path), force)
-        .map_err(|e| e.to_string())?;
-    state
-        .store
-        .delete_worktree(&wt_path)
-        .map_err(|e| e.to_string())
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || {
+        execute_remove_worktree(&store, Path::new(&repo_root), &wt_path, force)
+    })
+    .await
+    .map_err(|e| format!("remove_worktree_cmd task failed: {e}"))?
 }
 
-#[tauri::command(rename_all = "snake_case")]
-pub fn reveal_worktree_cmd(
+#[tauri::command(async, rename_all = "snake_case")]
+pub async fn reveal_worktree_cmd(
     wt_path: String,
     open_in_ghostty: bool,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    if open_in_ghostty {
-        hide_main_window(&app);
-        state
-            .driver
-            .spawn_ghostty(&wt_path, "")
-            .map_err(|e| e.to_string())
-    } else {
-        state
-            .driver
-            .reveal_in_finder(&wt_path)
-            .map_err(|e| e.to_string())
-    }
+    let driver = Arc::clone(&state.driver);
+    tauri::async_runtime::spawn_blocking(move || {
+        if open_in_ghostty {
+            hide_main_window(&app);
+            driver
+                .spawn_ghostty(&wt_path, "")
+                .map_err(|e| e.to_string())
+        } else {
+            driver.reveal_in_finder(&wt_path).map_err(|e| e.to_string())
+        }
+    })
+    .await
+    .map_err(|e| format!("reveal_worktree_cmd task failed: {e}"))?
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1381,15 +1478,6 @@ mod tests {
         assert_eq!(guard[0].id, "s1");
         assert_eq!(guard[0].updated_at, "2026-12-22T03:00:00Z");
         assert_eq!(guard[1].id, "s2");
-        drop(guard);
-
-        update_sessions_cache(
-            &cache,
-            vec![make("s3", HarnessKind::Codex, "2026-12-22T04:00:00Z")],
-        );
-        let guard = cache.lock().unwrap();
-        assert_eq!(guard.len(), 1);
-        assert_eq!(guard[0].id, "s3");
     }
 
     #[test]
@@ -1399,5 +1487,310 @@ mod tests {
         assert!(normalize_shortcut("Ctrl+Alt+Space").is_ok());
         assert!(normalize_shortcut("").is_err());
         assert!(normalize_shortcut("Option++Space").is_err());
+    }
+
+    #[test]
+    fn dispatch_and_antigravity_report_clipboard_failure_honestly_without_premature_hide() {
+        let store = Store::open_in_memory().unwrap();
+        seed_annotation(&store, "a-fail", "s1");
+
+        let driver = StubDriver::new(true);
+        driver.state.lock().unwrap().fail_clipboard = true;
+
+        let mut hid_trusted = false;
+        let dispatch_res = execute_dispatch_feedback(
+            &store,
+            &driver,
+            DispatchRequest {
+                viewed_session_id: "s1".to_string(),
+                summoned_session_id: Some("s1".to_string()),
+                summoned_app: Some(FrontmostApp {
+                    bundle_id: GHOSTTY_BUNDLE_ID.to_string(),
+                    pid: 1,
+                    name: "Ghostty".to_string(),
+                }),
+                formatted_text: "feedback".to_string(),
+                auto_enter: false,
+                force_paste: false,
+            },
+            &["a-fail".to_string()],
+            || hid_trusted = true,
+        )
+        .unwrap();
+        assert!(!hid_trusted, "must not hide overlay when clipboard copy fails");
+        assert_eq!(dispatch_res.status, DispatchStatus::CopiedOnly);
+        assert!(!dispatch_res.copied_to_clipboard);
+        assert!(dispatch_res.message.to_ascii_lowercase().contains("failed to copy"));
+        assert_eq!(store.list_annotations("s1", false).unwrap().len(), 1);
+        assert!(driver.state.lock().unwrap().activated.is_empty());
+
+        let untrusted = StubDriver::new(false);
+        untrusted.state.lock().unwrap().fail_clipboard = true;
+        let mut hid_untrusted = false;
+        let untrusted_res = execute_dispatch_feedback(
+            &store,
+            &untrusted,
+            DispatchRequest {
+                viewed_session_id: "s1".to_string(),
+                summoned_session_id: Some("s1".to_string()),
+                summoned_app: Some(FrontmostApp {
+                    bundle_id: GHOSTTY_BUNDLE_ID.to_string(),
+                    pid: 1,
+                    name: "Ghostty".to_string(),
+                }),
+                formatted_text: "feedback".to_string(),
+                auto_enter: false,
+                force_paste: false,
+            },
+            &["a-fail".to_string()],
+            || hid_untrusted = true,
+        )
+        .unwrap();
+        assert!(!hid_untrusted, "must not hide overlay when untrusted clipboard copy fails");
+        assert_eq!(untrusted_res.status, DispatchStatus::AccessibilityMissing);
+        assert!(!untrusted_res.copied_to_clipboard);
+        assert!(untrusted_res.message.to_ascii_lowercase().contains("failed to copy"));
+
+        // Antigravity return_to_branch
+        let return_res = execute_return_to_branch(
+            &driver,
+            HarnessKind::Antigravity,
+            "conv-99".to_string(),
+            "".to_string(),
+            "Plan".to_string(),
+            || {},
+        )
+        .unwrap();
+        assert!(return_res.copied_identifier.is_none());
+        assert!(return_res.message.to_ascii_lowercase().contains("failed to copy"));
+
+        // Antigravity /fork and historical handoff
+        let dir = tempdir().unwrap();
+        let watch_roots = WatchRoots {
+            claude_projects: dir.path().join("claude"),
+            codex_sessions: dir.path().join("codex"),
+            antigravity_brain: dir.path().join("agy"),
+        };
+        let worktrees_root = dir.path().join("wt");
+        let ag_file = watch_roots
+            .antigravity_brain
+            .join("conv-99")
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        fs::create_dir_all(ag_file.parent().unwrap()).unwrap();
+        fs::write(
+            &ag_file,
+            [
+                json!({"type": "USER_INPUT", "step_index": 0, "created_at": "2026-12-22T01:00:00Z", "content": "Q1"}),
+                json!({"type": "PLANNER_RESPONSE", "step_index": 1, "created_at": "2026-12-22T01:00:01Z", "content": "A1"}),
+            ]
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let fork_res = execute_branch_session(
+            &store,
+            &watch_roots,
+            &worktrees_root,
+            &driver,
+            BranchRequest {
+                harness: HarnessKind::Antigravity,
+                source_session_id: "conv-99".to_string(),
+                source_file_path: ag_file.to_string_lossy().into_owned(),
+                source_cwd: "".to_string(),
+                target_turn_id: "step-0".to_string(),
+                target_turn_index: 1,
+                target_anchor_id: "step-1".to_string(),
+                label: "fork-fail".to_string(),
+                notes: "".to_string(),
+                excluded_turn_ids: Vec::new(),
+                selected_turn_ids: vec!["step-0".to_string()],
+                isolate_worktree: false,
+                worktree_base: None,
+                opening_prompt: None,
+                is_latest_turn: true,
+            },
+            || {},
+        )
+        .unwrap();
+        assert!(!fork_res.opening_prompt_copied);
+        assert!(fork_res.message.to_ascii_lowercase().contains("failed to copy"));
+
+        let handoff_res = execute_branch_session(
+            &store,
+            &watch_roots,
+            &worktrees_root,
+            &driver,
+            BranchRequest {
+                harness: HarnessKind::Antigravity,
+                source_session_id: "conv-99".to_string(),
+                source_file_path: ag_file.to_string_lossy().into_owned(),
+                source_cwd: "".to_string(),
+                target_turn_id: "step-0".to_string(),
+                target_turn_index: 1,
+                target_anchor_id: "step-1".to_string(),
+                label: "handoff-fail".to_string(),
+                notes: "".to_string(),
+                excluded_turn_ids: Vec::new(),
+                selected_turn_ids: vec!["step-0".to_string()],
+                isolate_worktree: false,
+                worktree_base: None,
+                opening_prompt: Some("Start".to_string()),
+                is_latest_turn: false,
+            },
+            || {},
+        )
+        .unwrap();
+        assert!(!handoff_res.opening_prompt_copied);
+        assert!(handoff_res.message.to_ascii_lowercase().contains("failed to copy"));
+    }
+
+    #[test]
+    fn remove_worktree_clears_branch_edge_worktree_path_and_preserves_others() {
+        let dir = tempdir().unwrap();
+        let repo_root = dir.path().join("repo");
+        let wt_root = dir.path().join("worktrees");
+        fs::create_dir_all(&repo_root).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo_root)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        fs::write(repo_root.join("README.md"), "hello\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+
+        let wt = git::create_isolated_worktree(
+            &repo_root,
+            &wt_root,
+            "cleanup-test",
+            WorktreeBase::CurrentWorkingTree,
+        )
+        .unwrap();
+
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_worktree(&wt).unwrap();
+        store
+            .insert_branch_edge(&BranchEdge {
+                child_session_id: "child-removed".to_string(),
+                parent_session_id: "parent".to_string(),
+                parent_turn_id: "t1".to_string(),
+                parent_turn_index: 1,
+                harness: HarnessKind::Claude,
+                branch_kind: BranchKind::NativeFork,
+                label: "cleanup-test".to_string(),
+                notes: "".to_string(),
+                worktree_path: Some(wt.path.clone()),
+                git_base_ref: Some(wt.base_ref.clone()),
+                created_at: "2026-12-22T01:00:00Z".to_string(),
+            })
+            .unwrap();
+        store
+            .insert_branch_edge(&BranchEdge {
+                child_session_id: "child-other".to_string(),
+                parent_session_id: "parent".to_string(),
+                parent_turn_id: "t1".to_string(),
+                parent_turn_index: 1,
+                harness: HarnessKind::Claude,
+                branch_kind: BranchKind::NativeFork,
+                label: "other-wt".to_string(),
+                notes: "".to_string(),
+                worktree_path: Some("/tmp/other-wt".to_string()),
+                git_base_ref: Some(wt.base_ref.clone()),
+                created_at: "2026-12-22T01:01:00Z".to_string(),
+            })
+            .unwrap();
+
+        execute_remove_worktree(&store, &repo_root, &wt.path, false).unwrap();
+
+        assert!(store.list_worktrees().unwrap().is_empty());
+        let edges = store.list_branch_edges().unwrap();
+        let removed_edge = edges.iter().find(|e| e.child_session_id == "child-removed").unwrap();
+        let other_edge = edges.iter().find(|e| e.child_session_id == "child-other").unwrap();
+        assert!(removed_edge.worktree_path.is_none());
+        assert_eq!(other_edge.worktree_path.as_deref(), Some("/tmp/other-wt"));
+    }
+
+    #[test]
+    fn list_sessions_from_cache_scans_once_then_serves_enriched_cache() {
+        let dir = tempdir().unwrap();
+        let watch_roots = WatchRoots {
+            claude_projects: dir.path().join("claude"),
+            codex_sessions: dir.path().join("codex"),
+            antigravity_brain: dir.path().join("agy"),
+        };
+        let store = Store::open_in_memory().unwrap();
+        let cache = Mutex::new(Vec::new());
+        let initial_scan_done = AtomicBool::new(false);
+
+        let claude_file = watch_roots.claude_projects.join("-tmp-r").join("s1.jsonl");
+        fs::create_dir_all(claude_file.parent().unwrap()).unwrap();
+        fs::write(
+            &claude_file,
+            [
+                json!({
+                    "type": "user",
+                    "uuid": "u1",
+                    "parentUuid": null,
+                    "sessionId": "s1",
+                    "cwd": "/tmp/r",
+                    "timestamp": "2026-12-22T01:00:00Z",
+                    "message": { "role": "user", "content": "hi" }
+                }),
+            ]
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let first = list_sessions_from_cache(&store, &watch_roots, &cache, &initial_scan_done);
+        assert!(initial_scan_done.load(Ordering::Acquire));
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].id, "s1");
+
+        // Remove the file from disk; subsequent call should serve directly from cache.
+        fs::remove_file(&claude_file).unwrap();
+        store
+            .insert_branch_edge(&BranchEdge {
+                child_session_id: "s1".to_string(),
+                parent_session_id: "parent".to_string(),
+                parent_turn_id: "t1".to_string(),
+                parent_turn_index: 1,
+                harness: HarnessKind::Claude,
+                branch_kind: BranchKind::NativeFork,
+                label: "cached-label".to_string(),
+                notes: "".to_string(),
+                worktree_path: Some("/tmp/wt-1".to_string()),
+                git_base_ref: None,
+                created_at: "2026-12-22T01:01:00Z".to_string(),
+            })
+            .unwrap();
+
+        let second = list_sessions_from_cache(&store, &watch_roots, &cache, &initial_scan_done);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].id, "s1");
+        assert_eq!(second[0].branch_label.as_deref(), Some("cached-label"));
+        assert_eq!(second[0].worktree_path.as_deref(), Some("/tmp/wt-1"));
     }
 }

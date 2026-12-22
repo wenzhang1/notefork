@@ -6,9 +6,10 @@ import type { WorktreeView } from "../types/domain";
 export interface WorktreeManagerProps {
   onClose: () => void;
   onToast?: (text: string, tone?: "info" | "error") => void;
+  onRemoved?: () => Promise<void> | void;
 }
 
-export function WorktreeManager({ onClose, onToast }: WorktreeManagerProps) {
+export function WorktreeManager({ onClose, onToast, onRemoved }: WorktreeManagerProps) {
   const { t } = useI18n();
   const [worktrees, setWorktrees] = useState<WorktreeView[]>([]);
   const [loading, setLoading] = useState(true);
@@ -35,6 +36,9 @@ export function WorktreeManager({ onClose, onToast }: WorktreeManagerProps) {
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) {
+        return;
+      }
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
@@ -67,6 +71,7 @@ export function WorktreeManager({ onClose, onToast }: WorktreeManagerProps) {
       await tauriApi.removeWorktree(wt.record.repo_root, wt.record.path, force);
       setConfirmForcePath(null);
       await loadWorktrees();
+      await onRemoved?.();
       onToast?.(t("toast.worktreeRemoved"));
     } catch (err) {
       setErrorMsg(String(err));
