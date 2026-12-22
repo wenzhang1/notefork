@@ -6,8 +6,8 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::adapters::{
-    atomic_write, extract_headings, parse_complete_lines, truncate_chars, AdapterError,
-    ForkedSessionResult, Result,
+    atomic_write, extract_headings, file_mtime_rfc3339, parse_complete_lines,
+    read_bounded_head_tail, truncate_chars, AdapterError, ForkedSessionResult, Result,
 };
 use crate::models::{AssistantBlock, HarnessKind, SessionSummary, ToolCallSummary, Turn};
 
@@ -68,6 +68,115 @@ pub fn parse_claude_session(path: &Path) -> Result<(SessionSummary, Vec<Turn>)> 
     };
 
     Ok((summary, turns))
+}
+
+/// Fast bounded summary parser for session-list indexing and live watcher updates.
+/// Reads at most 512 KB head + 64 KB tail without loading multi-MB transcripts.
+pub fn parse_claude_summary_fast(path: &Path) -> Result<SessionSummary> {
+    let (head, tail, _is_windowed) = read_bounded_head_tail(path)?;
+    let (head_lines, _) = parse_complete_lines(&head);
+    let (tail_lines, _) = parse_complete_lines(&tail);
+
+    let mut valid_records = 0usize;
+    let mut id: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut updated_at: Option<String> = None;
+    let mut turn_count = 0usize;
+    let mut last_context_tokens: Option<u64> = None;
+    let mut last_cache_read_tokens: Option<u64> = None;
+
+    for line in head_lines.into_iter().chain(tail_lines.into_iter()) {
+        let Ok(rec) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        valid_records += 1;
+
+        if let Some(sid) = rec
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            id = Some(sid.to_string());
+        }
+        if let Some(c) = rec
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            cwd = Some(c.to_string());
+        }
+        if let Some(ts) = rec
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            updated_at = Some(ts.to_string());
+        }
+        if !is_sidechain(&rec) && !is_meta(&rec) {
+            if let Some(user_text) = extract_human_user_text(&rec) {
+                turn_count += 1;
+                if title.is_none() {
+                    let derived = derive_title(&user_text);
+                    if !derived.is_empty() {
+                        title = Some(derived);
+                    }
+                }
+            } else if rec_type(&rec) == Some("assistant") {
+                if let Some(usage) = rec.get("message").and_then(|m| m.get("usage")) {
+                    let input = usage
+                        .get("input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let cache_create = usage
+                        .get("cache_creation_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let cache_read = usage
+                        .get("cache_read_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    if input > 0 || cache_create > 0 || cache_read > 0 {
+                        last_context_tokens = Some(input + cache_create + cache_read);
+                        last_cache_read_tokens = Some(cache_read);
+                    }
+                }
+            }
+        }
+    }
+
+    if valid_records == 0 {
+        return Err(AdapterError::InvalidForkRequest(
+            "no valid JSONL records in Claude session".to_string(),
+        ));
+    }
+
+    let id = id
+        .or_else(|| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    let title = title.unwrap_or_else(|| id.clone());
+    let updated_at = updated_at
+        .or_else(|| file_mtime_rfc3339(path))
+        .unwrap_or_default();
+
+    Ok(SessionSummary {
+        id,
+        harness: HarnessKind::Claude,
+        title,
+        cwd: cwd.unwrap_or_default(),
+        file_path: path.to_string_lossy().into_owned(),
+        updated_at,
+        turn_count,
+        last_context_tokens,
+        last_cache_read_tokens,
+        branch_parent_id: None,
+        branch_label: None,
+        worktree_path: None,
+    })
 }
 
 pub fn fork_claude_session(

@@ -1,9 +1,12 @@
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, SecondsFormat, Utc};
 use thiserror::Error;
 use uuid::Uuid;
+
+use crate::models::{HarnessKind, SessionSummary};
 
 pub mod antigravity;
 pub mod claude;
@@ -177,6 +180,71 @@ pub fn parse_complete_lines(bytes: &[u8]) -> (Vec<&[u8]>, usize) {
         .filter(|line| !line.iter().all(|b| b.is_ascii_whitespace()))
         .collect();
     (lines, consumed)
+}
+
+pub(crate) const MAX_SUMMARY_HEAD_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_SUMMARY_TAIL_BYTES: usize = 64 * 1024;
+
+pub fn parse_summary_fast(harness: HarnessKind, path: &Path) -> Result<SessionSummary> {
+    match harness {
+        HarnessKind::Claude => claude::parse_claude_summary_fast(path),
+        HarnessKind::Codex => codex::parse_codex_summary_fast(path),
+        HarnessKind::Antigravity => antigravity::parse_antigravity_summary_fast(path),
+    }
+}
+
+pub(crate) fn file_mtime_rfc3339(path: &Path) -> Option<String> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    let dt: DateTime<Utc> = modified.into();
+    Some(dt.to_rfc3339_opts(SecondsFormat::Secs, true))
+}
+
+/// Reads a bounded head (up to 512 KB) and tail (up to 64 KB) window from `path` so
+/// session-list indexing stays O(1) even on hundreds-of-MB JSONL rollouts.
+/// Returns `(head_bytes, tail_bytes, is_windowed)`.
+pub(crate) fn read_bounded_head_tail(path: &Path) -> Result<(Vec<u8>, Vec<u8>, bool)> {
+    let mut file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    if file_len <= MAX_SUMMARY_HEAD_BYTES as u64 {
+        let mut head = Vec::with_capacity(file_len as usize);
+        file.read_to_end(&mut head)?;
+        return Ok((head, Vec::new(), false));
+    }
+
+    let mut head = vec![0u8; MAX_SUMMARY_HEAD_BYTES];
+    let n = read_up_to(&mut file, &mut head)?;
+    head.truncate(n);
+
+    let tail_len = (MAX_SUMMARY_TAIL_BYTES as u64).min(file_len);
+    let tail_start = file_len - tail_len;
+    file.seek(SeekFrom::Start(tail_start))?;
+    let mut tail = vec![0u8; tail_len as usize];
+    let tn = read_up_to(&mut file, &mut tail)?;
+    tail.truncate(tn);
+
+    // Drop any partial first line in the tail window when seeking into the middle of the file.
+    if tail_start > 0 {
+        if let Some(first_nl) = tail.iter().position(|&b| b == b'\n') {
+            tail = tail[first_nl + 1..].to_vec();
+        } else {
+            tail.clear();
+        }
+    }
+
+    Ok((head, tail, true))
+}
+
+fn read_up_to(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut total = 0;
+    while total < buf.len() {
+        match file.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
 }
 
 pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {

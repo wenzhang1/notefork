@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
@@ -40,7 +39,7 @@ pub struct AppState {
     pub driver: Arc<dyn PlatformDriver>,
     pub overlay: Arc<Mutex<OverlayState>>,
     pub sessions_cache: Arc<Mutex<Vec<SessionSummary>>>,
-    pub initial_scan_done: Arc<AtomicBool>,
+    pub initial_scan_done: Arc<Mutex<bool>>,
 }
 
 pub(crate) fn sort_summaries(summaries: &mut [SessionSummary]) {
@@ -88,13 +87,7 @@ pub(crate) fn merge_sessions_cache(
 }
 
 pub(crate) fn parse_session_summary(harness: HarnessKind, path: &Path) -> Option<SessionSummary> {
-    match harness {
-        HarnessKind::Claude => claude::parse_claude_session(path).ok().map(|(s, _)| s),
-        HarnessKind::Codex => codex::parse_codex_session(path).ok().map(|(s, _)| s),
-        HarnessKind::Antigravity => antigravity::parse_antigravity_session(path)
-            .ok()
-            .map(|(s, _)| s),
-    }
+    crate::adapters::parse_summary_fast(harness, path).ok()
 }
 
 pub(crate) fn hide_main_window(app: &AppHandle) {
@@ -531,17 +524,28 @@ pub(crate) fn execute_return_to_branch(
     })
 }
 
+pub(crate) fn ensure_initial_scan(
+    watch_roots: &WatchRoots,
+    sessions_cache: &Mutex<Vec<SessionSummary>>,
+    initial_scan_done: &Mutex<bool>,
+) {
+    let mut done = initial_scan_done
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !*done {
+        let scanned = SessionIndexer::scan_all(watch_roots);
+        merge_sessions_cache(sessions_cache, scanned);
+        *done = true;
+    }
+}
+
 pub(crate) fn list_sessions_from_cache(
     store: &Store,
     watch_roots: &WatchRoots,
     sessions_cache: &Mutex<Vec<SessionSummary>>,
-    initial_scan_done: &AtomicBool,
+    initial_scan_done: &Mutex<bool>,
 ) -> Vec<SessionSummary> {
-    if !initial_scan_done.load(Ordering::Acquire) {
-        let scanned = SessionIndexer::scan_all(watch_roots);
-        merge_sessions_cache(sessions_cache, scanned);
-        initial_scan_done.store(true, Ordering::Release);
-    }
+    ensure_initial_scan(watch_roots, sessions_cache, initial_scan_done);
     let mut summaries = sessions_cache
         .lock()
         .map(|guard| guard.clone())
@@ -695,7 +699,11 @@ pub async fn branch_session_cmd(
             || hide_main_window(&app),
         )?;
         // Refresh cache with the newly forked session so list_sessions sees it immediately.
-        if result.new_session_id.is_some() && initial_scan_done.load(Ordering::Acquire) {
+        let already_scanned = initial_scan_done
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(false);
+        if result.new_session_id.is_some() && already_scanned {
             let scanned = SessionIndexer::scan_all(&watch_roots);
             merge_sessions_cache(&sessions_cache, scanned);
         }
@@ -1739,7 +1747,7 @@ mod tests {
         };
         let store = Store::open_in_memory().unwrap();
         let cache = Mutex::new(Vec::new());
-        let initial_scan_done = AtomicBool::new(false);
+        let initial_scan_done = Mutex::new(false);
 
         let claude_file = watch_roots.claude_projects.join("-tmp-r").join("s1.jsonl");
         fs::create_dir_all(claude_file.parent().unwrap()).unwrap();
@@ -1765,7 +1773,7 @@ mod tests {
         .unwrap();
 
         let first = list_sessions_from_cache(&store, &watch_roots, &cache, &initial_scan_done);
-        assert!(initial_scan_done.load(Ordering::Acquire));
+        assert!(*initial_scan_done.lock().unwrap());
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].id, "s1");
 

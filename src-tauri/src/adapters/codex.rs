@@ -7,8 +7,8 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::adapters::{
-    atomic_write, extract_headings, parse_complete_lines, truncate_chars, AdapterError,
-    ForkedSessionResult, Result,
+    atomic_write, extract_headings, file_mtime_rfc3339, parse_complete_lines,
+    read_bounded_head_tail, truncate_chars, AdapterError, ForkedSessionResult, Result,
 };
 use crate::models::{AssistantBlock, HarnessKind, SessionSummary, ToolCallSummary, Turn};
 
@@ -62,6 +62,123 @@ pub fn parse_codex_session(path: &Path) -> Result<(SessionSummary, Vec<Turn>)> {
     };
 
     Ok((summary, analysis.turns))
+}
+
+/// Fast bounded summary parser for session-list indexing and live watcher updates.
+/// Reads at most 512 KB head + 64 KB tail without loading hundreds-of-MB rollouts.
+pub fn parse_codex_summary_fast(path: &Path) -> Result<SessionSummary> {
+    let (head, tail, _is_windowed) = read_bounded_head_tail(path)?;
+    let (head_lines, _) = parse_complete_lines(&head);
+    let (tail_lines, _) = parse_complete_lines(&tail);
+
+    let mut valid_records = 0usize;
+    let mut id: Option<String> = None;
+    let mut parent_thread_id: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut updated_at: Option<String> = None;
+    let mut turn_count = 0usize;
+    let mut last_context_tokens: Option<u64> = None;
+    let mut last_cache_read_tokens: Option<u64> = None;
+
+    for line in head_lines.into_iter().chain(tail_lines.into_iter()) {
+        let Ok(rec) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        valid_records += 1;
+
+        if let Some(ts) = rec_timestamp(&rec) {
+            updated_at = Some(ts.to_string());
+        }
+        if let Some(c) = record_cwd(&rec) {
+            cwd = Some(c.to_string());
+        }
+
+        match rec_type(&rec) {
+            Some("session_meta") => {
+                if let Some(payload) = rec.get("payload") {
+                    if let Some(sid) = payload
+                        .get("session_id")
+                        .or_else(|| payload.get("id"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        id = Some(sid.to_string());
+                    }
+                    if let Some(parent) = payload
+                        .get("parent_thread_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        parent_thread_id = Some(parent.to_string());
+                    }
+                }
+            }
+            Some("response_item") => {
+                if let Some(payload) = rec.get("payload") {
+                    if payload.get("type").and_then(Value::as_str) == Some("message")
+                        && payload.get("role").and_then(Value::as_str) == Some("user")
+                    {
+                        if let Some(user_text) = extract_content_text(
+                            payload.get("content"),
+                            &["input_text", "text", "output_text"],
+                        ) {
+                            turn_count += 1;
+                            if title.is_none() {
+                                let derived = derive_title(&user_text);
+                                if !derived.is_empty() {
+                                    title = Some(derived);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Some("token_usage_record") => {
+                if let Some(usage) = rec.get("payload").and_then(|p| p.get("usage")) {
+                    if let Some(input) = usage.get("input_tokens").and_then(Value::as_u64) {
+                        last_context_tokens = Some(input);
+                        last_cache_read_tokens =
+                            usage.get("cached_input_tokens").and_then(Value::as_u64);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if valid_records == 0 {
+        return Err(AdapterError::InvalidForkRequest(
+            "no valid JSONL records in Codex session".to_string(),
+        ));
+    }
+
+    let id = id
+        .or_else(|| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    let title = title.unwrap_or_else(|| id.clone());
+    let updated_at = updated_at
+        .or_else(|| file_mtime_rfc3339(path))
+        .unwrap_or_default();
+
+    Ok(SessionSummary {
+        id,
+        harness: HarnessKind::Codex,
+        title,
+        cwd: cwd.unwrap_or_default(),
+        file_path: path.to_string_lossy().into_owned(),
+        updated_at,
+        turn_count,
+        last_context_tokens,
+        last_cache_read_tokens,
+        branch_parent_id: parent_thread_id,
+        branch_label: None,
+        worktree_path: None,
+    })
 }
 
 pub fn fork_codex_session(

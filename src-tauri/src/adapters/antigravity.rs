@@ -5,7 +5,10 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::adapters::{extract_headings, parse_complete_lines, truncate_chars, Result};
+use crate::adapters::{
+    extract_headings, file_mtime_rfc3339, parse_complete_lines, read_bounded_head_tail,
+    truncate_chars, AdapterError, Result,
+};
 use crate::models::{AssistantBlock, HarnessKind, SessionSummary, ToolCallSummary, Turn};
 
 const SUMMARY_MAX_CHARS: usize = 240;
@@ -175,6 +178,96 @@ pub fn parse_antigravity_session(transcript_path: &Path) -> Result<(SessionSumma
     };
 
     Ok((summary, built_turns))
+}
+
+/// Fast bounded summary parser for Antigravity transcripts.
+/// Reads at most 512 KB head + 64 KB tail of `transcript.jsonl` and NEVER loads
+/// `transcript_full.jsonl` during session listing.
+pub fn parse_antigravity_summary_fast(transcript_path: &Path) -> Result<SessionSummary> {
+    let (head, tail, _is_windowed) = read_bounded_head_tail(transcript_path)?;
+    let (head_lines, _) = parse_complete_lines(&head);
+    let (tail_lines, _) = parse_complete_lines(&tail);
+
+    let mut valid_records = 0usize;
+    let mut cwd = String::new();
+    let mut title: Option<String> = None;
+    let mut updated_at: Option<String> = None;
+    let mut turn_count = 0usize;
+    let mut last_context_tokens: Option<u64> = None;
+    let mut last_cache_read_tokens: Option<u64> = None;
+
+    for line in head_lines.into_iter().chain(tail_lines.into_iter()) {
+        let Ok(rec) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        valid_records += 1;
+
+        if let Some(c) = rec
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            cwd = c.to_string();
+        }
+        let created_at = rec
+            .get("created_at")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+
+        match rec.get("type").and_then(Value::as_str) {
+            Some("USER_INPUT") => {
+                if let Some(ts) = created_at {
+                    updated_at = Some(ts.to_string());
+                }
+                turn_count += 1;
+                if title.is_none() {
+                    if let Some(content) = rec.get("content").and_then(Value::as_str) {
+                        let derived = derive_title(content);
+                        if !derived.is_empty() {
+                            title = Some(derived);
+                        }
+                    }
+                }
+            }
+            Some("PLANNER_RESPONSE") => {
+                if let Some(ts) = created_at {
+                    updated_at = Some(ts.to_string());
+                }
+                if let Some(input) = rec.get("input_tokens").and_then(Value::as_u64) {
+                    last_context_tokens = Some(input);
+                    last_cache_read_tokens = rec.get("cache_read_tokens").and_then(Value::as_u64);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if valid_records == 0 {
+        return Err(AdapterError::InvalidForkRequest(
+            "no valid JSONL records in Antigravity transcript".to_string(),
+        ));
+    }
+
+    let id = derive_session_id(transcript_path);
+    let title = title.unwrap_or_else(|| id.clone());
+    let updated_at = updated_at
+        .or_else(|| file_mtime_rfc3339(transcript_path))
+        .unwrap_or_default();
+
+    Ok(SessionSummary {
+        id,
+        harness: HarnessKind::Antigravity,
+        title,
+        cwd,
+        file_path: transcript_path.to_string_lossy().into_owned(),
+        updated_at,
+        turn_count,
+        last_context_tokens,
+        last_cache_read_tokens,
+        branch_parent_id: None,
+        branch_label: None,
+        worktree_path: None,
+    })
 }
 
 pub fn build_antigravity_handoff(

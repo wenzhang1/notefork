@@ -7,7 +7,6 @@ pub mod store;
 pub mod watcher;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
@@ -17,12 +16,12 @@ use tauri::{AppHandle, Emitter, LogicalSize, Manager, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 use crate::commands::{
-    merge_sessions_cache, parse_session_summary, upsert_session_cache_entry, AppState, OverlayState,
+    ensure_initial_scan, parse_session_summary, upsert_session_cache_entry, AppState, OverlayState,
 };
 use crate::macos::{MacOsDriver, NOTEFORK_BUNDLE_ID};
 use crate::models::{FrontmostApp, HarnessKind, OverlayContext, SessionSummary};
 use crate::store::Store;
-use crate::watcher::{SessionIndexer, SessionWatcher, WatchRoots, WatcherEvent};
+use crate::watcher::{SessionWatcher, WatchRoots, WatcherEvent};
 
 struct WatcherGuard(#[allow(dead_code)] Mutex<Option<SessionWatcher>>);
 
@@ -213,7 +212,7 @@ pub fn run() {
     let driver: Arc<dyn crate::macos::PlatformDriver> = Arc::new(MacOsDriver);
 
     let sessions_cache = Arc::new(Mutex::new(Vec::new()));
-    let initial_scan_done = Arc::new(AtomicBool::new(false));
+    let initial_scan_done = Arc::new(Mutex::new(false));
     let app_state = AppState {
         store: Arc::new(store),
         watch_roots: watch_roots.clone(),
@@ -275,9 +274,7 @@ pub fn run() {
             let _ = std::thread::Builder::new()
                 .name("notefork-initial-index".to_string())
                 .spawn(move || {
-                    let scanned = SessionIndexer::scan_all(&init_roots);
-                    merge_sessions_cache(&init_cache, scanned);
-                    init_done.store(true, Ordering::Release);
+                    ensure_initial_scan(&init_roots, &init_cache, &init_done);
                 });
 
             let watcher_handle = handle.clone();

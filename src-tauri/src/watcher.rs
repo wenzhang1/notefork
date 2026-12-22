@@ -4,17 +4,18 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::adapters::{antigravity, claude, codex, parse_complete_lines};
+use crate::adapters::{parse_complete_lines, parse_summary_fast};
 use crate::models::{HarnessKind, SessionSummary};
 
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(150);
 const SESSION_ID_SCAN_LINES: usize = 32;
+pub const MAX_SESSIONS_PER_HARNESS: usize = 150;
 
 #[derive(Debug, Error)]
 pub enum WatcherError {
@@ -89,28 +90,38 @@ pub struct SessionIndexer;
 impl SessionIndexer {
     /// Scans all existing harness root directories and returns discovered sessions
     /// sorted newest-first by `updated_at`. Missing roots and unreadable/corrupt files
-    /// are skipped gracefully.
+    /// are skipped gracefully. Uses bounded fast summary scanning capped at
+    /// `MAX_SESSIONS_PER_HARNESS` newest files per harness by mtime so multi-GB
+    /// histories index in milliseconds instead of minutes.
     pub fn scan_all(roots: &WatchRoots) -> Vec<SessionSummary> {
+        Self::scan_all_with_limit(roots, MAX_SESSIONS_PER_HARNESS)
+    }
+
+    pub fn scan_all_with_limit(roots: &WatchRoots, max_per_harness: usize) -> Vec<SessionSummary> {
         let mut summaries = Vec::new();
 
         let mut claude_files = Vec::new();
         collect_jsonl_files(&roots.claude_projects, true, &mut claude_files);
-        for path in claude_files {
-            if let Ok((summary, _turns)) = claude::parse_claude_session(&path) {
+        for path in newest_by_mtime(claude_files, max_per_harness) {
+            if let Ok(summary) = parse_summary_fast(HarnessKind::Claude, &path) {
                 summaries.push(summary);
             }
         }
 
         let mut codex_files = Vec::new();
         collect_jsonl_files(&roots.codex_sessions, false, &mut codex_files);
-        for path in codex_files {
-            if let Ok((summary, _turns)) = codex::parse_codex_session(&path) {
+        for path in newest_by_mtime(codex_files, max_per_harness) {
+            if let Ok(summary) = parse_summary_fast(HarnessKind::Codex, &path) {
                 summaries.push(summary);
             }
         }
 
-        for (_id, path) in discover_antigravity_transcripts(&roots.antigravity_brain) {
-            if let Ok((summary, _turns)) = antigravity::parse_antigravity_session(&path) {
+        let agy_files: Vec<PathBuf> = discover_antigravity_transcripts(&roots.antigravity_brain)
+            .into_iter()
+            .map(|(_id, path)| path)
+            .collect();
+        for path in newest_by_mtime(agy_files, max_per_harness) {
+            if let Ok(summary) = parse_summary_fast(HarnessKind::Antigravity, &path) {
                 summaries.push(summary);
             }
         }
@@ -123,6 +134,24 @@ impl SessionIndexer {
 
         summaries
     }
+}
+
+fn newest_by_mtime(paths: Vec<PathBuf>, limit: usize) -> Vec<PathBuf> {
+    let mut with_mtime: Vec<(SystemTime, PathBuf)> = paths
+        .into_iter()
+        .map(|p| {
+            let mtime = fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            (mtime, p)
+        })
+        .collect();
+    with_mtime.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    with_mtime
+        .into_iter()
+        .take(limit)
+        .map(|(_mtime, p)| p)
+        .collect()
 }
 
 pub struct SessionWatcher {
@@ -928,5 +957,146 @@ mod tests {
         assert_eq!(updates[0].0, HarnessKind::Claude);
         assert_eq!(updates[0].1, "sess-burst");
         assert_eq!(updates[0].2, session_file);
+    }
+
+    #[test]
+    fn scan_all_uses_bounded_fast_summary_for_large_files() {
+        let dir = tempdir().unwrap();
+        let roots = WatchRoots {
+            claude_projects: dir.path().join("claude"),
+            codex_sessions: dir.path().join("codex"),
+            antigravity_brain: dir.path().join("agy"),
+        };
+
+        // 2 MB+ Codex file with corrupt middle section (which full parse would fail on,
+        // proving the fast bounded scanner never reads the middle!).
+        let codex_file = roots
+            .codex_sessions
+            .join("2026")
+            .join("12")
+            .join("22")
+            .join("rollout-2026-12-22T01-00-00-codex-big.jsonl");
+        fs::create_dir_all(codex_file.parent().unwrap()).unwrap();
+        {
+            let mut f = File::create(&codex_file).unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({
+                    "timestamp": "2026-12-22T01:00:00Z",
+                    "type": "session_meta",
+                    "payload": {
+                        "id": "codex-big",
+                        "session_id": "codex-big",
+                        "parent_thread_id": "codex-parent",
+                        "cwd": "/tmp/big-repo"
+                    }
+                })
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({
+                    "timestamp": "2026-12-22T01:00:01Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{ "type": "input_text", "text": "Refactor huge repo" }]
+                    }
+                })
+            )
+            .unwrap();
+            // 1.5 MB of non-JSON middle padding outside head/tail windows
+            let pad = vec![b'X'; 1_500_000];
+            f.write_all(&pad).unwrap();
+            f.write_all(b"\n").unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({
+                    "timestamp": "2026-12-22T05:55:00Z",
+                    "type": "token_usage_record",
+                    "payload": {
+                        "usage": {
+                            "input_tokens": 64000,
+                            "cached_input_tokens": 58000,
+                            "output_tokens": 1200
+                        }
+                    }
+                })
+            )
+            .unwrap();
+        }
+
+        // Antigravity transcript with truncated content; sibling transcript_full.jsonl is a directory
+        // (unreadable as file) — fast summary must NEVER open transcript_full.jsonl!
+        let agy_logs = roots
+            .antigravity_brain
+            .join("agy-fast")
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&agy_logs).unwrap();
+        write_jsonl(
+            &agy_logs.join("transcript.jsonl"),
+            &[json!({
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-22T04:00:00Z",
+                "content": "Quick Antigravity question",
+                "truncated_fields": ["content"]
+            })],
+        );
+        fs::create_dir_all(agy_logs.join("transcript_full.jsonl")).unwrap();
+
+        let summaries = SessionIndexer::scan_all(&roots);
+        assert_eq!(summaries.len(), 2);
+        let codex = summaries.iter().find(|s| s.id == "codex-big").unwrap();
+        assert_eq!(codex.title, "Refactor huge repo");
+        assert_eq!(codex.cwd, "/tmp/big-repo");
+        assert_eq!(codex.branch_parent_id.as_deref(), Some("codex-parent"));
+        assert_eq!(codex.updated_at, "2026-12-22T05:55:00Z");
+        assert_eq!(codex.last_context_tokens, Some(64000));
+        assert_eq!(codex.last_cache_read_tokens, Some(58000));
+
+        let agy = summaries.iter().find(|s| s.id == "agy-fast").unwrap();
+        assert_eq!(agy.title, "Quick Antigravity question");
+    }
+
+    #[test]
+    fn scan_all_with_limit_caps_per_harness_keeping_newest_by_mtime() {
+        let dir = tempdir().unwrap();
+        let roots = WatchRoots {
+            claude_projects: dir.path().join("claude"),
+            codex_sessions: dir.path().join("codex"),
+            antigravity_brain: dir.path().join("agy"),
+        };
+
+        for i in 1..=4 {
+            let p = roots
+                .claude_projects
+                .join("-tmp-r")
+                .join(format!("c-{i}.jsonl"));
+            write_jsonl(
+                &p,
+                &[json!({
+                    "type": "user",
+                    "uuid": format!("u-{i}"),
+                    "parentUuid": null,
+                    "sessionId": format!("c-{i}"),
+                    "cwd": "/tmp/r",
+                    "timestamp": format!("2026-12-22T0{i}:00:00Z"),
+                    "message": { "role": "user", "content": format!("Prompt {i}") }
+                })],
+            );
+            // Ensure strictly increasing filesystem mtime
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let limited = SessionIndexer::scan_all_with_limit(&roots, 2);
+        assert_eq!(limited.len(), 2);
+        assert_eq!(limited[0].id, "c-4");
+        assert_eq!(limited[1].id, "c-3");
     }
 }
