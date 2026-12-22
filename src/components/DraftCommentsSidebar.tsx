@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import type { Annotation, OverlayContext, SessionSummary } from "../types/domain";
 
@@ -7,8 +7,7 @@ export interface DraftCommentsSidebarProps {
   sentCount: number;
   turnIndexById: Record<string, number>;
   activeAnnotationId: string | null;
-  extraNote: string;
-  onExtraNoteChange: (note: string) => void;
+  clearNoteNonce?: number;
   autoEnter: boolean;
   onAutoEnterChange: (next: boolean) => void;
   overlayContext: OverlayContext | null;
@@ -19,21 +18,20 @@ export interface DraftCommentsSidebarProps {
   onLocate: (annotation: Annotation) => void;
   onUpdateAnnotation: (annotation: Annotation, newBody: string) => void;
   onDeleteAnnotation: (annotationId: string) => void;
-  onSend: () => void;
-  onCopyOnly: () => void;
-  onPasteAnyway: () => void;
+  onSend: (extraNote: string) => void;
+  onCopyOnly: (extraNote: string) => void;
+  onPasteAnyway: (extraNote: string) => void;
   onCancelMismatch: () => void;
   onOpenAccessibilitySettings: () => void;
   onDismissAccessibility: () => void;
 }
 
-export function DraftCommentsSidebar({
+export const DraftCommentsSidebar = memo(function DraftCommentsSidebar({
   annotations,
   sentCount,
   turnIndexById,
   activeAnnotationId,
-  extraNote,
-  onExtraNoteChange,
+  clearNoteNonce = 0,
   autoEnter,
   onAutoEnterChange,
   overlayContext,
@@ -52,9 +50,16 @@ export function DraftCommentsSidebar({
   onDismissAccessibility,
 }: DraftCommentsSidebarProps) {
   const { t } = useI18n();
+  const [extraNote, setExtraNote] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingBody, setEditingBody] = useState("");
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
+  // Clear local note whenever switching sessions or after a successful send.
+  const selectedSessionId = selectedSession?.id ?? null;
+  useEffect(() => {
+    setExtraNote("");
+  }, [selectedSessionId, clearNoteNonce]);
 
   useEffect(() => {
     if (!activeAnnotationId) {
@@ -92,7 +97,7 @@ export function DraftCommentsSidebar({
           canSend
         ) {
           e.preventDefault();
-          onSend();
+          onSend(extraNote);
         }
       }}
     >
@@ -284,7 +289,7 @@ export function DraftCommentsSidebar({
             id="nf-extra-note"
             rows={2}
             value={extraNote}
-            onChange={(e) => onExtraNoteChange(e.target.value)}
+            onChange={(e) => setExtraNote(e.target.value)}
             placeholder={t("draft.extraNotePlaceholder")}
             className="w-full resize-none rounded-lg border nf-border bg-white/80 px-2.5 py-1.5 text-xs outline-none placeholder:text-neutral-400 focus:border-blue-500/60 dark:bg-neutral-800/70"
           />
@@ -323,14 +328,14 @@ export function DraftCommentsSidebar({
             <div className="mt-2 flex flex-wrap gap-1.5">
               <button
                 type="button"
-                onClick={onCopyOnly}
+                onClick={() => onCopyOnly(extraNote)}
                 className="rounded-md bg-white px-2 py-1 text-[11px] font-medium text-neutral-800 shadow-sm hover:bg-neutral-50 dark:bg-neutral-800 dark:text-neutral-100"
               >
                 {t("mismatch.copyClipboard")}
               </button>
               <button
                 type="button"
-                onClick={onPasteAnyway}
+                onClick={() => onPasteAnyway(extraNote)}
                 className="rounded-md bg-amber-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-amber-700"
               >
                 {t("mismatch.pasteAnyway")}
@@ -350,7 +355,7 @@ export function DraftCommentsSidebar({
           <button
             type="button"
             disabled={!canSend}
-            onClick={onSend}
+            onClick={() => onSend(extraNote)}
             className="flex-1 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-45"
           >
             {targetAppName
@@ -360,7 +365,7 @@ export function DraftCommentsSidebar({
           <button
             type="button"
             disabled={!canSend}
-            onClick={onCopyOnly}
+            onClick={() => onCopyOnly(extraNote)}
             title={t("draft.copyOnly")}
             className="rounded-lg border nf-border bg-white/80 px-2.5 py-1.5 text-xs font-medium text-neutral-700 transition-colors hover:bg-white disabled:cursor-not-allowed disabled:opacity-45 dark:bg-neutral-800/70 dark:text-neutral-200 dark:hover:bg-neutral-800"
           >
@@ -370,4 +375,4 @@ export function DraftCommentsSidebar({
       </div>
     </aside>
   );
-}
+});

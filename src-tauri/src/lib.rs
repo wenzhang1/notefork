@@ -6,6 +6,7 @@ pub mod models;
 pub mod store;
 pub mod watcher;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -212,6 +213,7 @@ pub fn run() {
     let driver: Arc<dyn crate::macos::PlatformDriver> = Arc::new(MacOsDriver);
 
     let sessions_cache = Arc::new(Mutex::new(Vec::new()));
+    let summary_by_path = Arc::new(Mutex::new(HashMap::new()));
     let initial_scan_done = Arc::new(Mutex::new(false));
     let app_state = AppState {
         store: Arc::new(store),
@@ -224,6 +226,7 @@ pub fn run() {
             current_hotkey: Some(prefs.hotkey.clone()),
         })),
         sessions_cache: Arc::clone(&sessions_cache),
+        summary_by_path,
         initial_scan_done: Arc::clone(&initial_scan_done),
     };
 
@@ -333,6 +336,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::list_sessions,
+            commands::list_sessions_page,
             commands::get_session_detail,
             commands::list_annotations,
             commands::save_annotation,

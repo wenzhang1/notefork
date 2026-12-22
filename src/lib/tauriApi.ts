@@ -12,6 +12,7 @@ import type {
   PendingLink,
   ReturnBranchResult,
   SessionDetail,
+  SessionPage,
   SessionSummary,
   UserPreferences,
   WorktreeView,
@@ -47,6 +48,20 @@ async function subscribeEvent<T>(
 export const tauriApi = {
   listSessions(): Promise<SessionSummary[]> {
     return invoke<SessionSummary[]>("list_sessions", undefined);
+  },
+
+  listSessionsPage(
+    harness: HarnessKind | null,
+    offset: number,
+    limit: number,
+    search: string | null = null,
+  ): Promise<SessionPage> {
+    return invoke<SessionPage>("list_sessions_page", {
+      harness,
+      offset,
+      limit,
+      search,
+    });
   },
 
   getSessionDetail(

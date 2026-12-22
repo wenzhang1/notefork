@@ -17,7 +17,7 @@ const TITLE_MAX_CHARS: usize = 80;
 
 pub fn parse_codex_session(path: &Path) -> Result<(SessionSummary, Vec<Turn>)> {
     let bytes = fs::read(path)?;
-    let records = parse_records(&bytes)?;
+    let records = parse_records_for_display(&bytes)?;
     let analysis = analyze_records(&records);
 
     let id = analysis
@@ -306,6 +306,56 @@ fn parse_records(bytes: &[u8]) -> Result<Vec<Value>> {
         records.push(serde_json::from_slice(line)?);
     }
     Ok(records)
+}
+
+/// Fast display-only parser that preserves 1-to-1 line indices with `parse_records`
+/// while skipping heavy `serde_json` deserialization of ignored record payloads
+/// (`item_completed`, `token_count`, `world_state`, `thread_settings_applied`,
+/// and giant `compacted` summary blobs).
+fn parse_records_for_display(bytes: &[u8]) -> Result<Vec<Value>> {
+    let (lines, _consumed) = parse_complete_lines(bytes);
+    let mut records = Vec::with_capacity(lines.len());
+    for line in lines {
+        if bytes_contains(line, b"\"type\":\"compacted\"")
+            || bytes_contains(line, b"\"type\": \"compacted\"")
+        {
+            records.push(serde_json::json!({ "type": "compacted" }));
+            continue;
+        }
+        if is_ignored_display_line(line) {
+            records.push(Value::Null);
+            continue;
+        }
+        records.push(serde_json::from_slice(line)?);
+    }
+    Ok(records)
+}
+
+fn is_ignored_display_line(line: &[u8]) -> bool {
+    if bytes_contains(line, b"\"type\":\"world_state\"")
+        || bytes_contains(line, b"\"type\": \"world_state\"")
+        || bytes_contains(line, b"\"type\":\"thread_settings_applied\"")
+        || bytes_contains(line, b"\"type\": \"thread_settings_applied\"")
+    {
+        return true;
+    }
+    if (bytes_contains(line, b"\"type\":\"event_msg\"")
+        || bytes_contains(line, b"\"type\": \"event_msg\""))
+        && !bytes_contains(line, b"task_complete")
+        && !bytes_contains(line, b"task_started")
+        && !bytes_contains(line, b"context_compacted")
+        && !bytes_contains(line, b"compacted")
+    {
+        return true;
+    }
+    false
+}
+
+fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 fn rec_type(rec: &Value) -> Option<&str> {

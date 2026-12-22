@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { useI18n } from "../i18n";
 import {
   computeCachePercent,
@@ -14,7 +14,7 @@ export interface TurnOutlineProps {
   onSelectTurn: (turn: Turn) => void;
 }
 
-export function TurnOutline({
+export const TurnOutline = memo(function TurnOutline({
   turns,
   activeTurnId,
   commentCountsByTurn,
@@ -158,4 +158,4 @@ export function TurnOutline({
       </div>
     </section>
   );
-}
+});

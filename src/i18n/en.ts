@@ -8,6 +8,9 @@ export const en = {
   "topBar.sessionPlaceholder": "Select a session...",
   "topBar.searchSessions": "Search sessions...",
   "topBar.noSessions": "No sessions found",
+  "topBar.loadingMore": "Loading more...",
+  "topBar.loadMore": "Load more (+10)",
+  "topBar.showingCount": "Showing {shown} of {total}",
   "topBar.summonedFrom": "Summoned from {app}",
   "topBar.langToggle": "EN / 中文",
   "topBar.worktrees": "Worktrees",
@@ -39,6 +42,7 @@ export const en = {
 
   // Markdown Reader
   "reader.empty": "Select a session from the top bar to begin reviewing.",
+  "reader.loading": "Loading session...",
   "reader.turnHeader": "Turn #{index}",
   "reader.userLabel": "You",
   "reader.assistantLabel": "Assistant",

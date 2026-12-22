@@ -380,6 +380,20 @@ function createMockBackend(overrides: Partial<MockBackendState> = {}): MockBacke
     switch (cmd) {
       case "list_sessions":
         return state.sessions;
+      case "list_sessions_page": {
+        const harness = (args?.harness as string | null | undefined) ?? null;
+        const offset = Number(args?.offset ?? 0);
+        const limit = Number(args?.limit ?? 10);
+        const filtered = harness
+          ? state.sessions.filter((s) => s.harness === harness)
+          : state.sessions;
+        const slice = filtered.slice(offset, offset + limit);
+        return {
+          sessions: slice,
+          total: filtered.length,
+          has_more: offset + slice.length < filtered.length,
+        };
+      }
       case "get_session_detail":
         if (args?.file_path === agySession.file_path) return agyDetail;
         if (args?.file_path === codexSession.file_path) return codexDetail;

@@ -230,6 +230,7 @@ interface MockOptions {
   prefs?: UserPreferences;
   dispatchResult?: DispatchResult;
   returnResult?: ReturnBranchResult;
+  handlers?: Record<string, (args?: Record<string, unknown>) => unknown>;
 }
 
 function setupMockBackend(opts: MockOptions = {}) {
@@ -243,9 +244,35 @@ function setupMockBackend(opts: MockOptions = {}) {
   const prefs = opts.prefs ?? basePrefs;
 
   mockInvoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+    if (opts.handlers && cmd in opts.handlers) {
+      return opts.handlers[cmd](args);
+    }
     switch (cmd) {
       case "list_sessions":
         return sessions;
+      case "list_sessions_page": {
+        const harness = args?.harness ? String(args.harness) : null;
+        const search = args?.search ? String(args.search).trim().toLowerCase() : "";
+        const offset = Number(args?.offset ?? 0);
+        const limit = Number(args?.limit ?? 10);
+        const filtered = sessions.filter((s) => {
+          if (harness && s.harness !== harness) return false;
+          if (
+            search &&
+            !s.title.toLowerCase().includes(search) &&
+            !s.cwd.toLowerCase().includes(search)
+          ) {
+            return false;
+          }
+          return true;
+        });
+        const slice = filtered.slice(offset, offset + limit);
+        return {
+          sessions: slice,
+          total: filtered.length,
+          has_more: offset + slice.length < filtered.length,
+        };
+      }
       case "get_session_detail":
         return args?.file_path === sessionChild.file_path ? childDetail : mainDetail;
       case "list_annotations": {
@@ -869,16 +896,24 @@ describe("Workbench UI", () => {
     // Keep an extra note while the SAME session updates -> syncs title/branch_label without clearing note.
     await user.type(screen.getByLabelText("Extra note (optional)"), "Keep during refresh");
     const prevImpl = mockInvoke.getMockImplementation()!;
+    const renamedSessions = [
+      {
+        ...sessionMain,
+        title: "Auth Refactor (Renamed)",
+        branch_label: "main-v2",
+      },
+      sessionChild,
+    ];
     mockInvoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === "list_sessions") {
-        return [
-          {
-            ...sessionMain,
-            title: "Auth Refactor (Renamed)",
-            branch_label: "main-v2",
-          },
-          sessionChild,
-        ];
+        return renamedSessions;
+      }
+      if (cmd === "list_sessions_page") {
+        return {
+          sessions: renamedSessions,
+          total: renamedSessions.length,
+          has_more: false,
+        };
       }
       return prevImpl(cmd, args);
     });
@@ -924,5 +959,81 @@ describe("Workbench UI", () => {
       expect(screen.getByText("Session mismatch detected")).toBeInTheDocument();
     });
     expect(mockInvoke).not.toHaveBeenCalledWith("dispatch_feedback_cmd", expect.anything());
+  });
+
+  it("loads_ten_sessions_initially_and_appends_next_ten_on_scroll_to_bottom", async () => {
+    const user = userEvent.setup();
+    const allFifteen: SessionSummary[] = Array.from({ length: 15 }, (_, idx) => ({
+      id: `sess-page-${idx + 1}`,
+      harness: "codex",
+      title: `Codex Session #${idx + 1}`,
+      cwd: "/tmp/codex",
+      file_path: `/tmp/codex/s${idx + 1}.jsonl`,
+      updated_at: `2026-12-22T01:${String(59 - idx).padStart(2, "0")}:00Z`,
+      turn_count: 1,
+      last_context_tokens: 10000,
+      last_cache_read_tokens: 9000,
+      branch_parent_id: null,
+      branch_label: null,
+      worktree_path: null,
+    }));
+
+    setupMockBackend({
+      sessions: allFifteen,
+      handlers: {
+        list_sessions_page: (args) => {
+          const offset = Number(args?.offset ?? 0);
+          const limit = Number(args?.limit ?? 10);
+          const slice = allFifteen.slice(offset, offset + limit);
+          return {
+            sessions: slice,
+            total: allFifteen.length,
+            has_more: offset + slice.length < allFifteen.length,
+          };
+        },
+      },
+    });
+
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("list_sessions_page", {
+        harness: null,
+        offset: 0,
+        limit: 10,
+        search: null,
+      });
+    });
+
+    // Open session picker dropdown
+    const pickerButton = await screen.findByRole("button", {
+      name: /Codex Session #1/i,
+    });
+    await user.click(pickerButton);
+
+    const listEl = await screen.findByTestId("session-picker-list");
+    expect(within(listEl).getByText("Codex Session #10")).toBeInTheDocument();
+    expect(within(listEl).queryByText("Codex Session #11")).not.toBeInTheDocument();
+    expect(within(listEl).getByText("Showing 10 of 15")).toBeInTheDocument();
+
+    // Simulate scrolling near the bottom of the dropdown list
+    Object.defineProperty(listEl, "scrollHeight", { value: 600, configurable: true });
+    Object.defineProperty(listEl, "clientHeight", { value: 280, configurable: true });
+    Object.defineProperty(listEl, "scrollTop", { value: 310, configurable: true });
+    fireEvent.scroll(listEl);
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("list_sessions_page", {
+        harness: null,
+        offset: 10,
+        limit: 10,
+        search: null,
+      });
+    });
+
+    await waitFor(() => {
+      expect(within(listEl).getByText("Codex Session #11")).toBeInTheDocument();
+      expect(within(listEl).getByText("Codex Session #15")).toBeInTheDocument();
+    });
   });
 });

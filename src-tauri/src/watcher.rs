@@ -11,11 +11,19 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::adapters::{parse_complete_lines, parse_summary_fast};
-use crate::models::{HarnessKind, SessionSummary};
+use crate::models::{HarnessKind, SessionPage, SessionSummary};
 
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(150);
 const SESSION_ID_SCAN_LINES: usize = 32;
-pub const MAX_SESSIONS_PER_HARNESS: usize = 150;
+pub const MAX_SESSIONS_PER_HARNESS: usize = 20;
+const MAX_SEARCH_SCAN_ENTRIES: usize = 250;
+
+#[derive(Debug, Clone)]
+pub struct CatalogEntry {
+    pub mtime: SystemTime,
+    pub harness: HarnessKind,
+    pub path: PathBuf,
+}
 
 #[derive(Debug, Error)]
 pub enum WatcherError {
@@ -134,6 +142,161 @@ impl SessionIndexer {
 
         summaries
     }
+
+    /// Lightweight filesystem discovery (`read_dir` + `stat` mtime only — zero JSONL
+    /// bytes read). Sorted newest-first by `mtime`.
+    pub fn discover_catalog(
+        roots: &WatchRoots,
+        harness_filter: Option<HarnessKind>,
+    ) -> Vec<CatalogEntry> {
+        let mut entries = Vec::new();
+        let include = |h: HarnessKind| harness_filter.is_none() || harness_filter == Some(h);
+
+        if include(HarnessKind::Claude) {
+            let mut claude_files = Vec::new();
+            collect_jsonl_files(&roots.claude_projects, true, &mut claude_files);
+            for path in claude_files {
+                let mtime = fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                entries.push(CatalogEntry {
+                    mtime,
+                    harness: HarnessKind::Claude,
+                    path,
+                });
+            }
+        }
+
+        if include(HarnessKind::Codex) {
+            let mut codex_files = Vec::new();
+            collect_jsonl_files(&roots.codex_sessions, false, &mut codex_files);
+            for path in codex_files {
+                let mtime = fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                entries.push(CatalogEntry {
+                    mtime,
+                    harness: HarnessKind::Codex,
+                    path,
+                });
+            }
+        }
+
+        if include(HarnessKind::Antigravity) {
+            for (_id, path) in discover_antigravity_transcripts(&roots.antigravity_brain) {
+                let mtime = fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                entries.push(CatalogEntry {
+                    mtime,
+                    harness: HarnessKind::Antigravity,
+                    path,
+                });
+            }
+        }
+
+        entries.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| b.path.cmp(&a.path)));
+        entries
+    }
+
+    /// Lazily scans a single page of sessions (`limit` items starting from `offset`)
+    /// using `summary_cache` keyed by `(path, mtime)` so only newly visible files are read.
+    pub fn scan_page(
+        roots: &WatchRoots,
+        harness_filter: Option<HarnessKind>,
+        offset: usize,
+        limit: usize,
+        search: Option<&str>,
+        summary_cache: &mut HashMap<PathBuf, (SystemTime, SessionSummary)>,
+    ) -> SessionPage {
+        let catalog = Self::discover_catalog(roots, harness_filter);
+        let limit = limit.max(1);
+        let query = search
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(str::to_ascii_lowercase);
+
+        if let Some(q) = query {
+            let mut matched = Vec::new();
+            let mut skipped = 0usize;
+            let mut has_more = false;
+            let mut total_scanned_matches = 0usize;
+
+            for entry in catalog.iter().take(MAX_SEARCH_SCAN_ENTRIES) {
+                let Some(summary) = get_or_parse_cached(entry, summary_cache) else {
+                    continue;
+                };
+                let matches = summary.title.to_ascii_lowercase().contains(&q)
+                    || summary.cwd.to_ascii_lowercase().contains(&q)
+                    || summary.id.to_ascii_lowercase().contains(&q)
+                    || summary
+                        .branch_label
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .contains(&q);
+                if !matches {
+                    continue;
+                }
+                total_scanned_matches += 1;
+                if skipped < offset {
+                    skipped += 1;
+                    continue;
+                }
+                if matched.len() < limit {
+                    matched.push(summary);
+                } else {
+                    has_more = true;
+                }
+            }
+
+            return SessionPage {
+                sessions: matched,
+                total: total_scanned_matches,
+                has_more,
+            };
+        }
+
+        let total = catalog.len();
+        if offset >= total {
+            return SessionPage {
+                sessions: Vec::new(),
+                total,
+                has_more: false,
+            };
+        }
+
+        let mut sessions = Vec::with_capacity(limit);
+        let mut cursor = offset;
+        while cursor < total && sessions.len() < limit {
+            let entry = &catalog[cursor];
+            cursor += 1;
+            if let Some(summary) = get_or_parse_cached(entry, summary_cache) {
+                sessions.push(summary);
+            }
+        }
+
+        let has_more = cursor < total;
+        SessionPage {
+            sessions,
+            total,
+            has_more,
+        }
+    }
+}
+
+fn get_or_parse_cached(
+    entry: &CatalogEntry,
+    summary_cache: &mut HashMap<PathBuf, (SystemTime, SessionSummary)>,
+) -> Option<SessionSummary> {
+    if let Some((cached_mtime, cached_summary)) = summary_cache.get(&entry.path) {
+        if *cached_mtime == entry.mtime {
+            return Some(cached_summary.clone());
+        }
+    }
+    let summary = parse_summary_fast(entry.harness, &entry.path).ok()?;
+    summary_cache.insert(entry.path.clone(), (entry.mtime, summary.clone()));
+    Some(summary)
 }
 
 fn newest_by_mtime(paths: Vec<PathBuf>, limit: usize) -> Vec<PathBuf> {
@@ -1098,5 +1261,62 @@ mod tests {
         assert_eq!(limited.len(), 2);
         assert_eq!(limited[0].id, "c-4");
         assert_eq!(limited[1].id, "c-3");
+    }
+
+    #[test]
+    fn scan_page_paginates_lazily_by_ten_and_caches_parsed_summaries() {
+        let dir = tempdir().unwrap();
+        let roots = WatchRoots {
+            claude_projects: dir.path().join("claude"),
+            codex_sessions: dir.path().join("codex"),
+            antigravity_brain: dir.path().join("agy"),
+        };
+
+        for i in 1..=15 {
+            let p = roots
+                .codex_sessions
+                .join("2026")
+                .join("12")
+                .join("22")
+                .join(format!("rollout-2026-12-22T00-00-{i:02}-cx-{i:02}.jsonl"));
+            write_jsonl(
+                &p,
+                &[
+                    json!({
+                        "timestamp": format!("2026-12-22T00:{i:02}:00Z"),
+                        "type": "session_meta",
+                        "payload": { "id": format!("cx-{i:02}"), "session_id": format!("cx-{i:02}"), "cwd": "/tmp/codex" }
+                    }),
+                    json!({
+                        "timestamp": format!("2026-12-22T00:{i:02}:01Z"),
+                        "type": "response_item",
+                        "payload": {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{ "type": "input_text", "text": format!("Codex task {i:02}") }]
+                        }
+                    }),
+                ],
+            );
+            thread::sleep(Duration::from_millis(12));
+        }
+
+        let mut cache = HashMap::new();
+        let page1 = SessionIndexer::scan_page(&roots, Some(HarnessKind::Codex), 0, 10, None, &mut cache);
+        assert_eq!(page1.sessions.len(), 10);
+        assert_eq!(page1.total, 15);
+        assert!(page1.has_more);
+        assert_eq!(page1.sessions[0].id, "cx-15");
+        assert_eq!(page1.sessions[9].id, "cx-06");
+        // Strictly lazy: only the 10 requested files were parsed into cache!
+        assert_eq!(cache.len(), 10);
+
+        let page2 = SessionIndexer::scan_page(&roots, Some(HarnessKind::Codex), 10, 10, None, &mut cache);
+        assert_eq!(page2.sessions.len(), 5);
+        assert_eq!(page2.total, 15);
+        assert!(!page2.has_more);
+        assert_eq!(page2.sessions[0].id, "cx-05");
+        assert_eq!(page2.sessions[4].id, "cx-01");
+        assert_eq!(cache.len(), 15);
     }
 }

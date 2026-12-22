@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use chrono::Utc;
 use tauri::{AppHandle, Manager, State};
@@ -16,7 +17,7 @@ use crate::macos::{
 use crate::models::{
     Annotation, BranchEdge, BranchKind, BranchLaunchResult, BranchRequest, DispatchResult,
     DispatchStatus, FrontmostApp, GitCommitInfo, HarnessKind, OverlayContext, PendingLink,
-    ReturnBranchResult, SessionDetail, SessionSummary, UserPreferences, WorktreeBase,
+    ReturnBranchResult, SessionDetail, SessionPage, SessionSummary, UserPreferences, WorktreeBase,
     WorktreeStatus, WorktreeView,
 };
 use crate::store::Store;
@@ -39,6 +40,7 @@ pub struct AppState {
     pub driver: Arc<dyn PlatformDriver>,
     pub overlay: Arc<Mutex<OverlayState>>,
     pub sessions_cache: Arc<Mutex<Vec<SessionSummary>>>,
+    pub summary_by_path: Arc<Mutex<HashMap<PathBuf, (SystemTime, SessionSummary)>>>,
     pub initial_scan_done: Arc<Mutex<bool>>,
 }
 
@@ -578,6 +580,41 @@ pub async fn list_sessions(state: State<'_, AppState>) -> Result<Vec<SessionSumm
     })
     .await
     .map_err(|e| format!("list_sessions task failed: {e}"))
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub async fn list_sessions_page(
+    harness: Option<HarnessKind>,
+    offset: usize,
+    limit: usize,
+    search: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<SessionPage, String> {
+    let store = Arc::clone(&state.store);
+    let watch_roots = state.watch_roots.clone();
+    let sessions_cache = Arc::clone(&state.sessions_cache);
+    let summary_by_path = Arc::clone(&state.summary_by_path);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut path_cache = summary_by_path
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut page = SessionIndexer::scan_page(
+            &watch_roots,
+            harness,
+            offset,
+            limit,
+            search.as_deref(),
+            &mut path_cache,
+        );
+        drop(path_cache);
+        enrich_summaries(&store, &mut page.sessions);
+        if !page.sessions.is_empty() {
+            merge_sessions_cache(&sessions_cache, page.sessions.clone());
+        }
+        page
+    })
+    .await
+    .map_err(|e| format!("list_sessions_page task failed: {e}"))
 }
 
 #[tauri::command(async, rename_all = "snake_case")]

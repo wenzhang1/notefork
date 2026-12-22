@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { memo, useMemo } from "react";
 import { useI18n } from "../i18n";
 import { harnessDotClass } from "../lib/formatters";
 import type { BranchEdge, SessionSummary } from "../types/domain";
@@ -19,7 +19,7 @@ interface TreeNode {
   children: TreeNode[];
 }
 
-export function BranchTree({
+export const BranchTree = memo(function BranchTree({
   sessions,
   branchEdges,
   selectedSession,
@@ -210,4 +210,4 @@ export function BranchTree({
       )}
     </section>
   );
-}
+});

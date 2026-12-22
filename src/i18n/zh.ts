@@ -10,6 +10,9 @@ export const zh = {
   "topBar.sessionPlaceholder": "选择一个会话...",
   "topBar.searchSessions": "搜索会话...",
   "topBar.noSessions": "未找到会话",
+  "topBar.loadingMore": "正在加载更多...",
+  "topBar.loadMore": "加载更多 (+10)",
+  "topBar.showingCount": "已显示 {shown} / {total} 条",
   "topBar.summonedFrom": "唤起来自 {app}",
   "topBar.langToggle": "EN / 中文",
   "topBar.worktrees": "工作树",
@@ -41,6 +44,7 @@ export const zh = {
 
   // Markdown Reader
   "reader.empty": "请从顶部栏选择一个会话开始批注或分叉。",
+  "reader.loading": "正在加载会话...",
   "reader.turnHeader": "第 {index} 轮",
   "reader.userLabel": "用户",
   "reader.assistantLabel": "助手",

@@ -111,12 +111,19 @@ export function App({
 }: AppProps = {}) {
   const { lang, setLang, t } = useI18n();
 
+  const SESSION_PAGE_SIZE = 10;
+
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [totalSessions, setTotalSessions] = useState<number>(0);
+  const [hasMoreSessions, setHasMoreSessions] = useState<boolean>(false);
+  const [isLoadingMoreSessions, setIsLoadingMoreSessions] = useState<boolean>(false);
+  const [sessionSearch, setSessionSearch] = useState<string>("");
   const [branchEdges, setBranchEdges] = useState<BranchEdge[]>([]);
   const [pendingLinks, setPendingLinks] = useState<PendingLink[]>([]);
   const [harnessFilter, setHarnessFilter] = useState<HarnessFilter>("all");
   const [selectedSession, setSelectedSession] = useState<SessionSummary | null>(null);
   const [sessionDetail, setSessionDetail] = useState<SessionDetail | null>(null);
+  const [isLoadingDetail, setIsLoadingDetail] = useState<boolean>(false);
   const [annotations, setAnnotations] = useState<Annotation[]>([]);
   const [preferences, setPreferences] = useState<UserPreferences>(DEFAULT_PREFERENCES);
   const [overlayContext, setOverlayContext] = useState<OverlayContext | null>(null);
@@ -124,7 +131,7 @@ export function App({
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
   const [activeAnnotationId, setActiveAnnotationId] = useState<string | null>(null);
   const [scrollRequestNonce, setScrollRequestNonce] = useState(0);
-  const [extraNote, setExtraNote] = useState("");
+  const [clearNoteNonce, setClearNoteNonce] = useState(0);
   const [autoEnter, setAutoEnter] = useState(false);
 
   const [mismatchPending, setMismatchPending] = useState(false);
@@ -144,13 +151,69 @@ export function App({
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const selectedSessionRef = useRef<SessionSummary | null>(null);
+  const harnessFilterRef = useRef<HarnessFilter>("all");
+  const sessionSearchRef = useRef<string>("");
+  const sessionsCountRef = useRef<number>(0);
   const toastTimerRef = useRef<number | null>(null);
   const popoverOpenRef = useRef(false);
   const tRef = useRef(t);
 
   selectedSessionRef.current = selectedSession;
+  harnessFilterRef.current = harnessFilter;
+  sessionSearchRef.current = sessionSearch;
+  sessionsCountRef.current = sessions.length;
   popoverOpenRef.current = commentPopoverOpen;
   tRef.current = t;
+
+  const fetchSessionPage = useCallback(
+    async (
+      filter: HarnessFilter,
+      offset: number,
+      limit: number,
+      search: string,
+    ): Promise<{ sessions: SessionSummary[]; total: number; has_more: boolean }> => {
+      const harnessParam = filter === "all" ? null : filter;
+      const searchParam = search.trim().length > 0 ? search.trim() : null;
+      try {
+        const page = await tauriApi.listSessionsPage(
+          harnessParam,
+          offset,
+          limit,
+          searchParam,
+        );
+        if (page && Array.isArray(page.sessions)) {
+          return page;
+        }
+      } catch {
+        // Fallback to listSessions below (e.g. legacy test mocks without list_sessions_page).
+      }
+      const all = await tauriApi.listSessions();
+      const filtered = Array.isArray(all)
+        ? all.filter((s) => {
+            if (harnessParam && s.harness !== harnessParam) {
+              return false;
+            }
+            if (searchParam) {
+              const q = searchParam.toLowerCase();
+              return (
+                s.title.toLowerCase().includes(q) ||
+                s.cwd.toLowerCase().includes(q) ||
+                s.id.toLowerCase().includes(q) ||
+                (s.branch_label ?? "").toLowerCase().includes(q)
+              );
+            }
+            return true;
+          })
+        : [];
+      const slice = filtered.slice(offset, offset + limit);
+      return {
+        sessions: slice,
+        total: filtered.length,
+        has_more: offset + slice.length < filtered.length,
+      };
+    },
+    [],
+  );
 
   const showToast = useCallback((text: string, tone: "info" | "error" = "info") => {
     setToast({ id: Date.now(), text, tone });
@@ -193,6 +256,14 @@ export function App({
       const savedScrollTop = preserveScroll
         ? scrollContainerRef.current?.scrollTop ?? null
         : null;
+      let loadingTimer: number | null = null;
+      if (!preserveScroll) {
+        loadingTimer = window.setTimeout(() => {
+          if (selectedSessionRef.current?.id === session.id) {
+            setIsLoadingDetail(true);
+          }
+        }, 150);
+      }
       try {
         const detail = await tauriApi.getSessionDetail(
           session.harness,
@@ -213,6 +284,13 @@ export function App({
         }
       } catch (err) {
         showToast(tRef.current("toast.error", { error: String(err) }), "error");
+      } finally {
+        if (loadingTimer !== null) {
+          window.clearTimeout(loadingTimer);
+        }
+        if (!preserveScroll && selectedSessionRef.current?.id === session.id) {
+          setIsLoadingDetail(false);
+        }
       }
     },
     [showToast],
@@ -230,13 +308,13 @@ export function App({
     }
   }, []);
 
-  // Initial bootstrap load
+  // Initial bootstrap load (lazily fetches first 10 sessions)
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const [sessionsRes, edgesRes, linksRes, prefsRes, ctxRes] =
+      const [pageRes, edgesRes, linksRes, prefsRes, ctxRes] =
         await Promise.allSettled([
-          tauriApi.listSessions(),
+          fetchSessionPage("all", 0, SESSION_PAGE_SIZE, ""),
           tauriApi.listBranchEdges(),
           tauriApi.listPendingLinks(),
           tauriApi.getPreferences(),
@@ -247,10 +325,11 @@ export function App({
         return;
       }
 
-      const loadedSessions =
-        sessionsRes.status === "fulfilled" && Array.isArray(sessionsRes.value)
-          ? sessionsRes.value
-          : [];
+      const loadedPage =
+        pageRes.status === "fulfilled" && pageRes.value
+          ? pageRes.value
+          : { sessions: [], total: 0, has_more: false };
+      const loadedSessions = loadedPage.sessions;
       const loadedEdges =
         edgesRes.status === "fulfilled" && Array.isArray(edgesRes.value)
           ? edgesRes.value
@@ -267,6 +346,8 @@ export function App({
         ctxRes.status === "fulfilled" && ctxRes.value ? ctxRes.value : null;
 
       setSessions(loadedSessions);
+      setTotalSessions(loadedPage.total);
+      setHasMoreSessions(loadedPage.has_more);
       setBranchEdges(loadedEdges);
       setPendingLinks(loadedLinks);
       setPreferences(loadedPrefs);
@@ -283,16 +364,76 @@ export function App({
     return () => {
       cancelled = true;
     };
-  }, [setLang]);
+  }, [setLang, fetchSessionPage]);
+
+  // Refetch first 10 sessions when harness filter or search query changes
+  const isFirstFilterMountRef = useRef(true);
+  useEffect(() => {
+    if (isFirstFilterMountRef.current) {
+      isFirstFilterMountRef.current = false;
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const page = await fetchSessionPage(
+          harnessFilter,
+          0,
+          SESSION_PAGE_SIZE,
+          sessionSearch,
+        );
+        if (cancelled) {
+          return;
+        }
+        setSessions(page.sessions);
+        setTotalSessions(page.total);
+        setHasMoreSessions(page.has_more);
+      } catch {
+        // Keep current list on transient errors.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [harnessFilter, sessionSearch, fetchSessionPage]);
+
+  const handleLoadMoreSessions = useCallback(async () => {
+    if (isLoadingMoreSessions || !hasMoreSessions) {
+      return;
+    }
+    setIsLoadingMoreSessions(true);
+    try {
+      const offset = sessionsCountRef.current;
+      const page = await fetchSessionPage(
+        harnessFilterRef.current,
+        offset,
+        SESSION_PAGE_SIZE,
+        sessionSearchRef.current,
+      );
+      setSessions((prev) => {
+        const seen = new Set(prev.map((s) => `${s.harness}:${s.id}`));
+        const appended = page.sessions.filter(
+          (s) => !seen.has(`${s.harness}:${s.id}`),
+        );
+        return [...prev, ...appended];
+      });
+      setTotalSessions(page.total);
+      setHasMoreSessions(page.has_more);
+    } catch {
+      // Non-fatal pagination error.
+    } finally {
+      setIsLoadingMoreSessions(false);
+    }
+  }, [isLoadingMoreSessions, hasMoreSessions, fetchSessionPage]);
 
   // Load detail + annotations whenever selectedSession id changes
   const selectedSessionId = selectedSession?.id ?? null;
   const selectedSessionRefForLoad = selectedSession;
   useEffect(() => {
-    setExtraNote("");
     if (!selectedSessionRefForLoad) {
       setSessionDetail(null);
       setAnnotations([]);
+      setIsLoadingDetail(false);
       return;
     }
     setMismatchPending(false);
@@ -315,15 +456,23 @@ export function App({
         }
         let refreshedSessions: SessionSummary[] | null = null;
         try {
-          const [freshSessions, freshEdges] = await Promise.all([
-            tauriApi.listSessions(),
+          const limit = Math.max(SESSION_PAGE_SIZE, sessionsCountRef.current);
+          const [freshPage, freshEdges] = await Promise.all([
+            fetchSessionPage(
+              harnessFilterRef.current,
+              0,
+              limit,
+              sessionSearchRef.current,
+            ),
             tauriApi.listBranchEdges(),
           ]);
           if (active) {
-            refreshedSessions = freshSessions;
-            setSessions(freshSessions);
+            refreshedSessions = freshPage.sessions;
+            setSessions(freshPage.sessions);
+            setTotalSessions(freshPage.total);
+            setHasMoreSessions(freshPage.has_more);
             setBranchEdges(freshEdges);
-            syncSelectedSession(freshSessions);
+            syncSelectedSession(freshPage.sessions);
           }
         } catch {
           // Ignore transient refresh failures.
@@ -352,15 +501,24 @@ export function App({
         }
         setOverlayContext(ctx);
         try {
-          const [freshSessions, freshEdges, freshLinks] = await Promise.all([
-            tauriApi.listSessions(),
+          const limit = Math.max(SESSION_PAGE_SIZE, sessionsCountRef.current);
+          const [freshPage, freshEdges, freshLinks] = await Promise.all([
+            fetchSessionPage(
+              harnessFilterRef.current,
+              0,
+              limit,
+              sessionSearchRef.current,
+            ),
             tauriApi.listBranchEdges(),
             tauriApi.listPendingLinks(),
           ]);
           if (!active) {
             return;
           }
+          const freshSessions = freshPage.sessions;
           setSessions(freshSessions);
+          setTotalSessions(freshPage.total);
+          setHasMoreSessions(freshPage.has_more);
           setBranchEdges(freshEdges);
           setPendingLinks(freshLinks);
           if (ctx.summoned_session_id && !popoverOpenRef.current) {
@@ -473,7 +631,7 @@ export function App({
     return sessions.filter((s) => s.harness === harnessFilter);
   }, [sessions, harnessFilter]);
 
-  const turns = sessionDetail?.turns ?? [];
+  const turns = useMemo(() => sessionDetail?.turns ?? [], [sessionDetail]);
 
   const turnIndexById = useMemo(() => {
     const map: Record<string, number> = {};
@@ -616,33 +774,39 @@ export function App({
     [annotations, activeAnnotationId, showToast, t],
   );
 
-  const buildFormattedFeedback = useCallback(() => {
-    const template =
-      lang === "zh"
-        ? preferences.feedback_template_zh
-        : preferences.feedback_template_en;
-    return formatFeedbackPrompt(
-      draftAnnotations,
-      turnIndexById,
-      extraNote,
-      template,
-      lang,
-    );
-  }, [lang, preferences, draftAnnotations, turnIndexById, extraNote]);
+  const buildFormattedFeedback = useCallback(
+    (note: string) => {
+      const template =
+        lang === "zh"
+          ? preferences.feedback_template_zh
+          : preferences.feedback_template_en;
+      return formatFeedbackPrompt(
+        draftAnnotations,
+        turnIndexById,
+        note,
+        template,
+        lang,
+      );
+    },
+    [lang, preferences, draftAnnotations, turnIndexById],
+  );
 
-  const handleCopyOnly = useCallback(async () => {
-    const formatted = buildFormattedFeedback();
-    try {
-      await navigator.clipboard?.writeText(formatted);
-    } catch {
-      // Ignore clipboard permission errors in non-browser/test environments.
-    }
-    setMismatchPending(false);
-    showToast(t("toast.feedbackCopied"));
-  }, [buildFormattedFeedback, showToast, t]);
+  const handleCopyOnly = useCallback(
+    async (note: string) => {
+      const formatted = buildFormattedFeedback(note);
+      try {
+        await navigator.clipboard?.writeText(formatted);
+      } catch {
+        // Ignore clipboard permission errors in non-browser/test environments.
+      }
+      setMismatchPending(false);
+      showToast(t("toast.feedbackCopied"));
+    },
+    [buildFormattedFeedback, showToast, t],
+  );
 
   const dispatchDrafts = useCallback(
-    async (forcePaste: boolean) => {
+    async (forcePaste: boolean, note: string) => {
       if (!selectedSession) {
         return;
       }
@@ -657,7 +821,7 @@ export function App({
         return;
       }
 
-      const formatted = buildFormattedFeedback();
+      const formatted = buildFormattedFeedback(note);
       const draftIds = draftAnnotations.map((ann) => ann.id);
       setIsSending(true);
       try {
@@ -706,7 +870,7 @@ export function App({
               : item,
           ),
         );
-        setExtraNote("");
+        setClearNoteNonce((n) => n + 1);
         setMismatchPending(false);
         setAccessibilityMissing(false);
         setActiveAnnotationId(null);
@@ -876,19 +1040,93 @@ export function App({
     await refreshPendingLinks();
   }, [refreshPendingLinks]);
 
+  const handleToggleLangStable = useCallback(() => {
+    void handleToggleLang();
+  }, [handleToggleLang]);
+
+  const handleHideOverlayStable = useCallback(() => {
+    void tauriApi.hideOverlay();
+  }, []);
+
+  const handleReturnToBranchStable = useCallback(
+    (session: SessionSummary) => {
+      void handleReturnToBranch(session);
+    },
+    [handleReturnToBranch],
+  );
+
+  const handleCreateAnnotationStable = useCallback(
+    (anchor: TextAnchor, body: string) => {
+      void handleCreateAnnotation(anchor, body);
+    },
+    [handleCreateAnnotation],
+  );
+
+  const handleUpdateAnnotationStable = useCallback(
+    (ann: Annotation, body: string) => {
+      void handleUpdateAnnotation(ann, body);
+    },
+    [handleUpdateAnnotation],
+  );
+
+  const handleDeleteAnnotationStable = useCallback(
+    (id: string) => {
+      void handleDeleteAnnotation(id);
+    },
+    [handleDeleteAnnotation],
+  );
+
+  const handleSendStable = useCallback(
+    (note: string) => {
+      void dispatchDrafts(false, note);
+    },
+    [dispatchDrafts],
+  );
+
+  const handleCopyOnlyStable = useCallback(
+    (note: string) => {
+      void handleCopyOnly(note);
+    },
+    [handleCopyOnly],
+  );
+
+  const handlePasteAnywayStable = useCallback(
+    (note: string) => {
+      void dispatchDrafts(true, note);
+    },
+    [dispatchDrafts],
+  );
+
+  const handleCancelMismatchStable = useCallback(() => {
+    setMismatchPending(false);
+  }, []);
+
+  const handleOpenAccessibilityStable = useCallback(() => {
+    void handleOpenAccessibilitySettings();
+  }, [handleOpenAccessibilitySettings]);
+
+  const handleDismissAccessibilityStable = useCallback(() => {
+    setAccessibilityMissing(false);
+  }, []);
+
   return (
     <div className="nf-shell flex h-full w-full flex-col overflow-hidden rounded-xl border nf-border shadow-2xl">
       <TopBar
         harnessFilter={harnessFilter}
         onHarnessFilterChange={setHarnessFilter}
         sessions={filteredSessions}
+        totalSessions={totalSessions}
+        hasMoreSessions={hasMoreSessions}
+        isLoadingMoreSessions={isLoadingMoreSessions}
+        onLoadMoreSessions={handleLoadMoreSessions}
+        onSearchChange={setSessionSearch}
         selectedSession={selectedSession}
         onSelectSession={handleSelectSession}
         overlayContext={overlayContext}
-        onToggleLang={() => void handleToggleLang()}
+        onToggleLang={handleToggleLangStable}
         onOpenWorktrees={handleOpenWorktrees}
         onOpenSettings={handleOpenSettings}
-        onHideOverlay={() => void tauriApi.hideOverlay()}
+        onHideOverlay={handleHideOverlayStable}
       />
 
       {/* Pending Antigravity link banner */}
@@ -919,7 +1157,7 @@ export function App({
             branchEdges={branchEdges}
             selectedSession={selectedSession}
             onSelectSession={handleSelectSession}
-            onReturnToBranch={(session) => void handleReturnToBranch(session)}
+            onReturnToBranch={handleReturnToBranchStable}
             returningSessionId={returningSessionId}
           />
           <TurnOutline
@@ -937,9 +1175,8 @@ export function App({
           annotations={annotations}
           activeAnnotationId={activeAnnotationId}
           scrollRequestNonce={scrollRequestNonce}
-          onCreateAnnotation={(anchor, body) =>
-            void handleCreateAnnotation(anchor, body)
-          }
+          isLoading={isLoadingDetail}
+          onCreateAnnotation={handleCreateAnnotationStable}
           onSelectAnnotation={handleSelectAnnotation}
           onOpenBranchModal={handleOpenBranch}
           onPopoverOpenChange={setCommentPopoverOpen}
@@ -952,8 +1189,7 @@ export function App({
           sentCount={sentCount}
           turnIndexById={turnIndexById}
           activeAnnotationId={activeAnnotationId}
-          extraNote={extraNote}
-          onExtraNoteChange={setExtraNote}
+          clearNoteNonce={clearNoteNonce}
           autoEnter={autoEnter}
           onAutoEnterChange={setAutoEnter}
           overlayContext={overlayContext}
@@ -962,18 +1198,14 @@ export function App({
           accessibilityMissing={accessibilityMissing}
           isSending={isSending}
           onLocate={handleLocateAnnotation}
-          onUpdateAnnotation={(ann, body) =>
-            void handleUpdateAnnotation(ann, body)
-          }
-          onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}
-          onSend={() => void dispatchDrafts(false)}
-          onCopyOnly={() => void handleCopyOnly()}
-          onPasteAnyway={() => void dispatchDrafts(true)}
-          onCancelMismatch={() => setMismatchPending(false)}
-          onOpenAccessibilitySettings={() =>
-            void handleOpenAccessibilitySettings()
-          }
-          onDismissAccessibility={() => setAccessibilityMissing(false)}
+          onUpdateAnnotation={handleUpdateAnnotationStable}
+          onDeleteAnnotation={handleDeleteAnnotationStable}
+          onSend={handleSendStable}
+          onCopyOnly={handleCopyOnlyStable}
+          onPasteAnyway={handlePasteAnywayStable}
+          onCancelMismatch={handleCancelMismatchStable}
+          onOpenAccessibilitySettings={handleOpenAccessibilityStable}
+          onDismissAccessibility={handleDismissAccessibilityStable}
         />
       </div>
 

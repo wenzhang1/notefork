@@ -194,6 +194,12 @@ export interface ReturnBranchResult {
   message: string;
 }
 
+export interface SessionPage {
+  sessions: SessionSummary[];
+  total: number;
+  has_more: boolean;
+}
+
 export interface OverlayContext {
   summoned_app: FrontmostApp | null;
   summoned_session_id: string | null;

@@ -41,6 +41,7 @@ export interface MarkdownReaderProps {
   annotations: Annotation[];
   activeAnnotationId: string | null;
   scrollRequestNonce?: number;
+  isLoading?: boolean;
   onCreateAnnotation: (anchor: TextAnchor, body: string) => void;
   onSelectAnnotation: (annotationId: string) => void;
   onOpenBranchModal: (turn: Turn) => void;
@@ -347,7 +348,7 @@ interface HighlightableProseBlockProps {
   onSelectionCapture: (container: HTMLElement, turnId: string) => void;
 }
 
-function HighlightableProseBlock({
+const HighlightableProseBlock = memo(function HighlightableProseBlock({
   turnId,
   text,
   isIntermediate,
@@ -457,7 +458,7 @@ function HighlightableProseBlock({
       <MarkdownContent text={text} />
     </div>
   );
-}
+});
 
 interface CollapsedStepsPillProps {
   thinkings: string[];
@@ -547,12 +548,13 @@ function CollapsedStepsPill({ thinkings, toolCalls }: CollapsedStepsPillProps) {
   );
 }
 
-export function MarkdownReader({
+export const MarkdownReader = memo(function MarkdownReader({
   session,
   turns,
   annotations,
   activeAnnotationId,
   scrollRequestNonce = 0,
+  isLoading = false,
   onCreateAnnotation,
   onSelectAnnotation,
   onOpenBranchModal,
@@ -665,8 +667,12 @@ export function MarkdownReader({
           <div className="flex h-full items-center justify-center text-sm text-neutral-500">
             {t("reader.empty")}
           </div>
+        ) : isLoading && turns.length === 0 ? (
+          <div className="flex h-full items-center justify-center text-sm text-neutral-500">
+            {t("reader.loading")}
+          </div>
         ) : (
-          <div className="mx-auto max-w-[740px] space-y-8 pb-16">
+          <div className={`mx-auto max-w-[740px] space-y-8 pb-16 transition-opacity ${isLoading ? "opacity-60" : ""}`}>
             {turns.map((turn) => {
               const groups = buildRenderGroups(turn);
               const turnAnnotations = annotationsByTurn[turn.id] ?? [];
@@ -790,4 +796,4 @@ export function MarkdownReader({
       )}
     </main>
   );
-}
+});
