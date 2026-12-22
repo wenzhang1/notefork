@@ -1,0 +1,215 @@
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type {
+  Annotation,
+  BranchEdge,
+  BranchLaunchResult,
+  BranchRequest,
+  DispatchResult,
+  GitCommitInfo,
+  HarnessKind,
+  OverlayContext,
+  PendingLink,
+  ReturnBranchResult,
+  SessionDetail,
+  SessionSummary,
+  UserPreferences,
+  WorktreeView,
+} from "../types/domain";
+
+export interface SessionUpdatedEvent {
+  harness: HarnessKind;
+  session_id: string;
+  path: string;
+}
+
+export interface PendingLinkCandidateEvent {
+  session_id: string;
+  path: string;
+}
+
+async function subscribeEvent<T>(
+  eventName: string,
+  handler: (payload: T) => void,
+): Promise<UnlistenFn> {
+  try {
+    return await listen<T>(eventName, (event) => {
+      handler(event.payload);
+    });
+  } catch (err) {
+    if (!isTauri()) {
+      return () => {};
+    }
+    throw err;
+  }
+}
+
+export const tauriApi = {
+  listSessions(): Promise<SessionSummary[]> {
+    return invoke<SessionSummary[]>("list_sessions", undefined);
+  },
+
+  getSessionDetail(
+    harness: HarnessKind,
+    file_path: string,
+  ): Promise<SessionDetail> {
+    return invoke<SessionDetail>("get_session_detail", {
+      harness,
+      file_path,
+    });
+  },
+
+  listAnnotations(
+    session_id: string,
+    include_sent: boolean,
+  ): Promise<Annotation[]> {
+    return invoke<Annotation[]>("list_annotations", {
+      session_id,
+      include_sent,
+    });
+  },
+
+  saveAnnotation(ann: Annotation): Promise<void> {
+    return invoke<void>("save_annotation", { ann });
+  },
+
+  deleteAnnotation(id: string): Promise<void> {
+    return invoke<void>("delete_annotation", { id });
+  },
+
+  dispatchFeedback(
+    session_id: string,
+    annotation_ids: string[],
+    formatted_text: string,
+    auto_enter: boolean,
+    force_paste: boolean,
+  ): Promise<DispatchResult> {
+    return invoke<DispatchResult>("dispatch_feedback_cmd", {
+      session_id,
+      annotation_ids,
+      formatted_text,
+      auto_enter,
+      force_paste,
+    });
+  },
+
+  branchSession(req: BranchRequest): Promise<BranchLaunchResult> {
+    return invoke<BranchLaunchResult>("branch_session_cmd", { req });
+  },
+
+  returnToBranch(
+    harness: HarnessKind,
+    session_id: string,
+    cwd: string,
+    title: string,
+  ): Promise<ReturnBranchResult> {
+    return invoke<ReturnBranchResult>("return_to_branch_cmd", {
+      harness,
+      session_id,
+      cwd,
+      title,
+    });
+  },
+
+  listBranchEdges(): Promise<BranchEdge[]> {
+    return invoke<BranchEdge[]>("list_branch_edges", undefined);
+  },
+
+  updateBranchMeta(
+    child_session_id: string,
+    label: string,
+    notes: string,
+  ): Promise<void> {
+    return invoke<void>("update_branch_meta_cmd", {
+      child_session_id,
+      label,
+      notes,
+    });
+  },
+
+  listPendingLinks(): Promise<PendingLink[]> {
+    return invoke<PendingLink[]>("list_pending_links", undefined);
+  },
+
+  confirmPendingLink(
+    pending_id: string,
+    new_session_id: string,
+  ): Promise<BranchEdge> {
+    return invoke<BranchEdge>("confirm_pending_link", {
+      pending_id,
+      new_session_id,
+    });
+  },
+
+  dismissPendingLink(pending_id: string): Promise<void> {
+    return invoke<void>("dismiss_pending_link", { pending_id });
+  },
+
+  listGitCommits(cwd: string): Promise<GitCommitInfo[]> {
+    return invoke<GitCommitInfo[]>("list_git_commits", { cwd });
+  },
+
+  listWorktrees(): Promise<WorktreeView[]> {
+    return invoke<WorktreeView[]>("list_worktrees_cmd", undefined);
+  },
+
+  removeWorktree(
+    repo_root: string,
+    wt_path: string,
+    force: boolean,
+  ): Promise<void> {
+    return invoke<void>("remove_worktree_cmd", {
+      repo_root,
+      wt_path,
+      force,
+    });
+  },
+
+  revealWorktree(wt_path: string, open_in_ghostty: boolean): Promise<void> {
+    return invoke<void>("reveal_worktree_cmd", {
+      wt_path,
+      open_in_ghostty,
+    });
+  },
+
+  getPreferences(): Promise<UserPreferences> {
+    return invoke<UserPreferences>("get_preferences_cmd", undefined);
+  },
+
+  savePreferences(prefs: UserPreferences): Promise<void> {
+    return invoke<void>("save_preferences_cmd", { prefs });
+  },
+
+  getOverlayContext(): Promise<OverlayContext> {
+    return invoke<OverlayContext>("get_overlay_context", undefined);
+  },
+
+  hideOverlay(): Promise<void> {
+    return invoke<void>("hide_overlay_cmd", undefined);
+  },
+
+  openAccessibilitySettings(): Promise<void> {
+    return invoke<void>("open_accessibility_settings_cmd", undefined);
+  },
+
+  onSessionUpdated(
+    handler: (event: SessionUpdatedEvent) => void,
+  ): Promise<UnlistenFn> {
+    return subscribeEvent<SessionUpdatedEvent>("session-updated", handler);
+  },
+
+  onPendingLinkCandidate(
+    handler: (event: PendingLinkCandidateEvent) => void,
+  ): Promise<UnlistenFn> {
+    return subscribeEvent<PendingLinkCandidateEvent>(
+      "pending-link-candidate",
+      handler,
+    );
+  },
+
+  onOverlaySummoned(
+    handler: (event: OverlayContext) => void,
+  ): Promise<UnlistenFn> {
+    return subscribeEvent<OverlayContext>("overlay-summoned", handler);
+  },
+};
