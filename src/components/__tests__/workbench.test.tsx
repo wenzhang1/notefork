@@ -412,15 +412,14 @@ describe("Workbench UI", () => {
 
     renderWorkbench();
 
-    await waitFor(() => {
-      expect(screen.getByText("Branch Tree")).toBeInTheDocument();
-    });
+    const mainBranchButton = await screen.findByRole("button", { name: /main/i });
+    expect(screen.getByText("Branch Tree")).toBeInTheDocument();
 
     const autoEnter = screen.getByRole("checkbox", { name: /Auto-press Enter/i });
     expect(autoEnter).not.toBeChecked();
 
     // Switch back to sess-main so selectedSession.id !== summoned_session_id
-    await user.click(screen.getByRole("button", { name: /main/i }));
+    await user.click(mainBranchButton);
     await waitFor(() => {
       expect(screen.getByText(/Draft Comments \(1\)/)).toBeInTheDocument();
     });
