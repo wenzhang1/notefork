@@ -116,6 +116,7 @@ export const zh = {
   "fileViewer.backToChat": "返回对话",
   "fileViewer.selectToComment": "划选任意文档段落或代码即可添加内联批注或书签。",
   "fileViewer.noDiff": "该文件当前没有未提交的 Git 差异。",
+  "fileViewer.previewFallback": "Markdown 预览渲染失败，请切换到「源码」视图查看文件内容。",
 
   // Comment Popover
   "commentPopover.addTitle": "添加批注",

@@ -2434,4 +2434,73 @@ describe("Workbench UI", () => {
       expect(preview.textContent).not.toContain("<div");
     });
   });
+
+  it("renders_html_markdown_with_async_local_images_in_strict_mode_without_dom_normalize_crash", async () => {
+    // Regression: README.md has `<a href="..."><img src="relative.png"></a>` surrounded by whitespace
+    // text nodes; previously `container.normalize()` in useLayoutEffect cleanup merged adjacent React
+    // text nodes and threw `NotFoundError: The child can not be found in the parent` when the async
+    // local image resolved, causing a full white screen under StrictMode.
+    const { StrictMode } = await import("react");
+    const { FileViewer } = await import("../FileViewer");
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "read_local_image") {
+        return "data:image/png;base64,iVBORw0KGgo=";
+      }
+      return null;
+    });
+
+    const readmeSample = [
+      '<a id="readme-top"></a>',
+      "<!-- PROJECT LOGO -->",
+      '<div align="center">',
+      '  <a href="https://github.com/wenzhang1/notefork">',
+      '    <img src="src-tauri/icons/128x128.png" alt="NoteFork Logo" width="80" height="80">',
+      "  </a>",
+      '  <h3 align="center">NoteFork</h3>',
+      "</div>",
+    ].join("\n");
+
+    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      render(
+        <StrictMode>
+          <I18nProvider initialLang="en">
+            <FileViewer
+              file={{
+                path: "/Users/dev/notefork/README.md",
+                display_path: "README.md",
+                file_name: "README.md",
+                language: "markdown",
+                is_markdown: true,
+                content: readmeSample,
+                line_count: 8,
+                git_diff: null,
+              }}
+              isLoading={false}
+              error={null}
+              scrollRequestNonce={1}
+              annotations={[]}
+              bookmarks={[]}
+              annotationNumberById={{}}
+              activeAnnotationId={null}
+              activeBookmarkId={null}
+              onCreateAnnotation={vi.fn()}
+              onSelectAnnotation={vi.fn()}
+              onReload={vi.fn()}
+            />
+          </I18nProvider>
+        </StrictMode>,
+      );
+
+      await waitFor(() => {
+        const preview = screen.getByTestId("file-markdown-preview");
+        const img = within(preview).getByRole("img", { name: "NoteFork Logo" });
+        expect(img).toHaveAttribute("src", "data:image/png;base64,iVBORw0KGgo=");
+      });
+      expect(consoleErrorSpy).not.toHaveBeenCalled();
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
+  });
 });

@@ -220,7 +220,7 @@ const MarkdownContent = memo(function MarkdownContent({
       urlTransform={safeMarkdownUrlTransform}
       components={{
         pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
-        a: ({ href, children, ...rest }) => {
+        a: ({ href, children, node: _node, ...rest }) => {
           const parsed = parseMarkdownLink(href);
           const isExternal = parsed?.kind === "external";
           const isFile = parsed?.kind === "file";
@@ -269,23 +269,45 @@ const MarkdownContent = memo(function MarkdownContent({
   );
 });
 
+const READER_SPLIT_TEXT_NODES = new WeakSet<Text>();
+
 function clearHighlights(container: HTMLElement) {
   const badges = container.querySelectorAll("sup[data-nf-badge]");
   badges.forEach((badge) => badge.remove());
 
   const marks = container.querySelectorAll("mark[data-nf-mark]");
+  if (marks.length === 0) {
+    return;
+  }
+  const touchedParents = new Set<Node>();
   marks.forEach((mark) => {
     const parent = mark.parentNode;
     if (!parent) {
       return;
     }
+    touchedParents.add(parent);
     while (mark.firstChild) {
       parent.insertBefore(mark.firstChild, mark);
     }
     parent.removeChild(mark);
   });
 
-  container.normalize();
+  touchedParents.forEach((parent) => {
+    let child = parent.firstChild;
+    while (child) {
+      const next = child.nextSibling;
+      if (
+        child.nodeType === Node.TEXT_NODE &&
+        READER_SPLIT_TEXT_NODES.has(child as Text) &&
+        child.previousSibling?.nodeType === Node.TEXT_NODE
+      ) {
+        (child.previousSibling as Text).appendData((child as Text).data);
+        READER_SPLIT_TEXT_NODES.delete(child as Text);
+        parent.removeChild(child);
+      }
+      child = next;
+    }
+  });
 }
 
 interface TextSegment {
@@ -383,10 +405,11 @@ function applyHighlightRange(
 
     let targetNode = seg.node;
     if (localEnd < targetNode.data.length) {
-      targetNode.splitText(localEnd);
+      READER_SPLIT_TEXT_NODES.add(targetNode.splitText(localEnd));
     }
     if (localStart > 0) {
       targetNode = targetNode.splitText(localStart);
+      READER_SPLIT_TEXT_NODES.add(targetNode);
     }
 
     const mark = container.ownerDocument.createElement("mark");

@@ -115,6 +115,7 @@ export const en = {
   "fileViewer.backToChat": "Conversation",
   "fileViewer.selectToComment": "Highlight any text or code to add an inline comment or bookmark.",
   "fileViewer.noDiff": "No uncommitted git diff for this file.",
+  "fileViewer.previewFallback": "Unable to render Markdown preview. Switch to Source view to inspect the file.",
 
   // Comment Popover
   "commentPopover.addTitle": "Add Comment",

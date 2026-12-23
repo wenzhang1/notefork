@@ -1,4 +1,5 @@
 import {
+  Component,
   memo,
   useCallback,
   useEffect,
@@ -6,8 +7,10 @@ import {
   useMemo,
   useRef,
   useState,
+  type ErrorInfo,
+  type ReactNode,
 } from "react";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeRaw from "rehype-raw";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
@@ -69,21 +72,47 @@ interface TextSegment {
   end: number;
 }
 
+// Track only Text nodes created by our own splitText() calls so cleanup can
+// merge them back without ever calling container.normalize() on React-owned
+// sibling Text nodes (which breaks React's insertBefore anchors on async children).
+const FILE_SPLIT_TEXT_NODES = new WeakSet<Text>();
+
 function clearFileHighlights(container: HTMLElement): void {
   const badges = container.querySelectorAll("sup[data-nf-badge]");
   badges.forEach((badge) => badge.remove());
   const marks = container.querySelectorAll("mark[data-nf-mark]");
+  if (marks.length === 0) {
+    return;
+  }
+  const touchedParents = new Set<Node>();
   marks.forEach((mark) => {
     const parent = mark.parentNode;
     if (!parent) {
       return;
     }
+    touchedParents.add(parent);
     while (mark.firstChild) {
       parent.insertBefore(mark.firstChild, mark);
     }
     parent.removeChild(mark);
   });
-  container.normalize();
+
+  touchedParents.forEach((parent) => {
+    let child = parent.firstChild;
+    while (child) {
+      const next = child.nextSibling;
+      if (
+        child.nodeType === Node.TEXT_NODE &&
+        FILE_SPLIT_TEXT_NODES.has(child as Text) &&
+        child.previousSibling?.nodeType === Node.TEXT_NODE
+      ) {
+        (child.previousSibling as Text).appendData((child as Text).data);
+        FILE_SPLIT_TEXT_NODES.delete(child as Text);
+        parent.removeChild(child);
+      }
+      child = next;
+    }
+  });
 }
 
 function collectTextSegments(container: HTMLElement): TextSegment[] {
@@ -134,10 +163,11 @@ function applyFileHighlightRange(
     }
     let targetNode = seg.node;
     if (localEnd < targetNode.data.length) {
-      targetNode.splitText(localEnd);
+      FILE_SPLIT_TEXT_NODES.add(targetNode.splitText(localEnd));
     }
     if (localStart > 0) {
       targetNode = targetNode.splitText(localStart);
+      FILE_SPLIT_TEXT_NODES.add(targetNode);
     }
 
     const mark = container.ownerDocument.createElement("mark");
@@ -353,7 +383,7 @@ const LocalMarkdownImage = memo(function LocalMarkdownImage({
   }, [src, baseFilePath]);
 
   if (!resolvedSrc) {
-    return null;
+    return <span data-nf-ignore-anchor="true" className="hidden" aria-hidden="true" />;
   }
   return (
     <img
@@ -365,6 +395,44 @@ const LocalMarkdownImage = memo(function LocalMarkdownImage({
     />
   );
 });
+
+class MarkdownPreviewBoundary extends Component<
+  { resetKey: string; fallbackMessage: string; children: ReactNode },
+  { hasError: boolean; errorText: string }
+> {
+  state = { hasError: false, errorText: "" };
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, errorText: error.message || String(error) };
+  }
+
+  componentDidUpdate(prevProps: { resetKey: string }) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.hasError) {
+      this.setState({ hasError: false, errorText: "" });
+    }
+  }
+
+  componentDidCatch(_error: Error, _info: ErrorInfo) {
+    // Handled gracefully via fallback UI instead of unmounting the app.
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div
+          role="alert"
+          className="rounded-xl border border-amber-400/40 bg-amber-500/10 p-4 text-xs text-amber-800 dark:text-amber-200"
+        >
+          <p className="font-medium">{this.props.fallbackMessage}</p>
+          {this.state.errorText && (
+            <p className="mt-1 font-mono text-[11px] opacity-80">{this.state.errorText}</p>
+          )}
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 function findLineNumber(node: Node | null): number | undefined {
   let cur: Node | null = node;
@@ -625,6 +693,45 @@ export const FileViewer = memo(function FileViewer({
     return highlightCodeLines(file.content, file.language);
   }, [file]);
 
+  const markdownComponents = useMemo<Components>(() => {
+    const filePath = file?.path ?? "";
+    return {
+      img: ({ src, alt, width, height }) => (
+        <LocalMarkdownImage
+          src={src}
+          alt={alt}
+          width={width}
+          height={height}
+          baseFilePath={filePath}
+        />
+      ),
+      a: ({ href, children, node: _node, ...rest }) => {
+        const parsed = parseMarkdownLink(href);
+        return (
+          <a
+            {...rest}
+            href={href}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              if (!parsed) {
+                return;
+              }
+              if (parsed.kind === "external") {
+                onOpenExternalUrl?.(parsed.url);
+              } else if (parsed.kind === "file") {
+                onOpenLocalFile?.(parsed.path, parsed.lineStart, parsed.lineEnd);
+              }
+            }}
+            className="cursor-pointer underline decoration-blue-500/50 underline-offset-2 hover:text-blue-600 dark:hover:text-blue-400"
+          >
+            {children}
+          </a>
+        );
+      },
+    };
+  }, [file?.path, onOpenExternalUrl, onOpenLocalFile]);
+
   const diffLines = useMemo(() => {
     if (!file?.git_diff) {
       return [];
@@ -767,52 +874,23 @@ export const FileViewer = memo(function FileViewer({
             onMouseUp={handleMouseUp}
             className="nf-prose mx-auto max-w-[740px] pb-16"
           >
-            <ReactMarkdown
-              remarkPlugins={[remarkGfm]}
-              rehypePlugins={[
-                rehypeRaw,
-                [rehypeSanitize, MARKDOWN_SANITIZE_SCHEMA],
-                rehypeHighlight,
-              ]}
-              urlTransform={safeUrlTransform}
-              components={{
-                img: ({ src, alt, width, height }) => (
-                  <LocalMarkdownImage
-                    src={src}
-                    alt={alt}
-                    width={width}
-                    height={height}
-                    baseFilePath={file.path}
-                  />
-                ),
-                a: ({ href, children, ...rest }) => {
-                  const parsed = parseMarkdownLink(href);
-                  return (
-                    <a
-                      {...rest}
-                      href={href}
-                      onClick={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        if (!parsed) {
-                          return;
-                        }
-                        if (parsed.kind === "external") {
-                          onOpenExternalUrl?.(parsed.url);
-                        } else if (parsed.kind === "file") {
-                          onOpenLocalFile?.(parsed.path, parsed.lineStart, parsed.lineEnd);
-                        }
-                      }}
-                      className="cursor-pointer underline decoration-blue-500/50 underline-offset-2 hover:text-blue-600 dark:hover:text-blue-400"
-                    >
-                      {children}
-                    </a>
-                  );
-                },
-              }}
+            <MarkdownPreviewBoundary
+              resetKey={contentHash}
+              fallbackMessage={t("fileViewer.previewFallback")}
             >
-              {file.content}
-            </ReactMarkdown>
+              <ReactMarkdown
+                remarkPlugins={[remarkGfm]}
+                rehypePlugins={[
+                  rehypeRaw,
+                  [rehypeSanitize, MARKDOWN_SANITIZE_SCHEMA],
+                  rehypeHighlight,
+                ]}
+                urlTransform={safeUrlTransform}
+                components={markdownComponents}
+              >
+                {file.content}
+              </ReactMarkdown>
+            </MarkdownPreviewBoundary>
           </div>
         ) : (
           <div
