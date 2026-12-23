@@ -23,6 +23,7 @@ import {
   formatFeedbackPrompt,
 } from "./lib/feedbackFormatter";
 import {
+  isGuiChatHost,
   resolveDispatchTarget,
   sortDraftAnnotations,
 } from "./lib/formatters";
@@ -49,6 +50,7 @@ const DEFAULT_PREFERENCES: UserPreferences = {
   feedback_template_en: DEFAULT_FEEDBACK_TEMPLATE_EN,
   feedback_template_zh: DEFAULT_FEEDBACK_TEMPLATE_ZH,
   hide_dock_icon: true,
+  default_terminal: "ghostty",
 };
 
 interface ToastMessage {
@@ -1340,11 +1342,13 @@ export function App({
       const { targetAppName, matchesSummonedHarness } = resolveDispatchTarget(
         selectedSession,
         overlayContext,
+        preferences.default_terminal,
       );
       const summonedId = overlayContext?.summoned_session_id;
       const isGuiChatHarness =
         selectedSession.harness === "antigravity" ||
-        selectedSession.harness === "cursor";
+        selectedSession.harness === "cursor" ||
+        isGuiChatHost(overlayContext?.summoned_app);
       if (
         !forcePaste &&
         matchesSummonedHarness &&
@@ -1423,6 +1427,7 @@ export function App({
     [
       selectedSession,
       overlayContext,
+      preferences.default_terminal,
       buildFormattedFeedback,
       scopedDraftAnnotations,
       autoEnter,
@@ -1855,6 +1860,7 @@ export function App({
           onAutoEnterChange={setAutoEnter}
           overlayContext={overlayContext}
           selectedSession={selectedSession}
+          defaultTerminal={preferences.default_terminal}
           mismatchPending={mismatchPending}
           accessibilityMissing={accessibilityMissing}
           isSending={isSending}
@@ -1909,6 +1915,8 @@ export function App({
                 ? preferences.feedback_template_zh
                 : preferences.feedback_template_en
             }
+            defaultTerminal={preferences.default_terminal}
+            summonedApp={overlayContext?.summoned_app ?? null}
             onClose={() => setBranchTargetTurn(null)}
             onLaunched={handleBranchLaunched}
           />
@@ -1921,6 +1929,7 @@ export function App({
           })
         ) : (
           <WorktreeManager
+            defaultTerminal={preferences.default_terminal}
             onClose={() => setWorktreesOpen(false)}
             onToast={showToast}
             onRemoved={handleWorktreeRemoved}

@@ -258,6 +258,10 @@ pub struct WorktreeView {
     pub status: WorktreeStatus,
 }
 
+fn default_terminal_pref() -> String {
+    "ghostty".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UserPreferences {
     pub language: String,
@@ -266,6 +270,8 @@ pub struct UserPreferences {
     pub feedback_template_en: String,
     pub feedback_template_zh: String,
     pub hide_dock_icon: bool,
+    #[serde(default = "default_terminal_pref")]
+    pub default_terminal: String,
 }
 
 impl Default for UserPreferences {
@@ -277,6 +283,7 @@ impl Default for UserPreferences {
             feedback_template_en: DEFAULT_FEEDBACK_TEMPLATE_EN.to_string(),
             feedback_template_zh: DEFAULT_FEEDBACK_TEMPLATE_ZH.to_string(),
             hide_dock_icon: true,
+            default_terminal: default_terminal_pref(),
         }
     }
 }

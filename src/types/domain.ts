@@ -161,6 +161,8 @@ export interface WorktreeView {
   status: WorktreeStatus;
 }
 
+export type DefaultTerminal = "ghostty" | "iterm2" | "terminal";
+
 export interface UserPreferences {
   language: string;
   hotkey: string;
@@ -168,6 +170,7 @@ export interface UserPreferences {
   feedback_template_en: string;
   feedback_template_zh: string;
   hide_dock_icon: boolean;
+  default_terminal?: DefaultTerminal | string;
 }
 
 export interface FrontmostApp {

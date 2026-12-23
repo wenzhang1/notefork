@@ -4,8 +4,9 @@ import {
   DEFAULT_FEEDBACK_TEMPLATE_EN,
   DEFAULT_FEEDBACK_TEMPLATE_ZH,
 } from "../lib/feedbackFormatter";
+import { normalizeDefaultTerminal } from "../lib/formatters";
 import { tauriApi } from "../lib/tauriApi";
-import type { UserPreferences } from "../types/domain";
+import type { DefaultTerminal, UserPreferences } from "../types/domain";
 
 export interface SettingsModalProps {
   preferences: UserPreferences;
@@ -27,6 +28,9 @@ export function SettingsModal({
   const [hideDockIcon, setHideDockIcon] = useState(
     Boolean(preferences.hide_dock_icon),
   );
+  const [defaultTerminal, setDefaultTerminal] = useState<DefaultTerminal>(() =>
+    normalizeDefaultTerminal(preferences.default_terminal),
+  );
   const [templateEn, setTemplateEn] = useState(preferences.feedback_template_en);
   const [templateZh, setTemplateZh] = useState(preferences.feedback_template_zh);
   const [isSaving, setIsSaving] = useState(false);
@@ -37,6 +41,7 @@ export function SettingsModal({
     setLanguage(normalizeLang(preferences.language));
     setAutoEnter(Boolean(preferences.auto_enter));
     setHideDockIcon(Boolean(preferences.hide_dock_icon));
+    setDefaultTerminal(normalizeDefaultTerminal(preferences.default_terminal));
     setTemplateEn(preferences.feedback_template_en);
     setTemplateZh(preferences.feedback_template_zh);
     setErrorMsg(null);
@@ -80,6 +85,7 @@ export function SettingsModal({
       language,
       auto_enter: autoEnter,
       hide_dock_icon: hideDockIcon,
+      default_terminal: defaultTerminal,
       feedback_template_en: templateEn,
       feedback_template_zh: templateZh,
     };
@@ -165,6 +171,31 @@ export function SettingsModal({
                   <option value="zh">{t("settings.languageZh")}</option>
                 </select>
               </div>
+            </div>
+
+            {/* Default Terminal */}
+            <div>
+              <label
+                htmlFor="nf-settings-terminal"
+                className="mb-1 block font-medium text-neutral-700 dark:text-neutral-300"
+              >
+                {t("settings.defaultTerminal")}
+              </label>
+              <select
+                id="nf-settings-terminal"
+                value={defaultTerminal}
+                onChange={(e) =>
+                  setDefaultTerminal(normalizeDefaultTerminal(e.target.value))
+                }
+                className="w-full rounded-lg border nf-border bg-white/80 px-3 py-1.5 text-xs outline-none focus:border-blue-500/60 dark:bg-neutral-800/80"
+              >
+                <option value="ghostty">{t("settings.terminalGhostty")}</option>
+                <option value="iterm2">{t("settings.terminalITerm2")}</option>
+                <option value="terminal">{t("settings.terminalApple")}</option>
+              </select>
+              <p className="mt-1 text-[10.5px] text-neutral-500">
+                {t("settings.defaultTerminalHint")}
+              </p>
             </div>
 
             {/* Behavior toggles */}

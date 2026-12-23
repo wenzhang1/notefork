@@ -10,9 +10,54 @@ use thiserror::Error;
 pub use crate::models::{DispatchResult, DispatchStatus, FrontmostApp, HarnessKind};
 
 pub const GHOSTTY_BUNDLE_ID: &str = "com.mitchellh.ghostty";
+pub const ITERM2_BUNDLE_ID: &str = "com.googlecode.iterm2";
+pub const TERMINAL_BUNDLE_ID: &str = "com.apple.Terminal";
 pub const ANTIGRAVITY_BUNDLE_ID: &str = "com.google.antigravity";
 pub const CURSOR_BUNDLE_ID: &str = "com.todesktop.230313mzl4w4u92";
+pub const CODEX_DESKTOP_BUNDLE_ID: &str = "com.openai.codex";
+pub const CLAUDE_DESKTOP_BUNDLE_ID: &str = "com.anthropic.claudefordesktop";
 pub const NOTEFORK_BUNDLE_ID: &str = "com.notefork.app";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalApp {
+    Ghostty,
+    ITerm2,
+    Terminal,
+}
+
+impl TerminalApp {
+    pub fn from_pref(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "iterm2" | "iterm" => TerminalApp::ITerm2,
+            "terminal" | "terminal.app" | "apple_terminal" => TerminalApp::Terminal,
+            _ => TerminalApp::Ghostty,
+        }
+    }
+
+    pub fn bundle_id(self) -> &'static str {
+        match self {
+            TerminalApp::Ghostty => GHOSTTY_BUNDLE_ID,
+            TerminalApp::ITerm2 => ITERM2_BUNDLE_ID,
+            TerminalApp::Terminal => TERMINAL_BUNDLE_ID,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            TerminalApp::Ghostty => "Ghostty",
+            TerminalApp::ITerm2 => "iTerm2",
+            TerminalApp::Terminal => "Terminal",
+        }
+    }
+
+    pub fn as_frontmost_app(self) -> FrontmostApp {
+        FrontmostApp {
+            bundle_id: self.bundle_id().to_string(),
+            pid: 0,
+            name: self.display_name().to_string(),
+        }
+    }
+}
 
 #[cfg(target_os = "macos")]
 const FOCUS_SETTLE_DELAY: Duration = Duration::from_millis(80);
@@ -84,6 +129,9 @@ pub trait PlatformDriver: Send + Sync {
     fn send_cmd_n(&self) -> Result<()>;
     fn list_running_cmdlines(&self) -> Result<Vec<String>>;
     fn spawn_ghostty(&self, cwd: &str, command: &str) -> Result<()>;
+    fn spawn_terminal(&self, _terminal: TerminalApp, cwd: &str, command: &str) -> Result<()> {
+        self.spawn_ghostty(cwd, command)
+    }
     fn open_accessibility_settings(&self) -> Result<()>;
     fn reveal_in_finder(&self, path: &str) -> Result<()>;
     fn detect_active_terminal_hint(
@@ -574,6 +622,14 @@ if (!app) {
         run_checked("open", &arg_refs)
     }
 
+    fn spawn_terminal(&self, terminal: TerminalApp, cwd: &str, command: &str) -> Result<()> {
+        match terminal {
+            TerminalApp::Ghostty => self.spawn_ghostty(cwd, command),
+            TerminalApp::ITerm2 => spawn_iterm2_via_applescript(cwd, command),
+            TerminalApp::Terminal => spawn_apple_terminal_via_applescript(cwd, command),
+        }
+    }
+
     fn open_accessibility_settings(&self) -> Result<()> {
         run_checked(
             "open",
@@ -929,6 +985,70 @@ pub fn build_shell_resume_command(harness: HarnessKind, session_id: &str) -> Res
 }
 
 #[cfg(target_os = "macos")]
+fn build_terminal_shell_line(cwd: &str, command: &str) -> String {
+    let trimmed_cmd = command.trim();
+    if cwd.is_empty() {
+        trimmed_cmd.to_string()
+    } else {
+        let quoted_cwd = posix_shell_quote(cwd);
+        if trimmed_cmd.is_empty() {
+            format!("cd {quoted_cwd}")
+        } else {
+            format!("cd {quoted_cwd} && {trimmed_cmd}")
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_iterm2_via_applescript(cwd: &str, command: &str) -> Result<()> {
+    const SCRIPT: &str = r#"on run argv
+  set shellLine to item 1 of argv
+  tell application id "com.googlecode.iterm2"
+    activate
+    set newWin to (create window with default profile)
+    if shellLine is not "" then
+      tell current session of newWin
+        write text shellLine
+      end tell
+    end if
+  end tell
+end run"#;
+    let shell_line = build_terminal_shell_line(cwd, command);
+    let out = Command::new("osascript")
+        .args(["-e", SCRIPT, "--", &shell_line])
+        .output()?;
+    if !out.status.success() {
+        return Err(MacOsError::CommandFailed {
+            program: "osascript".to_string(),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_apple_terminal_via_applescript(cwd: &str, command: &str) -> Result<()> {
+    const SCRIPT: &str = r#"on run argv
+  set shellLine to item 1 of argv
+  tell application id "com.apple.Terminal"
+    activate
+    do script shellLine
+  end tell
+end run"#;
+    let shell_line = build_terminal_shell_line(cwd, command);
+    let out = Command::new("osascript")
+        .args(["-e", SCRIPT, "--", &shell_line])
+        .output()?;
+    if !out.status.success() {
+        return Err(MacOsError::CommandFailed {
+            program: "osascript".to_string(),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 fn spawn_ghostty_via_applescript(cwd: &str, command: &str) -> Result<()> {
     const SCRIPT: &str = r#"on run argv
   set targetCwd to item 1 of argv
@@ -1090,6 +1210,60 @@ fn tokenize_cmdline(line: &str) -> Vec<String> {
     tokens
 }
 
+pub fn is_terminal_app(app: &FrontmostApp) -> bool {
+    let bid = app.bundle_id.to_ascii_lowercase();
+    let name = app.name.to_ascii_lowercase();
+    bid.contains("ghostty")
+        || name.contains("ghostty")
+        || bid == "com.googlecode.iterm2"
+        || bid.contains("iterm")
+        || name.contains("iterm")
+        || bid == "com.apple.terminal"
+        || name == "terminal"
+        || bid.contains("dev.warp")
+        || name == "warp"
+        || bid.contains("wezterm")
+        || name.contains("wezterm")
+        || bid.contains("kovidgoyal.kitty")
+        || name == "kitty"
+        || bid.contains("alacritty")
+        || name.contains("alacritty")
+        || bid.contains("microsoft.vscode")
+        || name.contains("visual studio code")
+        || name == "code"
+}
+
+pub fn is_codex_desktop_app(app: &FrontmostApp) -> bool {
+    let bid = app.bundle_id.to_ascii_lowercase();
+    let name = app.name.to_ascii_lowercase();
+    bid == CODEX_DESKTOP_BUNDLE_ID
+        || bid.contains("openai.codex")
+        || name == "codex"
+        || name.contains("codex desktop")
+}
+
+pub fn is_claude_desktop_app(app: &FrontmostApp) -> bool {
+    let bid = app.bundle_id.to_ascii_lowercase();
+    let name = app.name.to_ascii_lowercase();
+    bid == CLAUDE_DESKTOP_BUNDLE_ID
+        || bid.contains("anthropic.claude")
+        || name == "claude"
+        || name.contains("claude desktop")
+}
+
+pub fn is_gui_chat_host(app: &FrontmostApp) -> bool {
+    let bid = app.bundle_id.to_ascii_lowercase();
+    let name = app.name.to_ascii_lowercase();
+    bid.contains("antigravity")
+        || name.contains("antigravity")
+        || bid == CURSOR_BUNDLE_ID
+        || bid.contains("cursor")
+        || name.contains("cursor")
+        || name.contains("grok build")
+        || is_codex_desktop_app(app)
+        || is_claude_desktop_app(app)
+}
+
 pub fn app_matches_harness(app: &FrontmostApp, harness: HarnessKind) -> bool {
     let bid = app.bundle_id.to_ascii_lowercase();
     let name = app.name.to_ascii_lowercase();
@@ -1101,13 +1275,15 @@ pub fn app_matches_harness(app: &FrontmostApp, harness: HarnessKind) -> bool {
                 || name.contains("cursor")
                 || name.contains("grok build")
         }
-        HarnessKind::Claude | HarnessKind::Codex => {
-            bid.contains("ghostty") || name.contains("ghostty")
-        }
+        HarnessKind::Claude => is_terminal_app(app) || is_claude_desktop_app(app),
+        HarnessKind::Codex => is_terminal_app(app) || is_codex_desktop_app(app),
     }
 }
 
-pub fn default_app_for_harness(harness: HarnessKind) -> FrontmostApp {
+pub fn default_app_for_harness_with_terminal(
+    harness: HarnessKind,
+    terminal: TerminalApp,
+) -> FrontmostApp {
     match harness {
         HarnessKind::Antigravity => FrontmostApp {
             bundle_id: ANTIGRAVITY_BUNDLE_ID.to_string(),
@@ -1119,47 +1295,64 @@ pub fn default_app_for_harness(harness: HarnessKind) -> FrontmostApp {
             pid: 0,
             name: "Cursor".to_string(),
         },
-        HarnessKind::Claude | HarnessKind::Codex => FrontmostApp {
-            bundle_id: GHOSTTY_BUNDLE_ID.to_string(),
-            pid: 0,
-            name: "Ghostty".to_string(),
-        },
+        HarnessKind::Claude | HarnessKind::Codex => terminal.as_frontmost_app(),
     }
+}
+
+pub fn default_app_for_harness(harness: HarnessKind) -> FrontmostApp {
+    default_app_for_harness_with_terminal(harness, TerminalApp::Ghostty)
 }
 
 /// Resolve the effective target application & matched session id for feedback dispatch.
 ///
-/// - When NoteFork was summoned from the host app matching the viewed session's harness
-///   (e.g., Ghostty for Claude/Codex, Antigravity for Antigravity, Cursor/Grok Build for Cursor),
-///   keep the captured `summoned_app` and `summoned_session_id` so the session-mismatch guard
-///   still protects against pasting into the wrong tab/chat.
+/// - When NoteFork was summoned from a host app compatible with the viewed session's harness
+///   (any supported terminal or Codex/Claude Desktop for Claude/Codex, Antigravity for Antigravity,
+///   Cursor/Grok Build for Cursor), keep the captured `summoned_app` so feedback pastes right back
+///   into the app the user summoned from.
 /// - When NoteFork was summoned from an unrelated app (e.g., Chrome, Finder, Slack), from a
 ///   different harness, or without a captured app, route feedback to the viewed session's
-///   canonical host harness app instead of pasting into Chrome/Finder.
-pub fn resolve_dispatch_target(
+///   canonical host harness app (or configured default terminal for Claude/Codex).
+pub fn resolve_dispatch_target_with_terminal(
     viewed_harness: Option<HarnessKind>,
     summoned_app: Option<FrontmostApp>,
     summoned_session_id: Option<String>,
     viewed_session_id: &str,
+    default_terminal: TerminalApp,
 ) -> (Option<FrontmostApp>, Option<String>) {
     let Some(harness) = viewed_harness else {
         return (summoned_app, summoned_session_id);
     };
     if let Some(app) = summoned_app.as_ref() {
         if app_matches_harness(app, harness) {
-            // For GUI chat apps (Antigravity / Cursor), only enforce mismatch guard when we
-            // positively identified the exact open chat (summoned_session_id is Some).
-            if summoned_session_id.is_none()
-                && matches!(harness, HarnessKind::Antigravity | HarnessKind::Cursor)
-            {
+            // For GUI chat apps (Antigravity / Cursor / Codex Desktop / Claude Desktop),
+            // only enforce mismatch guard when we positively identified the exact open chat.
+            if summoned_session_id.is_none() && is_gui_chat_host(app) {
                 return (summoned_app, Some(viewed_session_id.to_string()));
             }
             return (summoned_app, summoned_session_id);
         }
     }
     (
-        Some(default_app_for_harness(harness)),
+        Some(default_app_for_harness_with_terminal(
+            harness,
+            default_terminal,
+        )),
         Some(viewed_session_id.to_string()),
+    )
+}
+
+pub fn resolve_dispatch_target(
+    viewed_harness: Option<HarnessKind>,
+    summoned_app: Option<FrontmostApp>,
+    summoned_session_id: Option<String>,
+    viewed_session_id: &str,
+) -> (Option<FrontmostApp>, Option<String>) {
+    resolve_dispatch_target_with_terminal(
+        viewed_harness,
+        summoned_app,
+        summoned_session_id,
+        viewed_session_id,
+        TerminalApp::Ghostty,
     )
 }
 
@@ -1761,5 +1954,48 @@ mod tests {
             resolve_dispatch_target(Some(HarnessKind::Antigravity), Some(agy), None, "agy-copied");
         assert_eq!(target.as_ref().map(|a| a.name.as_str()), Some("Antigravity"));
         assert_eq!(sid.as_deref(), Some("agy-copied"));
+
+        // Summoned from iTerm2 / Warp / VS Code while viewing Codex -> keeps that exact terminal
+        let iterm2 = FrontmostApp {
+            bundle_id: ITERM2_BUNDLE_ID.to_string(),
+            pid: 504,
+            name: "iTerm2".to_string(),
+        };
+        let (target, sid) = resolve_dispatch_target_with_terminal(
+            Some(HarnessKind::Codex),
+            Some(iterm2),
+            Some("codex-1".to_string()),
+            "codex-1",
+            TerminalApp::Ghostty,
+        );
+        assert_eq!(target.as_ref().map(|a| a.name.as_str()), Some("iTerm2"));
+        assert_eq!(sid.as_deref(), Some("codex-1"));
+
+        // Summoned from Codex Desktop with non-exact match -> keeps Codex Desktop without false mismatch
+        let codex_desktop = FrontmostApp {
+            bundle_id: CODEX_DESKTOP_BUNDLE_ID.to_string(),
+            pid: 505,
+            name: "Codex".to_string(),
+        };
+        let (target, sid) = resolve_dispatch_target_with_terminal(
+            Some(HarnessKind::Codex),
+            Some(codex_desktop.clone()),
+            None,
+            "codex-2",
+            TerminalApp::Ghostty,
+        );
+        assert_eq!(target.as_ref().map(|a| a.bundle_id.as_str()), Some(CODEX_DESKTOP_BUNDLE_ID));
+        assert_eq!(sid.as_deref(), Some("codex-2"));
+
+        // Codex Desktop does NOT match Claude session -> falls back to configured default terminal
+        let (target, _) = resolve_dispatch_target_with_terminal(
+            Some(HarnessKind::Claude),
+            Some(codex_desktop),
+            None,
+            "claude-1",
+            TerminalApp::ITerm2,
+        );
+        assert_eq!(target.as_ref().map(|a| a.name.as_str()), Some("iTerm2"));
+        assert_eq!(target.as_ref().map(|a| a.bundle_id.as_str()), Some(ITERM2_BUNDLE_ID));
     }
 }

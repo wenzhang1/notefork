@@ -1122,4 +1122,60 @@ describe("BranchModal, PendingLinkBanner, WorktreeManager & SettingsModal", () =
       );
     });
   });
+
+  it("settings_persists_default_terminal_and_desktop_host_routes_feedback_and_fork_hint", async () => {
+    const user = userEvent.setup();
+    createMockBackend({
+      sessions: [codexSession],
+      overlayContext: {
+        summoned_app: {
+          bundle_id: "com.openai.codex",
+          pid: 888,
+          name: "Codex",
+        },
+        summoned_session_id: null,
+        summoned_session: codexSession,
+        accessibility_trusted: true,
+      },
+    });
+    renderApp();
+
+    // Summoned from Codex Desktop -> send button targets Codex (not Ghostty)
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Send to Codex/i })).toBeInTheDocument();
+    });
+
+    // Open Settings and change default terminal to iTerm2
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    const settingsDialog = await screen.findByRole("dialog", { name: "Settings" });
+    const terminalSelect = within(settingsDialog).getByLabelText(/Default terminal/i);
+    await user.selectOptions(terminalSelect, "iterm2");
+    await user.click(within(settingsDialog).getByRole("button", { name: /Save Settings/i }));
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "save_preferences_cmd",
+        expect.objectContaining({
+          prefs: expect.objectContaining({
+            default_terminal: "iterm2",
+          }),
+        }),
+      );
+    });
+
+    // Branch modal while summoned from Codex Desktop shows Desktop hint referencing iTerm2
+    const branchBtn = await screen.findByRole("button", {
+      name: /Branch from Turn #1/i,
+    });
+    await user.click(branchBtn);
+    const modal = await screen.findByRole("dialog", { name: /Branch from Turn #1/i });
+    expect(
+      within(modal).getByRole("checkbox", {
+        name: /Open forked session in a new terminal window \(iTerm2\)/i,
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(modal).getByText(/Codex doesn't support CLI `\/resume` paste.*iTerm2/i),
+    ).toBeInTheDocument();
+  });
 });

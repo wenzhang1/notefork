@@ -94,7 +94,8 @@ CREATE TABLE IF NOT EXISTS preferences (
     auto_enter INTEGER NOT NULL,
     feedback_template_en TEXT NOT NULL,
     feedback_template_zh TEXT NOT NULL,
-    hide_dock_icon INTEGER NOT NULL
+    hide_dock_icon INTEGER NOT NULL,
+    default_terminal TEXT NOT NULL DEFAULT 'ghostty'
 );
 "#;
 
@@ -104,11 +105,25 @@ fn parse_enum<T: FromStr<Err = String>>(kind: &'static str, value: String) -> Re
 
 fn init_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA_SQL)?;
+    let has_default_terminal = {
+        let mut stmt = conn.prepare("PRAGMA table_info(preferences)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .collect();
+        cols.iter().any(|c| c == "default_terminal")
+    };
+    if !has_default_terminal {
+        conn.execute(
+            "ALTER TABLE preferences ADD COLUMN default_terminal TEXT NOT NULL DEFAULT 'ghostty'",
+            [],
+        )?;
+    }
     let defaults = UserPreferences::default();
     conn.execute(
         "INSERT OR IGNORE INTO preferences
-         (id, language, hotkey, auto_enter, feedback_template_en, feedback_template_zh, hide_dock_icon)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)",
+         (id, language, hotkey, auto_enter, feedback_template_en, feedback_template_zh, hide_dock_icon, default_terminal)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             defaults.language,
             defaults.hotkey,
@@ -116,6 +131,7 @@ fn init_schema(conn: &Connection) -> Result<()> {
             defaults.feedback_template_en,
             defaults.feedback_template_zh,
             i64::from(defaults.hide_dock_icon),
+            defaults.default_terminal,
         ],
     )?;
     Ok(())
@@ -495,13 +511,17 @@ impl Store {
     pub fn get_preferences(&self) -> Result<UserPreferences> {
         let conn = self.lock()?;
         let prefs = conn.query_row(
-            "SELECT language, hotkey, auto_enter, feedback_template_en, feedback_template_zh, hide_dock_icon
+            "SELECT language, hotkey, auto_enter, feedback_template_en, feedback_template_zh, hide_dock_icon, default_terminal
              FROM preferences
              WHERE id = 1",
             [],
             |row| {
                 let auto_enter_raw: i64 = row.get(2)?;
                 let hide_dock_raw: i64 = row.get(5)?;
+                let default_terminal_raw: String = row
+                    .get::<_, Option<String>>(6)?
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "ghostty".to_string());
                 Ok(UserPreferences {
                     language: row.get(0)?,
                     hotkey: row.get(1)?,
@@ -509,6 +529,7 @@ impl Store {
                     feedback_template_en: row.get(3)?,
                     feedback_template_zh: row.get(4)?,
                     hide_dock_icon: hide_dock_raw != 0,
+                    default_terminal: default_terminal_raw,
                 })
             },
         )?;
@@ -517,17 +538,23 @@ impl Store {
 
     pub fn save_preferences(&self, prefs: &UserPreferences) -> Result<()> {
         let conn = self.lock()?;
+        let terminal = if prefs.default_terminal.trim().is_empty() {
+            "ghostty"
+        } else {
+            prefs.default_terminal.trim()
+        };
         conn.execute(
             "INSERT INTO preferences
-             (id, language, hotkey, auto_enter, feedback_template_en, feedback_template_zh, hide_dock_icon)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
+             (id, language, hotkey, auto_enter, feedback_template_en, feedback_template_zh, hide_dock_icon, default_terminal)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(id) DO UPDATE SET
                language = excluded.language,
                hotkey = excluded.hotkey,
                auto_enter = excluded.auto_enter,
                feedback_template_en = excluded.feedback_template_en,
                feedback_template_zh = excluded.feedback_template_zh,
-               hide_dock_icon = excluded.hide_dock_icon",
+               hide_dock_icon = excluded.hide_dock_icon,
+               default_terminal = excluded.default_terminal",
             params![
                 prefs.language,
                 prefs.hotkey,
@@ -535,6 +562,7 @@ impl Store {
                 prefs.feedback_template_en,
                 prefs.feedback_template_zh,
                 i64::from(prefs.hide_dock_icon),
+                terminal,
             ],
         )?;
         Ok(())
@@ -554,6 +582,7 @@ mod tests {
         assert_eq!(prefs.hotkey, "Option+Space");
         assert!(!prefs.auto_enter);
         assert!(prefs.hide_dock_icon);
+        assert_eq!(prefs.default_terminal, "ghostty");
         assert!(prefs.feedback_template_en.contains("{{items}}"));
         assert!(prefs.feedback_template_en.contains("{{note}}"));
         assert!(prefs.feedback_template_zh.contains("{{items}}"));
@@ -566,6 +595,7 @@ mod tests {
             feedback_template_en: "EN:\n{{items}}\n{{note}}".into(),
             feedback_template_zh: "ZH:\n{{items}}\n{{note}}".into(),
             hide_dock_icon: false,
+            default_terminal: "iterm2".into(),
         };
         store.save_preferences(&updated).unwrap();
         assert_eq!(store.get_preferences().unwrap(), updated);

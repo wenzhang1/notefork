@@ -5,11 +5,17 @@ import {
   DEFAULT_FEEDBACK_TEMPLATE_ZH,
   formatFeedbackPrompt,
 } from "../lib/feedbackFormatter";
+import {
+  isClaudeDesktopApp,
+  isCodexDesktopApp,
+  terminalDisplayName,
+} from "../lib/formatters";
 import { tauriApi } from "../lib/tauriApi";
 import type {
   Annotation,
   BranchLaunchResult,
   BranchRequest,
+  FrontmostApp,
   GitCommitInfo,
   SessionDetail,
   SessionSummary,
@@ -25,6 +31,8 @@ export interface BranchModalProps {
   sessionDetail: SessionDetail | null;
   draftAnnotations: Annotation[];
   feedbackTemplate?: string;
+  defaultTerminal?: string;
+  summonedApp?: FrontmostApp | null;
   onClose: () => void;
   onLaunched: (result: BranchLaunchResult) => Promise<void>;
 }
@@ -35,6 +43,8 @@ export function BranchModal({
   sessionDetail,
   draftAnnotations,
   feedbackTemplate,
+  defaultTerminal,
+  summonedApp = null,
   onClose,
   onLaunched,
 }: BranchModalProps) {
@@ -43,6 +53,10 @@ export function BranchModal({
   const isCursor = session.harness === "cursor";
   const isCodex = session.harness === "codex";
   const isHandoffHarness = isAntigravity || isCursor;
+  const terminalName = terminalDisplayName(defaultTerminal);
+  const isMatchingDesktop =
+    (isCodex && isCodexDesktopApp(summonedApp)) ||
+    (session.harness === "claude" && isClaudeDesktopApp(summonedApp));
 
   const [label, setLabel] = useState("");
   const [notes, setNotes] = useState("");
@@ -580,14 +594,21 @@ export function BranchModal({
                   />
                   <span className="flex flex-col">
                     <span className="font-medium text-neutral-800 dark:text-neutral-100">
-                      {t("branchModal.openInNewWindowToggle")}
+                      {t("branchModal.openInNewWindowToggle", {
+                        terminal: terminalName,
+                      })}
                     </span>
                     <span className="mt-0.5 text-[11px] text-neutral-500 dark:text-neutral-400">
                       {!worktreeDisabled && isolateWorktree
                         ? t("branchModal.openInNewWindowRequiredByWorktree")
-                        : t("branchModal.openInNewWindowHint", {
-                            harness: isCodex ? "Codex" : "Claude Code",
-                          })}
+                        : isMatchingDesktop
+                          ? t("branchModal.openInNewWindowDesktopHint", {
+                              app: summonedApp?.name || (isCodex ? "Codex" : "Claude"),
+                              terminal: terminalName,
+                            })
+                          : t("branchModal.openInNewWindowHint", {
+                              harness: isCodex ? "Codex" : "Claude Code",
+                            })}
                     </span>
                   </span>
                 </label>

@@ -94,6 +94,108 @@ export function harnessDotClass(harness: HarnessKind): string {
   }
 }
 
+export function normalizeDefaultTerminal(
+  raw: string | null | undefined,
+): "ghostty" | "iterm2" | "terminal" {
+  const normalized = (raw ?? "").trim().toLowerCase();
+  if (normalized === "iterm2" || normalized === "iterm") {
+    return "iterm2";
+  }
+  if (
+    normalized === "terminal" ||
+    normalized === "terminal.app" ||
+    normalized === "apple_terminal"
+  ) {
+    return "terminal";
+  }
+  return "ghostty";
+}
+
+export function terminalDisplayName(raw: string | null | undefined): string {
+  switch (normalizeDefaultTerminal(raw)) {
+    case "iterm2":
+      return "iTerm2";
+    case "terminal":
+      return "Terminal";
+    case "ghostty":
+      return "Ghostty";
+  }
+}
+
+export function isTerminalApp(app: FrontmostApp | null | undefined): boolean {
+  if (!app) {
+    return false;
+  }
+  const bid = app.bundle_id.toLowerCase();
+  const name = app.name.toLowerCase();
+  return (
+    bid.includes("ghostty") ||
+    name.includes("ghostty") ||
+    bid === "com.googlecode.iterm2" ||
+    bid.includes("iterm") ||
+    name.includes("iterm") ||
+    bid === "com.apple.terminal" ||
+    name === "terminal" ||
+    bid.includes("dev.warp") ||
+    name === "warp" ||
+    bid.includes("wezterm") ||
+    name.includes("wezterm") ||
+    bid.includes("kovidgoyal.kitty") ||
+    name === "kitty" ||
+    bid.includes("alacritty") ||
+    name.includes("alacritty") ||
+    bid.includes("microsoft.vscode") ||
+    name.includes("visual studio code") ||
+    name === "code"
+  );
+}
+
+export function isCodexDesktopApp(app: FrontmostApp | null | undefined): boolean {
+  if (!app) {
+    return false;
+  }
+  const bid = app.bundle_id.toLowerCase();
+  const name = app.name.toLowerCase();
+  return (
+    bid === "com.openai.codex" ||
+    bid.includes("openai.codex") ||
+    name === "codex" ||
+    name.includes("codex desktop")
+  );
+}
+
+export function isClaudeDesktopApp(app: FrontmostApp | null | undefined): boolean {
+  if (!app) {
+    return false;
+  }
+  const bid = app.bundle_id.toLowerCase();
+  const name = app.name.toLowerCase();
+  return (
+    bid === "com.anthropic.claudefordesktop" ||
+    bid.includes("anthropic.claude") ||
+    name === "claude" ||
+    name.includes("claude desktop")
+  );
+}
+
+export function isGuiChatHost(app: FrontmostApp | null | undefined): boolean {
+  if (!app) {
+    return false;
+  }
+  const bid = app.bundle_id.toLowerCase();
+  const name = app.name.toLowerCase();
+  return (
+    bid.includes("antigravity") ||
+    name.includes("antigravity") ||
+    bid === "com.todesktop.230313mzl4w4u92" ||
+    bid.includes("cursor") ||
+    name.includes("cursor") ||
+    name.includes("grok build") ||
+    isCodexDesktopApp(app) ||
+    isClaudeDesktopApp(app)
+  );
+}
+
 export function appMatchesHarness(
   app: FrontmostApp | null | undefined,
   harness: HarnessKind,
@@ -114,12 +216,16 @@ export function appMatchesHarness(
         name.includes("grok build")
       );
     case "claude":
+      return isTerminalApp(app) || isClaudeDesktopApp(app);
     case "codex":
-      return bid.includes("ghostty") || name.includes("ghostty");
+      return isTerminalApp(app) || isCodexDesktopApp(app);
   }
 }
 
-export function defaultHostAppName(harness: HarnessKind): string {
+export function defaultHostAppName(
+  harness: HarnessKind,
+  defaultTerminal?: string | null,
+): string {
   switch (harness) {
     case "antigravity":
       return "Antigravity";
@@ -127,13 +233,14 @@ export function defaultHostAppName(harness: HarnessKind): string {
       return "Cursor";
     case "claude":
     case "codex":
-      return "Ghostty";
+      return terminalDisplayName(defaultTerminal);
   }
 }
 
 export function resolveDispatchTarget(
   selectedSession: SessionSummary | null,
   overlayContext: OverlayContext | null,
+  defaultTerminal?: string | null,
 ): { targetAppName: string | null; matchesSummonedHarness: boolean } {
   if (!selectedSession) {
     return {
@@ -145,12 +252,12 @@ export function resolveDispatchTarget(
     return {
       targetAppName:
         overlayContext?.summoned_app?.name ??
-        defaultHostAppName(selectedSession.harness),
+        defaultHostAppName(selectedSession.harness, defaultTerminal),
       matchesSummonedHarness: true,
     };
   }
   return {
-    targetAppName: defaultHostAppName(selectedSession.harness),
+    targetAppName: defaultHostAppName(selectedSession.harness, defaultTerminal),
     matchesSummonedHarness: false,
   };
 }

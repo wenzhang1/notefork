@@ -156,9 +156,11 @@ export const en = {
   "branchModal.worktreeBaseCommit": "Recent Git commit",
   "branchModal.worktreeCommitPlaceholder": "Select a commit...",
   "branchModal.noCommits": "No commits found",
-  "branchModal.openInNewWindowToggle": "Open forked session in a new terminal window",
+  "branchModal.openInNewWindowToggle": "Open forked session in a new terminal window ({terminal})",
   "branchModal.openInNewWindowHint":
     "Default: pastes `/resume <session_id>` into your current {harness} dialog.",
+  "branchModal.openInNewWindowDesktopHint":
+    "{app} doesn't support CLI `/resume` paste; default copies the new session ID, or check above to launch via CLI in {terminal}.",
   "branchModal.openInNewWindowRequiredByWorktree":
     "Required when isolating code in a git worktree.",
   "branchModal.attachDrafts": "Attach {count} draft comment(s)",
@@ -188,7 +190,7 @@ export const en = {
   "worktrees.branchLabel": "Git branch: {branch}",
   "worktrees.baseRef": "Base: {ref}",
   "worktrees.revealFinder": "Reveal in Finder",
-  "worktrees.openGhostty": "Open in Ghostty",
+  "worktrees.openGhostty": "Open in {terminal}",
   "worktrees.remove": "Remove",
   "worktrees.forceRemove": "Force Remove",
   "worktrees.confirmForceRemove":
@@ -205,6 +207,12 @@ export const en = {
   "settings.hotkey": "Global hotkey",
   "settings.hotkeyHint": "Example: Option+Space, Cmd+Shift+K",
   "settings.hotkeyRequired": "Global hotkey cannot be empty.",
+  "settings.defaultTerminal": "Default terminal",
+  "settings.defaultTerminalHint":
+    "Used when opening a new terminal window or returning to a CLI branch.",
+  "settings.terminalGhostty": "Ghostty",
+  "settings.terminalITerm2": "iTerm2",
+  "settings.terminalApple": "Terminal.app",
   "settings.autoEnter": "Default Auto-press Enter on dispatch",
   "settings.hideDockIcon": "Hide Dock icon (menu bar only)",
   "settings.templateEn": "Feedback template (English)",

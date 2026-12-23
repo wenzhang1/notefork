@@ -177,7 +177,16 @@ fn match_session_by_window_hint(
     if let Some(ref wt) = hint.window_title {
         let norm = normalize_title_for_match(wt);
         if norm.chars().count() >= 4
-            && !matches!(norm.as_str(), "antigravity" | "cursor" | "grok build")
+            && !matches!(
+                norm.as_str(),
+                "antigravity"
+                    | "cursor"
+                    | "grok build"
+                    | "codex"
+                    | "openai codex"
+                    | "claude"
+                    | "claude desktop"
+            )
         {
             if let Some(hit) = score_texts_against_sessions(summaries, harness, &[norm], false) {
                 return Some(hit);
@@ -273,7 +282,43 @@ fn match_summoned_session(
                 is_exact: false,
             });
     }
-    if bid.contains("ghostty") || name.contains("ghostty") {
+    if crate::macos::is_codex_desktop_app(app) {
+        if let Some(wh) = window_hint {
+            if let Some(exact) = match_session_by_window_hint(summaries, HarnessKind::Codex, wh) {
+                return Some(SummonMatch {
+                    session: exact,
+                    is_exact: true,
+                });
+            }
+        }
+        return summaries
+            .iter()
+            .find(|s| s.harness == HarnessKind::Codex)
+            .cloned()
+            .map(|session| SummonMatch {
+                session,
+                is_exact: false,
+            });
+    }
+    if crate::macos::is_claude_desktop_app(app) {
+        if let Some(wh) = window_hint {
+            if let Some(exact) = match_session_by_window_hint(summaries, HarnessKind::Claude, wh) {
+                return Some(SummonMatch {
+                    session: exact,
+                    is_exact: true,
+                });
+            }
+        }
+        return summaries
+            .iter()
+            .find(|s| s.harness == HarnessKind::Claude)
+            .cloned()
+            .map(|session| SummonMatch {
+                session,
+                is_exact: false,
+            });
+    }
+    if crate::macos::is_terminal_app(app) {
         if let Some(hint) = terminal_hint {
             // 1. Exact session UUID from `codex resume <uuid>`, `claude --resume <id>`, or writer lock
             if let Some(sid) = hint.session_id.as_deref() {
@@ -426,9 +471,7 @@ fn toggle_overlay(app: &AppHandle) {
         });
 
     let terminal_hint = effective_app.as_ref().and_then(|app_info| {
-        let bid = app_info.bundle_id.to_ascii_lowercase();
-        let name = app_info.name.to_ascii_lowercase();
-        if bid.contains("ghostty") || name.contains("ghostty") {
+        if crate::macos::is_terminal_app(app_info) {
             Some(
                 state
                     .driver
@@ -440,7 +483,7 @@ fn toggle_overlay(app: &AppHandle) {
     });
 
     // Fast fresh scan (uses stat + summary_by_path mtime cache, ~3-10ms) so newly-started chats
-    // in Antigravity or Ghostty (Codex/Claude) are matched accurately on hotkey summon.
+    // in Antigravity, Cursor, Codex/Claude Desktop, or terminals are matched accurately on hotkey summon.
     let target_harness = effective_app.as_ref().and_then(|app_info| {
         let bid = app_info.bundle_id.to_ascii_lowercase();
         let name = app_info.name.to_ascii_lowercase();
@@ -452,7 +495,11 @@ fn toggle_overlay(app: &AppHandle) {
             || name.contains("grok build")
         {
             Some(HarnessKind::Cursor)
-        } else if bid.contains("ghostty") || name.contains("ghostty") {
+        } else if crate::macos::is_codex_desktop_app(app_info) {
+            Some(HarnessKind::Codex)
+        } else if crate::macos::is_claude_desktop_app(app_info) {
+            Some(HarnessKind::Claude)
+        } else if crate::macos::is_terminal_app(app_info) {
             terminal_hint.as_ref().and_then(|h| h.harness)
         } else {
             None
@@ -1056,13 +1103,74 @@ mod tests {
             pid: 5,
             name: "Visual Studio Code".to_string(),
         };
+        let iterm2 = FrontmostApp {
+            bundle_id: crate::macos::ITERM2_BUNDLE_ID.to_string(),
+            pid: 7,
+            name: "iTerm2".to_string(),
+        };
 
         assert_eq!(match_summoned_session_id(Some(&ghostty), &only_agy), None);
         assert_eq!(match_summoned_session_id(Some(&agy), &only_claude), None);
         assert_eq!(match_summoned_session_id(Some(&finder), &both), None);
         assert_eq!(match_summoned_session_id(Some(&chrome), &both), None);
-        assert_eq!(match_summoned_session_id(Some(&vscode), &both), None);
+        assert_eq!(
+            match_summoned_session_id(Some(&vscode), &both).as_deref(),
+            Some("c-1")
+        );
+        assert_eq!(
+            match_summoned_session_id(Some(&iterm2), &both).as_deref(),
+            Some("c-1")
+        );
         assert_eq!(match_summoned_session_id(None, &both), None);
+
+        // Codex Desktop & Claude Desktop match their own harness by window title
+        let mut codex_a = summary("cx-a", HarnessKind::Codex, "2026-12-22T02:00:00Z");
+        codex_a.title = "Refactor payment service".to_string();
+        let mut codex_b = summary("cx-b", HarnessKind::Codex, "2026-12-22T01:00:00Z");
+        codex_b.title = "Fix auth token refresh".to_string();
+        let mut claude_a = summary("cl-a", HarnessKind::Claude, "2026-12-22T02:00:00Z");
+        claude_a.title = "Design GraphQL schema".to_string();
+        let desktop_sessions = vec![codex_a, codex_b, claude_a];
+
+        let codex_desktop = FrontmostApp {
+            bundle_id: crate::macos::CODEX_DESKTOP_BUNDLE_ID.to_string(),
+            pid: 8,
+            name: "Codex".to_string(),
+        };
+        let codex_wh = crate::macos::WindowFocusHint {
+            window_title: Some("Fix auth token refresh".to_string()),
+            ..Default::default()
+        };
+        let codex_hit = match_summoned_session(
+            Some(&codex_desktop),
+            &desktop_sessions,
+            None,
+            Some(&codex_wh),
+            None,
+        )
+        .expect("matches Codex Desktop by window title");
+        assert_eq!(codex_hit.session.id, "cx-b");
+        assert!(codex_hit.is_exact);
+
+        let claude_desktop = FrontmostApp {
+            bundle_id: crate::macos::CLAUDE_DESKTOP_BUNDLE_ID.to_string(),
+            pid: 9,
+            name: "Claude".to_string(),
+        };
+        let claude_wh = crate::macos::WindowFocusHint {
+            window_title: Some("Design GraphQL schema".to_string()),
+            ..Default::default()
+        };
+        let claude_hit = match_summoned_session(
+            Some(&claude_desktop),
+            &desktop_sessions,
+            None,
+            Some(&claude_wh),
+            None,
+        )
+        .expect("matches Claude Desktop by window title");
+        assert_eq!(claude_hit.session.id, "cl-a");
+        assert!(claude_hit.is_exact);
 
         let with_cursor = vec![
             summary("c-1", HarnessKind::Claude, "2026-12-22T02:00:00Z"),

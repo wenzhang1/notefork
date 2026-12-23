@@ -12,8 +12,7 @@ use uuid::Uuid;
 use crate::adapters::{antigravity, claude, codex, cursor, truncate_chars};
 use crate::git;
 use crate::macos::{
-    self, DispatchRequest, PlatformDriver, ANTIGRAVITY_BUNDLE_ID, CURSOR_BUNDLE_ID,
-    GHOSTTY_BUNDLE_ID,
+    self, DispatchRequest, PlatformDriver, TerminalApp, ANTIGRAVITY_BUNDLE_ID, CURSOR_BUNDLE_ID,
 };
 use crate::models::{
     Annotation, AssistantBlock, BranchEdge, BranchKind, BranchLaunchResult, BranchRequest,
@@ -586,12 +585,36 @@ pub(crate) fn execute_dispatch_feedback(
     Ok(result)
 }
 
+#[cfg(test)]
 pub(crate) fn execute_branch_session(
     store: &Store,
     watch_roots: &WatchRoots,
     worktrees_root: &Path,
     driver: &dyn PlatformDriver,
     req: BranchRequest,
+    on_before_switch: impl FnOnce(),
+) -> Result<BranchLaunchResult, String> {
+    execute_branch_session_with_host(
+        store,
+        watch_roots,
+        worktrees_root,
+        driver,
+        req,
+        None,
+        TerminalApp::Ghostty,
+        on_before_switch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_branch_session_with_host(
+    store: &Store,
+    watch_roots: &WatchRoots,
+    worktrees_root: &Path,
+    driver: &dyn PlatformDriver,
+    req: BranchRequest,
+    summoned_app: Option<&FrontmostApp>,
+    default_terminal: TerminalApp,
     on_before_switch: impl FnOnce(),
 ) -> Result<BranchLaunchResult, String> {
     let label = {
@@ -848,12 +871,53 @@ pub(crate) fn execute_branch_session(
     };
     store.insert_branch_edge(&edge).map_err(|e| e.to_string())?;
 
-    // Claude Code & Codex default to pasting `/resume <session_id>` into the active dialog in
-    // Ghostty, unless the user explicitly chooses a new terminal window or enables git worktree
-    // isolation (which requires a new working directory).
+    // Claude Code & Codex default to pasting `/resume <session_id>` into the active terminal
+    // dialog (whichever compatible terminal summoned NoteFork, or the configured default terminal),
+    // unless:
+    // - the user explicitly chooses a new terminal window,
+    // - git worktree isolation is enabled (requires a new working directory), or
+    // - NoteFork was summoned from Codex Desktop / Claude Desktop GUI (which do not support CLI
+    //   `/resume` slash-paste; copy the new session ID and activate the Desktop app instead).
     let open_in_new_window = req.isolate_worktree || req.open_in_new_window;
+    let is_matching_desktop = summoned_app.is_some_and(|app| {
+        (req.harness == HarnessKind::Codex && macos::is_codex_desktop_app(app))
+            || (req.harness == HarnessKind::Claude && macos::is_claude_desktop_app(app))
+    });
+
+    if !open_in_new_window && is_matching_desktop {
+        let desktop = summoned_app.expect("checked is_matching_desktop");
+        let copied = driver.set_clipboard(&forked.new_session_id).is_ok();
+        on_before_switch();
+        let _ = driver.activate_app(&desktop.bundle_id);
+        let message = if copied {
+            format!(
+                "Forked branch ready. Copied session ID `{}` — switch to it in {} (or enable 'Open in a new terminal window' to launch via CLI).",
+                forked.new_session_id, desktop.name
+            )
+        } else {
+            format!(
+                "Forked branch `{}` created, but failed to copy session ID to clipboard.",
+                forked.new_session_id
+            )
+        };
+        return Ok(BranchLaunchResult {
+            new_session_id: Some(forked.new_session_id),
+            branch_edge: Some(edge),
+            pending_link: None,
+            worktree: created_worktree,
+            handoff_markdown: None,
+            handoff_exceeds_budget: false,
+            opening_prompt_copied: false,
+            accessibility_missing: false,
+            message,
+        });
+    }
 
     if !open_in_new_window {
+        let target_app = summoned_app
+            .filter(|app| macos::is_terminal_app(app))
+            .cloned()
+            .unwrap_or_else(|| default_terminal.as_frontmost_app());
         let cli_name = match req.harness {
             HarnessKind::Codex => "Codex",
             HarnessKind::Claude => "Claude Code",
@@ -864,7 +928,7 @@ pub(crate) fn execute_branch_session(
         let trusted = driver.is_accessibility_trusted();
         let pasted = if trusted && copied {
             on_before_switch();
-            let _ = driver.activate_app(GHOSTTY_BUNDLE_ID);
+            let _ = driver.activate_app(&target_app.bundle_id);
             driver.send_paste(false).is_ok()
         } else {
             false
@@ -882,7 +946,8 @@ pub(crate) fn execute_branch_session(
             }
         } else if pasted {
             format!(
-                "Forked branch ready. Pasted `{resume_slash}` into {cli_name} — press Enter to switch."
+                "Forked branch ready. Pasted `{resume_slash}` into {cli_name} ({}) — press Enter to switch.",
+                target_app.name
             )
         } else if copied {
             format!(
@@ -924,17 +989,20 @@ pub(crate) fn execute_branch_session(
 
     on_before_switch();
     driver
-        .spawn_ghostty(&forked.target_cwd, &resume_cmd)
+        .spawn_terminal(default_terminal, &forked.target_cwd, &resume_cmd)
         .map_err(|e| e.to_string())?;
 
+    let term_name = default_terminal.display_name();
     let message = if opening_prompt_copied {
-        "Branch launched in Ghostty. Opening prompt copied — press Cmd+V once the session loads."
-            .to_string()
+        format!(
+            "Branch launched in {term_name}. Opening prompt copied — press Cmd+V once the session loads."
+        )
     } else if clipboard_failed {
-        "Branch launched in Ghostty, but failed to copy the opening prompt to clipboard."
-            .to_string()
+        format!(
+            "Branch launched in {term_name}, but failed to copy the opening prompt to clipboard."
+        )
     } else {
-        "Branch launched in Ghostty.".to_string()
+        format!("Branch launched in {term_name}.")
     };
 
     Ok(BranchLaunchResult {
@@ -950,12 +1018,36 @@ pub(crate) fn execute_branch_session(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn execute_return_to_branch(
     driver: &dyn PlatformDriver,
     harness: HarnessKind,
     session_id: String,
     cwd: String,
     title: String,
+    on_before_switch: impl FnOnce(),
+) -> Result<ReturnBranchResult, String> {
+    execute_return_to_branch_with_host(
+        driver,
+        harness,
+        session_id,
+        cwd,
+        title,
+        None,
+        TerminalApp::Ghostty,
+        on_before_switch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_return_to_branch_with_host(
+    driver: &dyn PlatformDriver,
+    harness: HarnessKind,
+    session_id: String,
+    cwd: String,
+    title: String,
+    summoned_app: Option<&FrontmostApp>,
+    default_terminal: TerminalApp,
     on_before_switch: impl FnOnce(),
 ) -> Result<ReturnBranchResult, String> {
     if harness == HarnessKind::Cursor {
@@ -1021,19 +1113,54 @@ pub(crate) fn execute_return_to_branch(
         });
     }
 
+    let is_matching_desktop = summoned_app.is_some_and(|app| {
+        (harness == HarnessKind::Codex && macos::is_codex_desktop_app(app))
+            || (harness == HarnessKind::Claude && macos::is_claude_desktop_app(app))
+    });
+    if is_matching_desktop {
+        let desktop = summoned_app.expect("checked is_matching_desktop");
+        let copied = driver.set_clipboard(&session_id).is_ok();
+        on_before_switch();
+        driver
+            .activate_app(&desktop.bundle_id)
+            .map_err(|e| e.to_string())?;
+        let (copied_identifier, message) = if copied {
+            (
+                Some(session_id),
+                format!("Switched to {} and copied session ID to clipboard.", desktop.name),
+            )
+        } else {
+            (
+                None,
+                format!("Switched to {}, but failed to copy session ID to clipboard.", desktop.name),
+            )
+        };
+        return Ok(ReturnBranchResult {
+            already_running: false,
+            activated_app: desktop.name.clone(),
+            copied_identifier,
+            message,
+        });
+    }
+
+    let active_terminal = summoned_app
+        .filter(|app| macos::is_terminal_app(app))
+        .cloned()
+        .unwrap_or_else(|| default_terminal.as_frontmost_app());
     let cmdlines = driver.list_running_cmdlines().map_err(|e| e.to_string())?;
     if macos::is_session_running(&cmdlines, harness, &session_id) {
         on_before_switch();
         driver
-            .activate_app(GHOSTTY_BUNDLE_ID)
+            .activate_app(&active_terminal.bundle_id)
             .map_err(|e| e.to_string())?;
         return Ok(ReturnBranchResult {
             already_running: true,
-            activated_app: "Ghostty".to_string(),
+            activated_app: active_terminal.name.clone(),
             copied_identifier: None,
-            message:
-                "This branch session is already running in Ghostty — switched to Ghostty to avoid duplicate writers."
-                    .to_string(),
+            message: format!(
+                "This branch session is already running in {} — switched to {} to avoid duplicate writers.",
+                active_terminal.name, active_terminal.name
+            ),
         });
     }
 
@@ -1041,14 +1168,15 @@ pub(crate) fn execute_return_to_branch(
         macos::build_shell_resume_command(harness, &session_id).map_err(|e| e.to_string())?;
     on_before_switch();
     driver
-        .spawn_ghostty(&cwd, &resume_cmd)
+        .spawn_terminal(default_terminal, &cwd, &resume_cmd)
         .map_err(|e| e.to_string())?;
 
+    let term_name = default_terminal.display_name();
     Ok(ReturnBranchResult {
         already_running: false,
-        activated_app: "Ghostty".to_string(),
+        activated_app: term_name.to_string(),
         copied_identifier: None,
-        message: "Launched branch session in Ghostty.".to_string(),
+        message: format!("Launched branch session in {term_name}."),
     })
 }
 
@@ -1405,11 +1533,18 @@ pub async fn dispatch_feedback_cmd(
             })
     });
 
-    let (summoned_app, summoned_session_id) = macos::resolve_dispatch_target(
+    let default_terminal = state
+        .store
+        .get_preferences()
+        .map(|p| TerminalApp::from_pref(&p.default_terminal))
+        .unwrap_or(TerminalApp::Ghostty);
+
+    let (summoned_app, summoned_session_id) = macos::resolve_dispatch_target_with_terminal(
         viewed_harness,
         raw_summoned_app,
         raw_summoned_session_id,
         &session_id,
+        default_terminal,
     );
 
     let req = DispatchRequest {
@@ -1444,13 +1579,25 @@ pub async fn branch_session_cmd(
     let driver = Arc::clone(&state.driver);
     let sessions_cache = Arc::clone(&state.sessions_cache);
     let initial_scan_done = Arc::clone(&state.initial_scan_done);
+    let summoned_app = state
+        .overlay
+        .lock()
+        .ok()
+        .and_then(|o| o.summoned_app.clone());
+    let default_terminal = state
+        .store
+        .get_preferences()
+        .map(|p| TerminalApp::from_pref(&p.default_terminal))
+        .unwrap_or(TerminalApp::Ghostty);
     tauri::async_runtime::spawn_blocking(move || {
-        let result = execute_branch_session(
+        let result = execute_branch_session_with_host(
             &store,
             &watch_roots,
             &worktrees_root,
             driver.as_ref(),
             req,
+            summoned_app.as_ref(),
+            default_terminal,
             || hide_main_window(&app),
         )?;
         // Refresh cache with the newly forked session so list_sessions sees it immediately.
@@ -1478,10 +1625,29 @@ pub async fn return_to_branch_cmd(
     state: State<'_, AppState>,
 ) -> Result<ReturnBranchResult, String> {
     let driver = Arc::clone(&state.driver);
+    let summoned_app = state
+        .overlay
+        .lock()
+        .ok()
+        .and_then(|o| o.summoned_app.clone());
+    let default_terminal = state
+        .store
+        .get_preferences()
+        .map(|p| TerminalApp::from_pref(&p.default_terminal))
+        .unwrap_or(TerminalApp::Ghostty);
     tauri::async_runtime::spawn_blocking(move || {
-        execute_return_to_branch(driver.as_ref(), harness, session_id, cwd, title, || {
-            hide_main_window(&app);
-        })
+        execute_return_to_branch_with_host(
+            driver.as_ref(),
+            harness,
+            session_id,
+            cwd,
+            title,
+            summoned_app.as_ref(),
+            default_terminal,
+            || {
+                hide_main_window(&app);
+            },
+        )
     })
     .await
     .map_err(|e| format!("return_to_branch_cmd task failed: {e}"))?
@@ -1750,11 +1916,16 @@ pub async fn reveal_worktree_cmd(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let driver = Arc::clone(&state.driver);
+    let default_terminal = state
+        .store
+        .get_preferences()
+        .map(|p| TerminalApp::from_pref(&p.default_terminal))
+        .unwrap_or(TerminalApp::Ghostty);
     tauri::async_runtime::spawn_blocking(move || {
         if open_in_ghostty {
             hide_main_window(&app);
             driver
-                .spawn_ghostty(&wt_path, "")
+                .spawn_terminal(default_terminal, &wt_path, "")
                 .map_err(|e| e.to_string())
         } else {
             driver.reveal_in_finder(&wt_path).map_err(|e| e.to_string())
@@ -1867,6 +2038,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+    use crate::macos::GHOSTTY_BUNDLE_ID;
     use crate::models::AnnotationStatus;
 
     #[derive(Default)]
@@ -3519,8 +3691,99 @@ mod tests {
             let st = claude_driver.state.lock().unwrap();
             assert!(st.ghostty_spawns.is_empty());
             assert_eq!(st.clipboard, vec![format!("/resume {claude_new_id}")]);
-            assert_eq!(st.activated, vec![GHOSTTY_BUNDLE_ID.to_string()]);
+            assert_eq!(st.activated, vec![crate::macos::GHOSTTY_BUNDLE_ID.to_string()]);
             assert_eq!(st.pastes, vec![false]);
+        }
+
+        // 5. Summoned from iTerm2 -> inline `/resume` activates iTerm2 (not Ghostty).
+        let iterm2 = FrontmostApp {
+            bundle_id: crate::macos::ITERM2_BUNDLE_ID.to_string(),
+            pid: 700,
+            name: "iTerm2".to_string(),
+        };
+        let iterm_driver = StubDriver::new(true);
+        let iterm_res = execute_branch_session_with_host(
+            &store,
+            &roots,
+            dir.path(),
+            &iterm_driver,
+            BranchRequest {
+                harness: HarnessKind::Codex,
+                source_session_id: src_id.into(),
+                source_file_path: src_file.to_string_lossy().into_owned(),
+                source_cwd: "/tmp/repo".into(),
+                target_turn_id: "t-1".into(),
+                target_turn_index: 1,
+                target_anchor_id: "t-1".into(),
+                label: "iterm-inline".into(),
+                notes: "".into(),
+                excluded_turn_ids: vec![],
+                selected_turn_ids: vec![],
+                isolate_worktree: false,
+                worktree_base: None,
+                opening_prompt: None,
+                is_latest_turn: true,
+                open_in_new_window: false,
+            },
+            Some(&iterm2),
+            TerminalApp::Ghostty,
+            || {},
+        )
+        .unwrap();
+        let iterm_new_id = iterm_res.new_session_id.unwrap();
+        {
+            let st = iterm_driver.state.lock().unwrap();
+            assert_eq!(st.activated, vec![crate::macos::ITERM2_BUNDLE_ID.to_string()]);
+            assert_eq!(st.clipboard, vec![format!("/resume {iterm_new_id}")]);
+            assert_eq!(st.pastes, vec![false]);
+        }
+
+        // 6. Summoned from Codex Desktop -> copies session ID and activates Codex Desktop
+        // without pasting CLI `/resume`.
+        let codex_desktop = FrontmostApp {
+            bundle_id: crate::macos::CODEX_DESKTOP_BUNDLE_ID.to_string(),
+            pid: 701,
+            name: "Codex".to_string(),
+        };
+        let desktop_driver = StubDriver::new(true);
+        let desktop_res = execute_branch_session_with_host(
+            &store,
+            &roots,
+            dir.path(),
+            &desktop_driver,
+            BranchRequest {
+                harness: HarnessKind::Codex,
+                source_session_id: src_id.into(),
+                source_file_path: src_file.to_string_lossy().into_owned(),
+                source_cwd: "/tmp/repo".into(),
+                target_turn_id: "t-1".into(),
+                target_turn_index: 1,
+                target_anchor_id: "t-1".into(),
+                label: "desktop-fork".into(),
+                notes: "".into(),
+                excluded_turn_ids: vec![],
+                selected_turn_ids: vec![],
+                isolate_worktree: false,
+                worktree_base: None,
+                opening_prompt: None,
+                is_latest_turn: true,
+                open_in_new_window: false,
+            },
+            Some(&codex_desktop),
+            TerminalApp::ITerm2,
+            || {},
+        )
+        .unwrap();
+        let desktop_new_id = desktop_res.new_session_id.unwrap();
+        {
+            let st = desktop_driver.state.lock().unwrap();
+            assert_eq!(
+                st.activated,
+                vec![crate::macos::CODEX_DESKTOP_BUNDLE_ID.to_string()]
+            );
+            assert_eq!(st.clipboard, vec![desktop_new_id]);
+            assert!(st.pastes.is_empty());
+            assert!(st.ghostty_spawns.is_empty());
         }
     }
 }

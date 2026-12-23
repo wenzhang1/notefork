@@ -19,6 +19,7 @@ export interface DraftCommentsSidebarProps {
   onAutoEnterChange: (next: boolean) => void;
   overlayContext: OverlayContext | null;
   selectedSession: SessionSummary | null;
+  defaultTerminal?: string;
   mismatchPending: boolean;
   accessibilityMissing: boolean;
   isSending: boolean;
@@ -50,6 +51,7 @@ export const DraftCommentsSidebar = memo(function DraftCommentsSidebar({
   onAutoEnterChange,
   overlayContext,
   selectedSession,
+  defaultTerminal,
   mismatchPending,
   accessibilityMissing,
   isSending,
@@ -99,7 +101,11 @@ export const DraftCommentsSidebar = memo(function DraftCommentsSidebar({
     card?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
   }, [activeAnnotationId, sentAnnotations]);
 
-  const { targetAppName } = resolveDispatchTarget(selectedSession, overlayContext);
+  const { targetAppName } = resolveDispatchTarget(
+    selectedSession,
+    overlayContext,
+    defaultTerminal,
+  );
   const canSend =
     Boolean(selectedSession) &&
     !isSending &&

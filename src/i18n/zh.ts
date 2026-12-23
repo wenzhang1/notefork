@@ -154,9 +154,11 @@ export const zh = {
   "branchModal.worktreeBaseCommit": "指定历史 Git 提交",
   "branchModal.worktreeCommitPlaceholder": "选择一个提交...",
   "branchModal.noCommits": "未找到提交记录",
-  "branchModal.openInNewWindowToggle": "在新终端窗口中打开分支会话",
+  "branchModal.openInNewWindowToggle": "在新终端窗口中打开分支会话（{terminal}）",
   "branchModal.openInNewWindowHint":
     "默认：直接向当前 {harness} 对话框粘贴 `/resume <session_id>` 切换分支。",
+  "branchModal.openInNewWindowDesktopHint":
+    "{app} 暂不支持直接粘贴 CLI 的 `/resume` 命令；默认会复制新分支的会话 ID，也可勾选上方选项在 {terminal} 中打开。",
   "branchModal.openInNewWindowRequiredByWorktree":
     "启用 git worktree 代码隔离时需要在新窗口打开。",
   "branchModal.attachDrafts": "附加 {count} 条待发送批注",
@@ -186,7 +188,7 @@ export const zh = {
   "worktrees.branchLabel": "Git 分支：{branch}",
   "worktrees.baseRef": "基线：{ref}",
   "worktrees.revealFinder": "在访达中显示",
-  "worktrees.openGhostty": "在 Ghostty 中打开",
+  "worktrees.openGhostty": "在 {terminal} 中打开",
   "worktrees.remove": "移除",
   "worktrees.forceRemove": "强制移除",
   "worktrees.confirmForceRemove":
@@ -203,6 +205,12 @@ export const zh = {
   "settings.hotkey": "全局快捷键",
   "settings.hotkeyHint": "示例：Option+Space、Cmd+Shift+K",
   "settings.hotkeyRequired": "全局快捷键不能为空。",
+  "settings.defaultTerminal": "默认终端",
+  "settings.defaultTerminalHint":
+    "用于新开终端窗口启动分支或「回到此分支」；发批注会自动贴回唤起时的终端。",
+  "settings.terminalGhostty": "Ghostty",
+  "settings.terminalITerm2": "iTerm2",
+  "settings.terminalApple": "Terminal.app（系统终端）",
   "settings.autoEnter": "发送批注时默认自动按回车",
   "settings.hideDockIcon": "隐藏程序坞图标（仅保留菜单栏）",
   "settings.templateEn": "批注发送模板（英文）",
