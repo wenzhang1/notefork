@@ -103,6 +103,10 @@ export const en = {
   "draft.scopeTurn": "Turn #{index}",
   "draft.scopeTurnEmpty": "This Turn",
   "draft.scopeAll": "All Turns ({count})",
+  "draft.scopeBookmarks": "Bookmarks ({count})",
+  "draft.selectedCount": "{selected}/{total} selected",
+  "draft.selectAll": "Select all",
+  "draft.selectDraft": "Include comment #{index} when sending",
   "draft.empty": "Highlight any text in a response to attach an inline comment.",
   "draft.emptyThisTurn":
     "No draft comments on Turn #{index}. Highlight text to add one, or switch to All Turns.",

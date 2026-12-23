@@ -9,7 +9,7 @@ import {
 import { useI18n, normalizeLang } from "./i18n";
 import { BranchModal } from "./components/BranchModal";
 import { BranchTree, type DeleteBranchOptions } from "./components/BranchTree";
-import { DraftCommentsSidebar } from "./components/DraftCommentsSidebar";
+import { DraftCommentsSidebar, type SidebarScope } from "./components/DraftCommentsSidebar";
 import { MarkdownReader } from "./components/MarkdownReader";
 import { PendingLinkBanner } from "./components/PendingLinkBanner";
 import { SettingsModal } from "./components/SettingsModal";
@@ -157,7 +157,10 @@ export function App({
   const [overlayContext, setOverlayContext] = useState<OverlayContext | null>(null);
 
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
-  const [commentScope, setCommentScope] = useState<"turn" | "all">("turn");
+  const [commentScope, setCommentScope] = useState<SidebarScope>("turn");
+  const [uncheckedDraftIds, setUncheckedDraftIds] = useState<Set<string>>(
+    () => new Set(),
+  );
   const [activeAnnotationId, setActiveAnnotationId] = useState<string | null>(null);
   const [activeBookmarkId, setActiveBookmarkId] = useState<string | null>(null);
   const [lockedSessionId, setLockedSessionId] = useState<string | null>(null);
@@ -773,6 +776,7 @@ export function App({
     setActiveAnnotationId(null);
     setActiveBookmarkId(null);
     setCommentScope("turn");
+    setUncheckedDraftIds(new Set());
     void loadSessionDetail(selectedSessionRefForLoad, false);
     void loadSessionAnnotations(selectedSessionRefForLoad.id);
     void loadSessionBookmarks(selectedSessionRefForLoad.id);
@@ -1122,6 +1126,41 @@ export function App({
     [commentScope, activeTurnId, sentAnnotations],
   );
 
+  const selectedScopedDraftAnnotations = useMemo(
+    () =>
+      scopedDraftAnnotations.filter((ann) => !uncheckedDraftIds.has(ann.id)),
+    [scopedDraftAnnotations, uncheckedDraftIds],
+  );
+
+  const handleToggleDraftSelected = useCallback((annotationId: string) => {
+    setUncheckedDraftIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(annotationId)) {
+        next.delete(annotationId);
+      } else {
+        next.add(annotationId);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleToggleAllDraftsSelected = useCallback(
+    (annotationIds: string[], selected: boolean) => {
+      setUncheckedDraftIds((prev) => {
+        const next = new Set(prev);
+        for (const id of annotationIds) {
+          if (selected) {
+            next.delete(id);
+          } else {
+            next.add(id);
+          }
+        }
+        return next;
+      });
+    },
+    [],
+  );
+
   const commentCountsByTurn = useMemo(() => {
     const counts: Record<string, number> = {};
     for (const ann of draftAnnotations) {
@@ -1223,6 +1262,7 @@ export function App({
     (annotationId: string) => {
       setActiveBookmarkId(null);
       setActiveAnnotationId(annotationId);
+      setCommentScope((prev) => (prev === "bookmarks" ? "turn" : prev));
       setScrollRequestNonce((n) => n + 1);
       const target = annotations.find((a) => a.id === annotationId);
       if (target) {
@@ -1253,6 +1293,7 @@ export function App({
     (bookmarkId: string) => {
       setActiveAnnotationId(null);
       setActiveBookmarkId(bookmarkId);
+      setCommentScope("bookmarks");
       setScrollRequestNonce((n) => n + 1);
       const target = bookmarks.find((b) => b.id === bookmarkId);
       if (target) {
@@ -1418,6 +1459,7 @@ export function App({
       setAnnotations((prev) => [...prev, ann]);
       setActiveTurnId(ann.turn_id);
       setActiveAnnotationId(ann.id);
+      setCommentScope((prev) => (prev === "bookmarks" ? "turn" : prev));
       try {
         await tauriApi.saveAnnotation(ann);
       } catch (err) {
@@ -1450,6 +1492,14 @@ export function App({
     async (annotationId: string) => {
       const snapshot = annotations;
       setAnnotations((prev) => prev.filter((item) => item.id !== annotationId));
+      setUncheckedDraftIds((prev) => {
+        if (!prev.has(annotationId)) {
+          return prev;
+        }
+        const next = new Set(prev);
+        next.delete(annotationId);
+        return next;
+      });
       if (activeAnnotationId === annotationId) {
         setActiveAnnotationId(null);
       }
@@ -1474,6 +1524,14 @@ export function App({
       setAnnotations((prev) =>
         prev.map((item) => (item.id === ann.id ? updated : item)),
       );
+      setUncheckedDraftIds((prev) => {
+        if (!prev.has(ann.id)) {
+          return prev;
+        }
+        const next = new Set(prev);
+        next.delete(ann.id);
+        return next;
+      });
       setActiveTurnId(ann.turn_id);
       setActiveAnnotationId(ann.id);
       try {
@@ -1496,14 +1554,14 @@ export function App({
           ? preferences.feedback_template_zh
           : preferences.feedback_template_en;
       return formatFeedbackPrompt(
-        scopedDraftAnnotations,
+        selectedScopedDraftAnnotations,
         turnIndexById,
         note,
         template,
         lang,
       );
     },
-    [lang, preferences, scopedDraftAnnotations, turnIndexById],
+    [lang, preferences, selectedScopedDraftAnnotations, turnIndexById],
   );
 
   const handleCopyOnly = useCallback(
@@ -1566,7 +1624,7 @@ export function App({
       }
 
       const formatted = buildFormattedFeedback(note);
-      const draftIds = scopedDraftAnnotations.map((ann) => ann.id);
+      const draftIds = selectedScopedDraftAnnotations.map((ann) => ann.id);
       setIsSending(true);
       try {
         const result = await tauriApi.dispatchFeedback(
@@ -1615,6 +1673,16 @@ export function App({
               : item,
           ),
         );
+        setUncheckedDraftIds((prev) => {
+          if (prev.size === 0) {
+            return prev;
+          }
+          const next = new Set(prev);
+          for (const id of draftIds) {
+            next.delete(id);
+          }
+          return next;
+        });
         setClearNoteNonce((n) => n + 1);
         setMismatchPending(false);
         setAccessibilityMissing(false);
@@ -1635,7 +1703,7 @@ export function App({
       overlayContext,
       preferences.default_terminal,
       buildFormattedFeedback,
-      scopedDraftAnnotations,
+      selectedScopedDraftAnnotations,
       autoEnter,
       showToast,
       t,
@@ -2075,6 +2143,9 @@ export function App({
           sentCount={sentCount}
           commentScope={commentScope}
           onCommentScopeChange={setCommentScope}
+          uncheckedDraftIds={uncheckedDraftIds}
+          onToggleDraftSelected={handleToggleDraftSelected}
+          onToggleAllDraftsSelected={handleToggleAllDraftsSelected}
           activeTurnIndex={activeTurnIndex}
           totalDraftCount={draftAnnotations.length}
           totalSentCount={sentCount}

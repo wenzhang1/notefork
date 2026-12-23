@@ -1856,9 +1856,40 @@ describe("Workbench UI", () => {
     renderWorkbench();
 
     await waitFor(() => {
-      expect(screen.getByText(/Bookmarks \(1\)/)).toBeInTheDocument();
+      expect(screen.getByRole("tab", { name: /Bookmarks \(1\)/ })).toBeInTheDocument();
+      expect(screen.getByTestId("bookmarks-header-badge")).toHaveTextContent("★ 1");
+    });
+
+    // Clicking the ★ 1 header badge switches directly to the Bookmarks tab
+    await user.click(screen.getByTestId("bookmarks-header-badge"));
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: /Bookmarks \(1\)/ })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
       expect(screen.getByText("Important auth decision")).toBeInTheDocument();
     });
+
+    // Switch back to Turn #1, then click the inline ★ bookmark badge in the reader -> switches to Bookmarks tab
+    await user.click(screen.getByRole("tab", { name: "Turn #1" }));
+    await waitFor(() => {
+      expect(screen.queryByText("Important auth decision")).not.toBeInTheDocument();
+    });
+    const inlineBookmarkBadge = document.querySelector(
+      "sup.nf-highlight-badge-bookmark",
+    ) as HTMLElement | null;
+    if (inlineBookmarkBadge) {
+      await user.click(inlineBookmarkBadge);
+      await waitFor(() => {
+        expect(screen.getByRole("tab", { name: /Bookmarks \(1\)/ })).toHaveAttribute(
+          "aria-selected",
+          "true",
+        );
+        expect(screen.getByText("Important auth decision")).toBeInTheDocument();
+      });
+    } else {
+      await user.click(screen.getByRole("tab", { name: /Bookmarks \(1\)/ }));
+    }
 
     // Clicking scroll container scrolled away from bottom surfaces the Scroll-to-Bottom button
     const scrollEl = screen.getByTestId("reader-scroll-container");
@@ -1874,7 +1905,7 @@ describe("Workbench UI", () => {
       expect(screen.queryByTestId("scroll-to-bottom-btn")).not.toBeInTheDocument();
     });
 
-    // Delete bookmark removes it from sidebar
+    // Delete bookmark removes it from Bookmarks tab
     const bookmarkCard = screen.getByText("Important auth decision").closest("div");
     expect(bookmarkCard).not.toBeNull();
     const deleteBtn = within(bookmarkCard as HTMLElement).getByRole("button", {
@@ -1884,6 +1915,142 @@ describe("Workbench UI", () => {
     await waitFor(() => {
       expect(mockInvoke).toHaveBeenCalledWith("delete_bookmark", { id: "bm-1" });
       expect(screen.queryByText("Important auth decision")).not.toBeInTheDocument();
+      expect(screen.getByRole("tab", { name: /Bookmarks \(0\)/ })).toBeInTheDocument();
     });
+  });
+
+  it("sends_and_copies_only_checked_draft_annotations_in_both_turn_and_all_scopes", async () => {
+    const user = userEvent.setup();
+    const twoTurnDetail: SessionDetail = {
+      ...mainDetail,
+      turns: [
+        mainDetail.turns[0],
+        {
+          ...mainDetail.turns[0],
+          id: "turn-2",
+          index: 2,
+          user_text: "Second turn question",
+          assistant_blocks: [
+            {
+              kind: "text",
+              text: "Second turn alpha and beta recommendations.",
+              is_intermediate: false,
+            },
+          ],
+          assistant_markdown: "Second turn alpha and beta recommendations.",
+          native_anchor_id: "uuid-2",
+        },
+      ],
+    };
+    const t1Draft: Annotation = {
+      ...draftAnnotation,
+      id: "ann-t1",
+      turn_id: "turn-1",
+      quote: "Redis sessions",
+      body: "Turn 1 review comment",
+    };
+    const t2DraftA: Annotation = {
+      ...draftAnnotation,
+      id: "ann-t2-a",
+      turn_id: "turn-2",
+      quote: "alpha",
+      prefix: "Second turn ",
+      suffix: " and beta",
+      start_offset: 12,
+      end_offset: 17,
+      body: "Turn 2 comment A",
+    };
+    const t2DraftB: Annotation = {
+      ...draftAnnotation,
+      id: "ann-t2-b",
+      turn_id: "turn-2",
+      quote: "beta",
+      prefix: "alpha and ",
+      suffix: " recommendations.",
+      start_offset: 22,
+      end_offset: 26,
+      body: "Turn 2 comment B",
+    };
+
+    setupMockBackend({
+      annotationsBySession: {
+        "sess-main": [t1Draft, t2DraftA, t2DraftB],
+      },
+      handlers: {
+        get_session_detail: () => twoTurnDetail,
+        copy_to_clipboard_cmd: () => undefined,
+      },
+    });
+    renderWorkbench();
+
+    // Starts in Current Turn (#2): both Turn #2 drafts are checked by default
+    await waitFor(() => {
+      expect(screen.getByTestId("draft-checkbox-ann-t2-a")).toBeChecked();
+      expect(screen.getByTestId("draft-checkbox-ann-t2-b")).toBeChecked();
+      expect(screen.getByText("2/2 selected")).toBeInTheDocument();
+    });
+
+    // Uncheck ann-t2-b -> Copy Feedback only includes ann-t2-a
+    await user.click(screen.getByTestId("draft-checkbox-ann-t2-b"));
+    expect(screen.getByTestId("draft-checkbox-ann-t2-b")).not.toBeChecked();
+    expect(screen.getByText("1/2 selected")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Copy Feedback" }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "copy_to_clipboard_cmd",
+        expect.objectContaining({
+          text: expect.stringContaining("Turn 2 comment A"),
+        }),
+      );
+    });
+    const lastCopyCall = mockInvoke.mock.calls
+      .filter(([cmd]) => cmd === "copy_to_clipboard_cmd")
+      .pop();
+    expect(String((lastCopyCall?.[1] as { text?: string })?.text ?? "")).not.toContain(
+      "Turn 2 comment B",
+    );
+
+    // Send in Current Turn dispatches ONLY ann-t2-a; ann-t2-b remains a draft
+    await user.click(screen.getByRole("button", { name: /Send to Ghostty/i }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "dispatch_feedback_cmd",
+        expect.objectContaining({
+          session_id: "sess-main",
+          annotation_ids: ["ann-t2-a"],
+        }),
+      );
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("draft-checkbox-ann-t2-b")).not.toBeChecked();
+      expect(screen.getByRole("button", { name: /Send to Ghostty/i })).toBeDisabled();
+    });
+
+    // Switch to All Turns: ann-t1 (checked by default) + ann-t2-b (still unchecked)
+    await user.click(screen.getByRole("tab", { name: /All Turns/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("draft-checkbox-ann-t1")).toBeChecked();
+      expect(screen.getByTestId("draft-checkbox-ann-t2-b")).not.toBeChecked();
+      expect(screen.getByText("1/2 selected")).toBeInTheDocument();
+    });
+
+    // Send in All Turns sends ONLY checked ann-t1
+    await user.click(screen.getByRole("button", { name: /Send to Ghostty/i }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "dispatch_feedback_cmd",
+        expect.objectContaining({
+          session_id: "sess-main",
+          annotation_ids: ["ann-t1"],
+        }),
+      );
+    });
+    expect(screen.getByText("Turn 2 comment B")).toBeInTheDocument();
+
+    // Select all re-checks remaining ann-t2-b and re-enables Send
+    await user.click(screen.getByTestId("draft-select-all"));
+    expect(screen.getByTestId("draft-checkbox-ann-t2-b")).toBeChecked();
+    expect(screen.getByRole("button", { name: /Send to Ghostty/i })).toBeEnabled();
   });
 });
