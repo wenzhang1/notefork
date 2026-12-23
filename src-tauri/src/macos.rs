@@ -805,13 +805,33 @@ fn newest_codex_writer_lock_session_id(codex_sessions_root: &std::path::Path) ->
     best.map(|(_, id)| id)
 }
 
+pub(crate) fn parse_ps_rows(stdout: &str) -> Vec<(i32, i32, String)> {
+    let mut rows = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim_start();
+        let Some(first_ws) = trimmed.find(char::is_whitespace) else {
+            continue;
+        };
+        let pid_str = &trimmed[..first_ws];
+        let after_pid = trimmed[first_ws..].trim_start();
+        let (ppid_str, args) = match after_pid.find(char::is_whitespace) {
+            Some(ws) => (&after_pid[..ws], after_pid[ws..].trim()),
+            None => (after_pid, ""),
+        };
+        if let (Ok(pid), Ok(ppid)) = (pid_str.parse::<i32>(), ppid_str.parse::<i32>()) {
+            rows.push((pid, ppid, args.to_string()));
+        }
+    }
+    rows
+}
+
 #[cfg(target_os = "macos")]
 pub fn detect_ghostty_active_session_hint(
-    ghostty_pid: i32,
+    terminal_pid: i32,
     codex_sessions_root: &std::path::Path,
 ) -> ActiveTerminalHint {
     let Ok(output) = Command::new("ps")
-        .args(["-eo", "pid=,ppid=,args="])
+        .args(["-axww", "-o", "pid=,ppid=,args="])
         .output()
     else {
         return ActiveTerminalHint::default();
@@ -820,27 +840,24 @@ pub fn detect_ghostty_active_session_hint(
         return ActiveTerminalHint::default();
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut rows = Vec::new();
-    for line in stdout.lines() {
-        let trimmed = line.trim_start();
-        let mut parts = trimmed.splitn(3, char::is_whitespace);
-        let Some(pid_str) = parts.next() else {
-            continue;
-        };
-        let Some(rest) = parts.next().map(str::trim_start) else {
-            continue;
-        };
-        let mut rest_parts = rest.splitn(2, char::is_whitespace);
-        let Some(ppid_str) = rest_parts.next() else {
-            continue;
-        };
-        let args = rest_parts.next().unwrap_or("").trim().to_string();
-        if let (Ok(pid), Ok(ppid)) = (pid_str.parse::<i32>(), ppid_str.parse::<i32>()) {
-            rows.push((pid, ppid, args));
-        }
-    }
+    let rows = parse_ps_rows(&stdout);
 
-    let Some((child_pid, mut hint)) = extract_terminal_hint_from_ps_rows(ghostty_pid, &rows) else {
+    // Search descendants of the focused terminal PID first; for iTerm2 (whose shells live under
+    // detached `iTermServer` daemons with ppid=1), also check `iTermServer` roots when needed.
+    let found = extract_terminal_hint_from_ps_rows(terminal_pid, &rows).or_else(|| {
+        let is_iterm = rows
+            .iter()
+            .find(|(pid, _, _)| *pid == terminal_pid)
+            .is_some_and(|(_, _, args)| args.to_ascii_lowercase().contains("iterm"));
+        if !is_iterm {
+            return None;
+        }
+        rows.iter()
+            .filter(|(_, _, args)| args.contains("iTermServer"))
+            .find_map(|(srv_pid, _, _)| extract_terminal_hint_from_ps_rows(*srv_pid, &rows))
+    });
+
+    let Some((child_pid, mut hint)) = found else {
         return ActiveTerminalHint::default();
     };
     if hint.session_id.is_none() {
@@ -1997,5 +2014,34 @@ mod tests {
         );
         assert_eq!(target.as_ref().map(|a| a.name.as_str()), Some("iTerm2"));
         assert_eq!(target.as_ref().map(|a| a.bundle_id.as_str()), Some(ITERM2_BUNDLE_ID));
+    }
+
+    #[test]
+    fn parse_ps_rows_preserves_multi_space_padding_and_full_command_args() {
+        let raw_ps = "\
+ 4863     1 /System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal
+93670     1 /Applications/Ghostty.app/Contents/MacOS/ghostty
+93672 93670 /usr/bin/login -flp wenzhang /bin/bash --noprofile --norc -c exec -l /bin/zsh
+93674 93672 -/bin/zsh
+14468 93674 codex resume 01a278eb-95d3-7ee2-af0a-805ac2ad95b1 --dangerously-bypass-approvals-and-sandbox
+24344     1 /Users/wenzhang/.codex/bin/codex app-server daemon pid-update-loop
+";
+        let rows = parse_ps_rows(raw_ps);
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[0].0, 4863);
+        assert_eq!(rows[0].1, 1);
+        assert!(rows[0].2.ends_with("Terminal"));
+
+        let (pid, hint) =
+            extract_terminal_hint_from_ps_rows(93670, &rows).expect("detects codex under Ghostty");
+        assert_eq!(pid, 14468);
+        assert_eq!(hint.harness, Some(HarnessKind::Codex));
+        assert_eq!(
+            hint.session_id.as_deref(),
+            Some("01a278eb-95d3-7ee2-af0a-805ac2ad95b1")
+        );
+
+        // Terminal.app (4863) has no running CLI children -> returns None (not Ghostty's codex)
+        assert!(extract_terminal_hint_from_ps_rows(4863, &rows).is_none());
     }
 }
