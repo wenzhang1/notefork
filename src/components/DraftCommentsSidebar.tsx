@@ -4,6 +4,7 @@ import type { Annotation, OverlayContext, SessionSummary } from "../types/domain
 
 export interface DraftCommentsSidebarProps {
   annotations: Annotation[];
+  sentAnnotations?: Annotation[];
   sentCount: number;
   turnIndexById: Record<string, number>;
   activeAnnotationId: string | null;
@@ -28,6 +29,7 @@ export interface DraftCommentsSidebarProps {
 
 export const DraftCommentsSidebar = memo(function DraftCommentsSidebar({
   annotations,
+  sentAnnotations = [],
   sentCount,
   turnIndexById,
   activeAnnotationId,
@@ -53,6 +55,7 @@ export const DraftCommentsSidebar = memo(function DraftCommentsSidebar({
   const [extraNote, setExtraNote] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingBody, setEditingBody] = useState("");
+  const [sentSectionOverride, setSentSectionOverride] = useState<boolean | null>(null);
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   // Clear local note whenever switching sessions or after a successful send.
@@ -62,12 +65,23 @@ export const DraftCommentsSidebar = memo(function DraftCommentsSidebar({
   }, [selectedSessionId, clearNoteNonce]);
 
   useEffect(() => {
+    setSentSectionOverride(null);
+  }, [selectedSessionId]);
+
+  const effectiveSentCount = Math.max(sentCount, sentAnnotations.length);
+  const isSentExpanded =
+    sentSectionOverride ?? (annotations.length === 0 && sentAnnotations.length > 0);
+
+  useEffect(() => {
     if (!activeAnnotationId) {
       return;
     }
+    if (sentAnnotations.some((ann) => ann.id === activeAnnotationId)) {
+      setSentSectionOverride(true);
+    }
     const card = cardRefs.current[activeAnnotationId];
     card?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
-  }, [activeAnnotationId]);
+  }, [activeAnnotationId, sentAnnotations]);
 
   const targetAppName = overlayContext?.summoned_app?.name ?? null;
   const canSend =
@@ -106,10 +120,15 @@ export const DraftCommentsSidebar = memo(function DraftCommentsSidebar({
         <h2 className="text-[11.5px] font-semibold uppercase tracking-wide text-neutral-500 dark:text-neutral-400">
           {t("draft.title", { count: annotations.length })}
         </h2>
-        {sentCount > 0 && (
-          <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
-            {t("draft.sentCount", { count: sentCount })}
-          </span>
+        {effectiveSentCount > 0 && (
+          <button
+            type="button"
+            onClick={() => setSentSectionOverride(!isSentExpanded)}
+            aria-expanded={isSentExpanded}
+            className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-700 transition-colors hover:bg-emerald-500/20 dark:text-emerald-300"
+          >
+            {t("draft.sentCount", { count: effectiveSentCount })}
+          </button>
         )}
       </div>
 
@@ -273,6 +292,88 @@ export const DraftCommentsSidebar = memo(function DraftCommentsSidebar({
               </div>
             );
           })
+        )}
+
+        {/* Sent comments history (persisted across sends) */}
+        {sentAnnotations.length > 0 && (
+          <div className="pt-1">
+            <button
+              type="button"
+              onClick={() => setSentSectionOverride(!isSentExpanded)}
+              aria-expanded={isSentExpanded}
+              className="mb-2 flex w-full items-center justify-between rounded-md px-1.5 py-1 text-left text-[11px] font-semibold uppercase tracking-wide text-emerald-700/90 transition-colors hover:bg-emerald-500/10 dark:text-emerald-300/90"
+            >
+              <span>{t("draft.sentTitle", { count: sentAnnotations.length })}</span>
+              <span aria-hidden="true" className="text-[10px]">
+                {isSentExpanded ? "▾" : "▸"}
+              </span>
+            </button>
+            {isSentExpanded && (
+              <div className="space-y-2">
+                {sentAnnotations.map((ann) => {
+                  const isActive = activeAnnotationId === ann.id;
+                  const turnNum = turnIndexById[ann.turn_id];
+
+                  return (
+                    <div
+                      key={ann.id}
+                      ref={(el) => {
+                        cardRefs.current[ann.id] = el;
+                      }}
+                      onClick={() => onLocate(ann)}
+                      className={`cursor-pointer rounded-xl border p-2.5 text-xs transition-all ${
+                        isActive
+                          ? "border-emerald-400 bg-emerald-500/[0.08] shadow-sm dark:border-emerald-400/70"
+                          : "nf-border bg-white/55 opacity-90 hover:border-emerald-400/50 hover:opacity-100 dark:bg-neutral-900/40 dark:hover:border-emerald-500/40"
+                      }`}
+                    >
+                      <div className="mb-1.5 flex items-center gap-1.5">
+                        <span className="inline-flex h-4 min-w-[18px] items-center justify-center rounded-full bg-emerald-500/20 px-1 text-[10px] font-semibold text-emerald-800 dark:text-emerald-300">
+                          ✓
+                        </span>
+                        <span className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400">
+                          {turnNum !== undefined
+                            ? t("draft.turnTag", { index: turnNum })
+                            : ann.turn_id}
+                        </span>
+                        <span className="ml-auto rounded-full bg-emerald-500/12 px-1.5 py-0.5 text-[9.5px] font-medium text-emerald-700 dark:text-emerald-300">
+                          {t("draft.sentBadge")}
+                        </span>
+                      </div>
+
+                      <blockquote className="mb-1.5 line-clamp-2 border-l-2 border-emerald-400/70 pl-2 text-[11px] italic text-neutral-500 dark:text-neutral-400">
+                        “{ann.quote}”
+                      </blockquote>
+
+                      <p className="whitespace-pre-wrap text-[12px] leading-relaxed text-neutral-700 dark:text-neutral-200">
+                        {ann.body}
+                      </p>
+
+                      <div
+                        className="mt-2 flex items-center gap-1 border-t nf-border pt-1.5"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => onLocate(ann)}
+                          className="rounded px-1.5 py-0.5 text-[10.5px] font-medium text-neutral-500 hover:bg-black/[0.05] hover:text-neutral-800 dark:text-neutral-400 dark:hover:bg-white/[0.08] dark:hover:text-neutral-100"
+                        >
+                          {t("draft.locate")}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onDeleteAnnotation(ann.id)}
+                          className="ml-auto rounded px-1.5 py-0.5 text-[10.5px] font-medium text-neutral-400 hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400"
+                        >
+                          {t("draft.delete")}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         )}
       </div>
 

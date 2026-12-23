@@ -490,7 +490,13 @@ pub(crate) fn enrich_summaries_with_roots(
         .filter_map(|wt| wt.session_id.map(|sid| (sid, wt.path)))
         .collect();
 
+    let dismissed_branches = store.list_dismissed_branch_ids().unwrap_or_default();
+
     for summary in summaries {
+        if dismissed_branches.contains(&summary.id) {
+            summary.branch_parent_id = None;
+            summary.branch_label = None;
+        }
         if summary.harness == HarnessKind::Codex {
             if let Some(meta_title) = codex_titles.get(&summary.id) {
                 if !meta_title.is_empty() {
@@ -634,11 +640,10 @@ pub(crate) fn execute_branch_session(
 
         let copied = driver.set_clipboard(&payload).is_ok();
         let opening_prompt_copied = opening_prompt.is_some() && copied;
-        on_before_switch();
-        let _ = driver.activate_app(CURSOR_BUNDLE_ID);
-
         let trusted = driver.is_accessibility_trusted();
         let pasted = if trusted && copied {
+            on_before_switch();
+            let _ = driver.activate_app(CURSOR_BUNDLE_ID);
             driver.send_cmd_n().is_ok() && driver.send_paste(false).is_ok()
         } else {
             false
@@ -669,6 +674,7 @@ pub(crate) fn execute_branch_session(
             handoff_markdown: Some(payload),
             handoff_exceeds_budget: handoff.exceeds_budget,
             opening_prompt_copied,
+            accessibility_missing: !trusted,
             message,
         });
     }
@@ -684,13 +690,12 @@ pub(crate) fn execute_branch_session(
                 .map(|p| p.auto_enter)
                 .unwrap_or(false);
             let copied_fork = driver.set_clipboard("/fork").is_ok();
-            on_before_switch();
-            let _ = driver.activate_app(ANTIGRAVITY_BUNDLE_ID);
-
             let trusted = driver.is_accessibility_trusted();
             let mut opening_prompt_copied = false;
             let mut opening_prompt_clipboard_failed = false;
             let pasted = if trusted && copied_fork {
+                on_before_switch();
+                let _ = driver.activate_app(ANTIGRAVITY_BUNDLE_ID);
                 driver.send_paste(auto_enter).is_ok()
             } else {
                 false
@@ -739,6 +744,7 @@ pub(crate) fn execute_branch_session(
                 handoff_markdown: None,
                 handoff_exceeds_budget: false,
                 opening_prompt_copied,
+                accessibility_missing: !trusted,
                 message,
             });
         }
@@ -786,11 +792,10 @@ pub(crate) fn execute_branch_session(
 
         let copied = driver.set_clipboard(&payload).is_ok();
         let opening_prompt_copied = opening_prompt.is_some() && copied;
-        on_before_switch();
-        let _ = driver.activate_app(ANTIGRAVITY_BUNDLE_ID);
-
         let trusted = driver.is_accessibility_trusted();
         let pasted = if trusted && copied {
+            on_before_switch();
+            let _ = driver.activate_app(ANTIGRAVITY_BUNDLE_ID);
             driver.send_cmd_n().is_ok() && driver.send_paste(false).is_ok()
         } else {
             false
@@ -821,6 +826,7 @@ pub(crate) fn execute_branch_session(
             handoff_markdown: Some(payload),
             handoff_exceeds_budget: handoff.exceeds_budget,
             opening_prompt_copied,
+            accessibility_missing: !trusted,
             message,
         });
     }
@@ -927,6 +933,7 @@ pub(crate) fn execute_branch_session(
         handoff_markdown: None,
         handoff_exceeds_budget: false,
         opening_prompt_copied,
+        accessibility_missing: false,
         message,
     })
 }
@@ -1460,6 +1467,17 @@ pub fn update_branch_meta_cmd(
 }
 
 #[tauri::command(rename_all = "snake_case")]
+pub fn delete_branch_edge_cmd(
+    child_session_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state
+        .store
+        .delete_branch_edge(&child_session_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
 pub fn list_pending_links(state: State<'_, AppState>) -> Result<Vec<PendingLink>, String> {
     state.store.list_pending_links().map_err(|e| e.to_string())
 }
@@ -1820,8 +1838,10 @@ mod tests {
             || hid = true,
         )
         .unwrap();
-        assert!(hid);
+        assert!(!hid);
+        assert!(untrusted.state.lock().unwrap().activated.is_empty());
         assert_eq!(res.status, DispatchStatus::AccessibilityMissing);
+        assert!(res.copied_to_clipboard);
         assert!(res.batch_id.is_none());
         assert_eq!(store.list_annotations("s1", false).unwrap().len(), 1);
 
@@ -1850,6 +1870,7 @@ mod tests {
         assert_eq!(mismatch.status, DispatchStatus::SessionMismatch);
         assert_eq!(store.list_annotations("s1", false).unwrap().len(), 1);
 
+        let mut hid_sent = false;
         let sent = execute_dispatch_feedback(
             &store,
             &trusted,
@@ -1866,9 +1887,10 @@ mod tests {
                 force_paste: false,
             },
             &["a1".to_string()],
-            || {},
+            || hid_sent = true,
         )
         .unwrap();
+        assert!(hid_sent);
         assert_eq!(sent.status, DispatchStatus::Sent);
         assert!(sent.batch_id.is_some());
         assert!(store.list_annotations("s1", false).unwrap().is_empty());
@@ -2819,5 +2841,94 @@ mod tests {
         let secret = dir.path().join("notes.txt");
         fs::write(&secret, b"secret").unwrap();
         assert!(read_local_image_sync(secret.to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn cursor_handoff_keeps_window_open_when_accessibility_missing_and_delete_hides_synthetic_branch(
+    ) {
+        let dir = tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let cursor_file = dir.path().join("cursor-parent.jsonl");
+        let lines = [
+            json!({
+                "role": "user",
+                "message": { "content": [{ "type": "text", "text": "<user_query>Inspect branch</user_query>" }] }
+            }),
+            json!({
+                "role": "assistant",
+                "message": { "content": [{ "type": "text", "text": "Current branch is main." }] }
+            }),
+        ];
+        fs::write(
+            &cursor_file,
+            lines
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+
+        let watch_roots = WatchRoots {
+            claude_projects: dir.path().join("claude"),
+            codex_sessions: dir.path().join("codex"),
+            antigravity_brain: dir.path().join("agy"),
+            cursor_projects: dir.path().join("cursor"),
+            cursor_user_dir: dir.path().join("cursor-user"),
+        };
+        let untrusted = StubDriver::new(false);
+        let mut hid = false;
+        let res = execute_branch_session(
+            &store,
+            &watch_roots,
+            dir.path(),
+            &untrusted,
+            BranchRequest {
+                harness: HarnessKind::Cursor,
+                source_session_id: "cursor-parent".into(),
+                source_file_path: cursor_file.to_string_lossy().to_string(),
+                source_cwd: dir.path().to_string_lossy().to_string(),
+                target_turn_id: "turn-1".into(),
+                target_turn_index: 1,
+                target_anchor_id: "turn-1".into(),
+                label: "测试分支".into(),
+                notes: "".into(),
+                excluded_turn_ids: vec![],
+                selected_turn_ids: vec!["turn-1".into()],
+                isolate_worktree: false,
+                worktree_base: None,
+                opening_prompt: None,
+                is_latest_turn: true,
+            },
+            || hid = true,
+        )
+        .unwrap();
+
+        assert!(!hid, "window must stay visible when Accessibility is missing");
+        assert!(untrusted.state.lock().unwrap().activated.is_empty());
+        assert!(!untrusted.state.lock().unwrap().clipboard.is_empty());
+        assert!(res.accessibility_missing);
+        assert!(res.handoff_markdown.is_some());
+        assert!(res.pending_link.is_some());
+
+        // Dismissing a branch suppresses synthetic branch_parent_id during enrichment
+        store.delete_branch_edge("codex-child").unwrap();
+        let mut summaries = vec![SessionSummary {
+            id: "codex-child".into(),
+            harness: HarnessKind::Codex,
+            title: "Child".into(),
+            cwd: "/tmp".into(),
+            file_path: "/tmp/codex-child.jsonl".into(),
+            updated_at: "2026-12-22T12:00:00Z".into(),
+            turn_count: 1,
+            last_context_tokens: None,
+            last_cache_read_tokens: None,
+            branch_parent_id: Some("codex-root".into()),
+            branch_label: Some("old-fork".into()),
+            worktree_path: None,
+        }];
+        enrich_summaries_with_roots(&store, &mut summaries, None, None, None);
+        assert!(summaries[0].branch_parent_id.is_none());
+        assert!(summaries[0].branch_label.is_none());
     }
 }

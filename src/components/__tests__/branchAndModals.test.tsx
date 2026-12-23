@@ -903,4 +903,131 @@ describe("BranchModal, PendingLinkBanner, WorktreeManager & SettingsModal", () =
     });
     expect(mockInvoke).not.toHaveBeenCalledWith("hide_overlay_cmd", undefined);
   });
+
+  it("pending_link_banner_uses_cursor_copy_ignores_old_sessions_and_shows_accessibility_banner_on_branch_launch", async () => {
+    const user = userEvent.setup();
+    const cursorParent: SessionSummary = {
+      id: "sess-cursor-parent",
+      harness: "cursor",
+      title: "Current branch and commit",
+      cwd: "/Users/dev/project",
+      file_path: "/Users/dev/.cursor/projects/project/agent-transcripts/sess-cursor-parent/sess-cursor-parent.jsonl",
+      updated_at: "2026-12-22T10:00:00Z",
+      turn_count: 1,
+      last_context_tokens: 12000,
+      last_cache_read_tokens: null,
+      branch_parent_id: null,
+      branch_label: null,
+      worktree_path: null,
+    };
+    const cursorOldSession: SessionSummary = {
+      id: "sess-cursor-old",
+      harness: "cursor",
+      title: "Old Unrelated Cursor Chat",
+      cwd: "/Users/dev/project",
+      file_path: "/Users/dev/.cursor/projects/project/agent-transcripts/sess-cursor-old/sess-cursor-old.jsonl",
+      updated_at: "2026-12-22T09:00:00Z",
+      turn_count: 1,
+      last_context_tokens: 8000,
+      last_cache_read_tokens: null,
+      branch_parent_id: null,
+      branch_label: null,
+      worktree_path: null,
+    };
+    const cursorNewSession: SessionSummary = {
+      id: "sess-cursor-new",
+      harness: "cursor",
+      title: "Brand New Cursor Fork",
+      cwd: "/Users/dev/project",
+      file_path: "/Users/dev/.cursor/projects/project/agent-transcripts/sess-cursor-new/sess-cursor-new.jsonl",
+      updated_at: "2026-12-22T10:12:00Z",
+      turn_count: 1,
+      last_context_tokens: 4000,
+      last_cache_read_tokens: null,
+      branch_parent_id: null,
+      branch_label: null,
+      worktree_path: null,
+    };
+    const cursorPending: PendingLink = {
+      id: "pending-cursor-1",
+      parent_session_id: "sess-cursor-parent",
+      parent_turn_index: 1,
+      label: "测试分支",
+      notes: "",
+      created_at: "2026-12-22T10:10:00Z",
+    };
+
+    const state = createMockBackend({
+      sessions: [cursorParent, cursorOldSession],
+      pendingLinks: [cursorPending],
+      overlayContext: {
+        ...defaultOverlayContext,
+        summoned_session_id: "sess-cursor-parent",
+      },
+    });
+    const baseImpl = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_session_detail" && args?.file_path === cursorParent.file_path) {
+        return {
+          ...agyDetail,
+          summary: cursorParent,
+        };
+      }
+      if (cmd === "branch_session_cmd") {
+        return {
+          new_session_id: null,
+          branch_edge: null,
+          pending_link: cursorPending,
+          worktree: null,
+          handoff_markdown: "# Handoff",
+          handoff_exceeds_budget: false,
+          opening_prompt_copied: true,
+          accessibility_missing: true,
+          message: "Handoff copied to clipboard. Grant Accessibility permission.",
+        } satisfies BranchLaunchResult;
+      }
+      return baseImpl(cmd, args);
+    });
+
+    renderApp();
+
+    // Waiting state uses Cursor copy (never Antigravity) and excludes pre-existing older session
+    const waitingBanner = await screen.findByRole("region", {
+      name: /Waiting for new Cursor session/i,
+    });
+    expect(within(waitingBanner).queryByText(/Antigravity/i)).not.toBeInTheDocument();
+    expect(within(waitingBanner).queryByText(/Old Unrelated Cursor Chat/i)).not.toBeInTheDocument();
+    expect(within(waitingBanner).getByText(/Waiting for a new Cursor chat/i)).toBeInTheDocument();
+    expect(within(waitingBanner).getByRole("button", { name: /Link Branch/i })).toBeDisabled();
+
+    // Launching a Cursor branch when Accessibility is missing surfaces the Accessibility banner
+    const branchBtn = await screen.findByRole("button", {
+      name: /Branch from Turn #1/i,
+    });
+    await user.click(branchBtn);
+    const modal = await screen.findByRole("dialog", { name: /Branch from Turn #1/i });
+    await user.click(within(modal).getByRole("button", { name: /Launch Branch/i }));
+    await waitFor(() => {
+      expect(
+        screen.getByText("Accessibility permission required for auto-paste"),
+      ).toBeInTheDocument();
+    });
+
+    // Once a new Cursor session appears after pending.created_at, banner switches to detected state
+    state.sessions = [cursorParent, cursorOldSession, cursorNewSession];
+    await act(async () => {
+      eventHandlers["pending-link-candidate"]?.({
+        payload: {
+          session_id: cursorNewSession.id,
+          path: cursorNewSession.file_path,
+        },
+      });
+    });
+
+    const detectedBanner = await screen.findByRole("region", {
+      name: /New Cursor session detected/i,
+    });
+    expect(within(detectedBanner).getByText(/Brand New Cursor Fork/i)).toBeInTheDocument();
+    expect(within(detectedBanner).getByRole("button", { name: /Link Branch/i })).toBeEnabled();
+  });
 });

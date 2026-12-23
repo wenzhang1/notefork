@@ -764,17 +764,11 @@ pub fn dispatch_feedback_with_hook(
     if !driver.is_accessibility_trusted() {
         let target_app = req.summoned_app.as_ref().map(|a| a.name.clone());
         let (copied, message) = match driver.set_clipboard(&req.formatted_text) {
-            Ok(()) => {
-                if let Some(ref app) = req.summoned_app {
-                    on_before_switch();
-                    let _ = driver.activate_app(&app.bundle_id);
-                }
-                (
-                    true,
-                    "macOS Accessibility permission is required for auto-paste. Feedback was copied to clipboard."
-                        .to_string(),
-                )
-            }
+            Ok(()) => (
+                true,
+                "macOS Accessibility permission is required for auto-paste. Feedback was copied to clipboard."
+                    .to_string(),
+            ),
             Err(err) => (
                 false,
                 format!(
@@ -1038,7 +1032,10 @@ mod tests {
 
         let state = driver.state.lock().unwrap();
         assert_eq!(state.clipboard_writes, vec!["Review feedback: fix bug"]);
-        assert_eq!(state.activated_apps, vec![GHOSTTY_BUNDLE_ID]);
+        assert!(
+            state.activated_apps.is_empty(),
+            "overlay must stay visible (do not switch apps) when Accessibility is missing"
+        );
         assert!(
             state.paste_calls.is_empty(),
             "send_paste must NOT be called when Accessibility is missing"

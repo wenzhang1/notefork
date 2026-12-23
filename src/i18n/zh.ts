@@ -28,6 +28,9 @@ export const zh = {
   "branchTree.worktreeBadge": "WT",
   "branchTree.returnToBranch": "回到此分支",
   "branchTree.editMeta": "编辑分支信息",
+  "branchTree.deleteBranch": "删除分支",
+  "branchTree.confirmDelete": "从分支树中移除此分支？",
+  "branchTree.confirmDeleteAction": "删除",
   "branchTree.kind.native_fork": "原生分叉",
   "branchTree.kind.context_handoff": "上下文交接",
   "branchTree.notesPlaceholder": "分支备注...",
@@ -94,6 +97,8 @@ export const zh = {
   "draft.sendTo": "发送到 {app} (⌘↵)",
   "draft.copyOnly": "复制批注",
   "draft.sentCount": "已发送 {count} 条",
+  "draft.sentTitle": "已发送批注 ({count})",
+  "draft.sentBadge": "已发送",
 
   // Mismatch Guard
   "mismatch.title": "检测到会话不一致",
@@ -105,7 +110,7 @@ export const zh = {
   // Accessibility Banner
   "accessibility.title": "自动粘贴需要辅助功能权限",
   "accessibility.message":
-    "批注已复制到剪贴板。授予辅助功能权限后，NoteFork 可直接自动粘贴到目标窗口。",
+    "内容已复制到剪贴板。授予辅助功能权限后，NoteFork 可直接自动粘贴到目标窗口。",
   "accessibility.openSettings": "打开辅助功能设置",
   "accessibility.dismiss": "关闭",
 
@@ -144,10 +149,11 @@ export const zh = {
   "branchModal.cancel": "取消",
 
   // Pending Link Banner
-  "pendingLink.title": "检测到新的 Antigravity 会话",
-  "pendingLink.message": "是否将新创建的 Antigravity 对话关联到分支“{label}”？",
+  "pendingLink.title": "检测到新的 {app} 会话",
+  "pendingLink.waitingTitle": "等待新的 {app} 会话",
+  "pendingLink.message": "是否将新创建的 {app} 对话关联到分支“{label}”？",
   "pendingLink.selectCandidate": "候选会话",
-  "pendingLink.noCandidate": "正在等待新的 Antigravity 对话出现...",
+  "pendingLink.noCandidate": "正在等待新的 {app} 对话出现...",
   "pendingLink.confirm": "确认关联",
   "pendingLink.dismiss": "忽略",
 
@@ -196,7 +202,8 @@ export const zh = {
   "toast.alreadyRunning": "该分支会话已在运行 — 已切换到 {app}。",
   "toast.settingsSaved": "设置已保存。",
   "toast.worktreeRemoved": "工作树已移除。",
-  "toast.branchLinked": "已将 Antigravity 会话关联到分支“{label}”。",
+  "toast.branchLinked": "已将 {app} 会话关联到分支“{label}”。",
+  "toast.branchDeleted": "已从分支树中删除分支“{label}”。",
   "toast.error": "操作失败：{error}",
   "common.close": "关闭",
   "common.save": "保存",

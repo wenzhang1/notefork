@@ -1,4 +1,4 @@
-import { memo, useMemo } from "react";
+import { memo, useMemo, useState } from "react";
 import { useI18n } from "../i18n";
 import { harnessDotClass } from "../lib/formatters";
 import type { BranchEdge, SessionSummary } from "../types/domain";
@@ -9,7 +9,9 @@ export interface BranchTreeProps {
   selectedSession: SessionSummary | null;
   onSelectSession: (session: SessionSummary) => void;
   onReturnToBranch: (session: SessionSummary) => void;
+  onDeleteBranch?: (childSessionId: string, label: string) => void;
   returningSessionId?: string | null;
+  deletingBranchId?: string | null;
 }
 
 interface TreeNode {
@@ -25,9 +27,12 @@ export const BranchTree = memo(function BranchTree({
   selectedSession,
   onSelectSession,
   onReturnToBranch,
+  onDeleteBranch,
   returningSessionId = null,
+  deletingBranchId = null,
 }: BranchTreeProps) {
   const { t } = useI18n();
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const rootNode = useMemo<TreeNode | null>(() => {
     if (!selectedSession) {
@@ -121,12 +126,15 @@ export const BranchTree = memo(function BranchTree({
     const hasWorktree = Boolean(node.session?.worktree_path || node.edge?.worktree_path);
     const harness = node.session?.harness ?? node.edge?.harness ?? "claude";
     const connector = isRoot ? "" : isLast ? "└─" : "├─";
+    const canDelete = !isRoot && Boolean(onDeleteBranch);
+    const isConfirmingDelete = confirmDeleteId === node.id;
+    const isDeleting = deletingBranchId === node.id;
 
     return (
       <div key={node.id}>
         <div
           style={{ paddingLeft: `${Math.max(0, depth - 1) * 12}px` }}
-          className="flex items-start"
+          className="group/branch flex items-start gap-0.5"
         >
           {connector && (
             <span className="mt-1.5 w-5 shrink-0 select-none font-mono text-[10px] text-neutral-400">
@@ -172,7 +180,54 @@ export const BranchTree = memo(function BranchTree({
               </span>
             )}
           </button>
+          {canDelete && (
+            <button
+              type="button"
+              disabled={isDeleting}
+              data-testid={`delete-branch-${node.id}`}
+              aria-label={t("branchTree.deleteBranch")}
+              title={t("branchTree.deleteBranch")}
+              onClick={(e) => {
+                e.stopPropagation();
+                setConfirmDeleteId((prev) => (prev === node.id ? null : node.id));
+              }}
+              className="mt-1 shrink-0 rounded px-1 py-0.5 text-[11px] leading-none text-neutral-400 opacity-0 transition-opacity hover:bg-red-500/12 hover:text-red-600 focus:opacity-100 group-hover/branch:opacity-100 disabled:opacity-40 dark:hover:text-red-400"
+            >
+              ×
+            </button>
+          )}
         </div>
+        {isConfirmingDelete && canDelete && (
+          <div
+            style={{ paddingLeft: `${Math.max(0, depth) * 12 + 8}px` }}
+            className="mt-1 mb-1 flex items-center justify-between gap-1.5 rounded-md border border-red-400/40 bg-red-500/[0.07] px-2 py-1 text-[10.5px]"
+          >
+            <span className="truncate text-red-700 dark:text-red-300">
+              {t("branchTree.confirmDelete")}
+            </span>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                disabled={isDeleting}
+                onClick={() => {
+                  setConfirmDeleteId(null);
+                  onDeleteBranch?.(node.id, label);
+                }}
+                className="rounded bg-red-600 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+              >
+                {t("branchTree.confirmDeleteAction")}
+              </button>
+              <button
+                type="button"
+                disabled={isDeleting}
+                onClick={() => setConfirmDeleteId(null)}
+                className="rounded px-1.5 py-0.5 text-[10px] font-medium text-neutral-600 hover:bg-black/[0.06] dark:text-neutral-300 dark:hover:bg-white/[0.08]"
+              >
+                {t("common.cancel")}
+              </button>
+            </div>
+          </div>
+        )}
         {node.children.length > 0 && (
           <div className="mt-0.5 space-y-0.5">
             {node.children.map((child, idx) =>

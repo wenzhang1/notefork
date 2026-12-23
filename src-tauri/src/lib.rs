@@ -555,6 +555,7 @@ pub fn run() {
             commands::return_to_branch_cmd,
             commands::list_branch_edges,
             commands::update_branch_meta_cmd,
+            commands::delete_branch_edge_cmd,
             commands::list_pending_links,
             commands::confirm_pending_link,
             commands::dismiss_pending_link,

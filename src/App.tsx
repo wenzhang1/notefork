@@ -155,6 +155,7 @@ export function App({
   const [accessibilityMissing, setAccessibilityMissing] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [returningSessionId, setReturningSessionId] = useState<string | null>(null);
+  const [deletingBranchId, setDeletingBranchId] = useState<string | null>(null);
   const [commentPopoverOpen, setCommentPopoverOpen] = useState(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
 
@@ -1012,10 +1013,16 @@ export function App({
     [annotations, turnIndexById],
   );
 
-  const sentCount = useMemo(
-    () => annotations.filter((ann) => ann.status === "sent").length,
-    [annotations],
+  const sentAnnotations = useMemo(
+    () =>
+      sortDraftAnnotations(
+        annotations.filter((ann) => ann.status === "sent"),
+        turnIndexById,
+      ),
+    [annotations, turnIndexById],
   );
+
+  const sentCount = sentAnnotations.length;
 
   const commentCountsByTurn = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -1411,6 +1418,9 @@ export function App({
       } catch {
         // Ignore refresh failures; toast still surfaces launch status.
       }
+      if (result.accessibility_missing) {
+        setAccessibilityMissing(true);
+      }
       if (result.opening_prompt_copied) {
         showToast(t("toast.openingPromptCopied"));
       } else {
@@ -1463,9 +1473,52 @@ export function App({
       } catch {
         await refreshPendingLinks();
       }
-      showToast(t("toast.branchLinked", { label: pending.label }));
+      const appName = edge.harness === "cursor" ? "Cursor" : "Antigravity";
+      showToast(t("toast.branchLinked", { app: appName, label: pending.label }));
     },
     [refreshPendingLinks, showToast, syncSelectedSession, t],
+  );
+
+  const handleDeleteBranch = useCallback(
+    async (childSessionId: string, label: string) => {
+      setDeletingBranchId(childSessionId);
+      try {
+        await tauriApi.deleteBranchEdge(childSessionId);
+        const limit = Math.max(SESSION_PAGE_SIZE, sessionsCountRef.current);
+        const [freshPage, freshEdges] = await Promise.all([
+          fetchSessionPage(
+            harnessFilterRef.current,
+            0,
+            limit,
+            sessionSearchRef.current,
+          ),
+          tauriApi.listBranchEdges(),
+        ]);
+        setSessions(freshPage.sessions);
+        setTotalSessions(freshPage.total);
+        setHasMoreSessions(freshPage.has_more);
+        setBranchEdges(freshEdges);
+        setSelectedSession((prev) => {
+          if (!prev) {
+            return prev;
+          }
+          const refreshed = freshPage.sessions.find((s) => s.id === prev.id);
+          if (refreshed) {
+            return refreshed;
+          }
+          if (prev.id === childSessionId) {
+            return { ...prev, branch_parent_id: null, branch_label: null };
+          }
+          return prev;
+        });
+        showToast(t("toast.branchDeleted", { label }));
+      } catch (err) {
+        showToast(t("toast.error", { error: String(err) }), "error");
+      } finally {
+        setDeletingBranchId(null);
+      }
+    },
+    [fetchSessionPage, showToast, t],
   );
 
   const handlePendingLinkDismissed = useCallback(async () => {
@@ -1485,6 +1538,13 @@ export function App({
       void handleReturnToBranch(session);
     },
     [handleReturnToBranch],
+  );
+
+  const handleDeleteBranchStable = useCallback(
+    (childSessionId: string, label: string) => {
+      void handleDeleteBranch(childSessionId, label);
+    },
+    [handleDeleteBranch],
   );
 
   const handleCreateAnnotationStable = useCallback(
@@ -1590,7 +1650,9 @@ export function App({
             selectedSession={selectedSession}
             onSelectSession={handleSelectSession}
             onReturnToBranch={handleReturnToBranchStable}
+            onDeleteBranch={handleDeleteBranchStable}
             returningSessionId={returningSessionId}
+            deletingBranchId={deletingBranchId}
           />
           <TurnOutline
             turns={outlineItems}
@@ -1627,6 +1689,7 @@ export function App({
         {/* Right column: Draft Comments Sidebar */}
         <DraftCommentsSidebar
           annotations={draftAnnotations}
+          sentAnnotations={sentAnnotations}
           sentCount={sentCount}
           turnIndexById={turnIndexById}
           activeAnnotationId={activeAnnotationId}

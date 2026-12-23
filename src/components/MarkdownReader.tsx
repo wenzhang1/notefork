@@ -282,7 +282,8 @@ function applyHighlightRange(
   rangeStart: number,
   rangeEnd: number,
   annotationId: string,
-  displayNumber: number,
+  displayNumber: number | null,
+  isSent: boolean,
   isActive: boolean,
   onSelect: (annotationId: string) => void,
 ): HTMLElement | null {
@@ -316,9 +317,11 @@ function applyHighlightRange(
 
     const mark = container.ownerDocument.createElement("mark");
     mark.setAttribute("data-nf-mark", annotationId);
-    mark.className = isActive
-      ? "nf-highlight nf-highlight-active"
-      : "nf-highlight";
+    if (isSent) {
+      mark.setAttribute("data-nf-status", "sent");
+    }
+    const baseClass = isSent ? "nf-highlight nf-highlight-sent" : "nf-highlight";
+    mark.className = isActive ? `${baseClass} nf-highlight-active` : baseClass;
     mark.addEventListener("click", (e) => {
       e.stopPropagation();
       onSelect(annotationId);
@@ -336,8 +339,12 @@ function applyHighlightRange(
   if (lastMark) {
     const badge = container.ownerDocument.createElement("sup");
     badge.setAttribute("data-nf-badge", annotationId);
-    badge.className = "nf-highlight-badge";
-    badge.textContent = toSubscriptNumber(displayNumber);
+    badge.className = isSent
+      ? "nf-highlight-badge nf-highlight-badge-sent"
+      : "nf-highlight-badge";
+    badge.textContent = isSent
+      ? "✓"
+      : toSubscriptNumber(displayNumber ?? 1);
     badge.addEventListener("click", (e) => {
       e.stopPropagation();
       onSelect(annotationId);
@@ -398,9 +405,15 @@ const HighlightableProseBlock = memo(function HighlightableProseBlock({
         (entry): entry is { ann: Annotation; start: number; end: number } =>
           entry !== null,
       )
-      .sort((a, b) => a.start - b.start || a.end - b.end);
+      .sort(
+        (a, b) =>
+          (a.ann.status === "draft" ? 0 : 1) -
+            (b.ann.status === "draft" ? 0 : 1) ||
+          a.start - b.start ||
+          a.end - b.end,
+      );
 
-    // Avoid overlapping DOM splits corrupting adjacent ranges; keep earlier-start range first.
+    // Avoid overlapping DOM splits corrupting adjacent ranges; keep drafts first, then earlier-start ranges.
     const accepted: Array<{ ann: Annotation; start: number; end: number }> = [];
     for (const candidate of sortedAsc) {
       const overlaps = accepted.some(
@@ -416,7 +429,8 @@ const HighlightableProseBlock = memo(function HighlightableProseBlock({
 
     let activeMark: HTMLElement | null = null;
     for (const item of accepted) {
-      const displayNum = annotationNumberById[item.ann.id] ?? 1;
+      const isSent = item.ann.status === "sent";
+      const displayNum = isSent ? null : (annotationNumberById[item.ann.id] ?? 1);
       const isActive = item.ann.id === activeAnnotationId;
       const firstMark = applyHighlightRange(
         el,
@@ -424,6 +438,7 @@ const HighlightableProseBlock = memo(function HighlightableProseBlock({
         item.end,
         item.ann.id,
         displayNum,
+        isSent,
         isActive,
         onSelectAnnotation,
       );
@@ -1060,13 +1075,17 @@ export const MarkdownReader = memo(function MarkdownReader({
 
   const annotationsByTurn = useMemo(() => {
     const map: Record<string, Annotation[]> = {};
-    for (const ann of draftAnnotations) {
+    const sentAnnotations = sortDraftAnnotations(
+      annotations.filter((ann) => ann.status === "sent"),
+      turnIndexById,
+    );
+    for (const ann of [...draftAnnotations, ...sentAnnotations]) {
       const list = map[ann.turn_id] ?? [];
       list.push(ann);
       map[ann.turn_id] = list;
     }
     return map;
-  }, [draftAnnotations]);
+  }, [annotations, draftAnnotations, turnIndexById]);
 
   const handleSelectionCapture = useCallback(
     (container: HTMLElement, turnId: string) => {

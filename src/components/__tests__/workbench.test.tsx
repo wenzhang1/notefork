@@ -1322,4 +1322,79 @@ describe("Workbench UI", () => {
       expect(screen.queryByTestId("image-lightbox")).not.toBeInTheDocument();
     });
   });
+
+  it("preserves_sent_comments_in_sidebar_and_reader_after_dispatch", async () => {
+    const user = userEvent.setup();
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByText(/Draft Comments \(1\)/)).toBeInTheDocument();
+      expect(document.querySelector("mark.nf-highlight")).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /Send to Ghostty/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Draft Comments \(0\)/)).toBeInTheDocument();
+      expect(screen.getByText(/Sent Comments \(1\)/)).toBeInTheDocument();
+    });
+
+    // Sent comment text remains visible in the auto-expanded Sent Comments section
+    expect(screen.getByText("Can we use stateless JWT instead?")).toBeInTheDocument();
+    // Reader preserves an inline sent highlight with checkmark badge
+    await waitFor(() => {
+      const sentMark = document.querySelector("mark.nf-highlight-sent");
+      expect(sentMark).toBeInTheDocument();
+      const sentBadge = document.querySelector("sup.nf-highlight-badge-sent");
+      expect(sentBadge).toHaveTextContent("✓");
+    });
+  });
+
+  it("deletes_created_branch_from_branch_tree_with_inline_confirmation", async () => {
+    const user = userEvent.setup();
+    let liveEdges = [...branchEdges];
+    let liveSessions = [sessionMain, sessionChild];
+    setupMockBackend({
+      handlers: {
+        list_branch_edges: () => liveEdges,
+        list_sessions: () => liveSessions,
+        list_sessions_page: () => ({
+          sessions: liveSessions,
+          total: liveSessions.length,
+          has_more: false,
+        }),
+        delete_branch_edge_cmd: (args) => {
+          const cid = String(args?.child_session_id ?? "");
+          liveEdges = liveEdges.filter((e) => e.child_session_id !== cid);
+          liveSessions = liveSessions.map((s) =>
+            s.id === cid ? { ...s, branch_parent_id: null, branch_label: null } : s,
+          );
+          return undefined;
+        },
+      },
+    });
+
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /try-grpc/i })).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByTestId("delete-branch-sess-grpc"));
+    const confirmPrompt = screen.getByText("Remove branch from tree?");
+    expect(confirmPrompt).toBeInTheDocument();
+
+    await user.click(
+      within(confirmPrompt.parentElement as HTMLElement).getByRole("button", {
+        name: /^Delete$/i,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("delete_branch_edge_cmd", {
+        child_session_id: "sess-grpc",
+      });
+      expect(screen.queryByTestId("delete-branch-sess-grpc")).not.toBeInTheDocument();
+    });
+  });
 });

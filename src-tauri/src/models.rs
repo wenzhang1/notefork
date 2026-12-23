@@ -387,6 +387,8 @@ pub struct BranchLaunchResult {
     pub handoff_markdown: Option<String>,
     pub handoff_exceeds_budget: bool,
     pub opening_prompt_copied: bool,
+    #[serde(default)]
+    pub accessibility_missing: bool,
     pub message: String,
 }
 

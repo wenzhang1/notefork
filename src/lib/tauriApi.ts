@@ -176,6 +176,12 @@ export const tauriApi = {
     });
   },
 
+  deleteBranchEdge(child_session_id: string): Promise<void> {
+    return invoke<void>("delete_branch_edge_cmd", {
+      child_session_id,
+    });
+  },
+
   listPendingLinks(): Promise<PendingLink[]> {
     return invoke<PendingLink[]>("list_pending_links", undefined);
   },

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard};
@@ -61,6 +62,10 @@ CREATE TABLE IF NOT EXISTS branch_edges (
     worktree_path TEXT,
     git_base_ref TEXT,
     created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dismissed_branches (
+    session_id TEXT PRIMARY KEY
 );
 
 CREATE TABLE IF NOT EXISTS pending_links (
@@ -263,9 +268,24 @@ impl Store {
     pub fn insert_branch_edge(&self, edge: &BranchEdge) -> Result<()> {
         let conn = self.lock()?;
         conn.execute(
+            "DELETE FROM dismissed_branches WHERE session_id = ?1",
+            params![edge.child_session_id],
+        )?;
+        conn.execute(
             "INSERT INTO branch_edges
              (child_session_id, parent_session_id, parent_turn_id, parent_turn_index, harness, branch_kind, label, notes, worktree_path, git_base_ref, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(child_session_id) DO UPDATE SET
+               parent_session_id = excluded.parent_session_id,
+               parent_turn_id = excluded.parent_turn_id,
+               parent_turn_index = excluded.parent_turn_index,
+               harness = excluded.harness,
+               branch_kind = excluded.branch_kind,
+               label = excluded.label,
+               notes = excluded.notes,
+               worktree_path = excluded.worktree_path,
+               git_base_ref = excluded.git_base_ref,
+               created_at = excluded.created_at",
             params![
                 edge.child_session_id,
                 edge.parent_session_id,
@@ -281,6 +301,32 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    pub fn delete_branch_edge(&self, child_session_id: &str) -> Result<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM branch_edges WHERE child_session_id = ?1",
+            params![child_session_id],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO dismissed_branches (session_id) VALUES (?1)",
+            params![child_session_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_dismissed_branch_ids(&self) -> Result<HashSet<String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare("SELECT session_id FROM dismissed_branches")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut ids = HashSet::new();
+        for row in rows {
+            ids.insert(row?);
+        }
+        Ok(ids)
     }
 
     pub fn list_branch_edges(&self) -> Result<Vec<BranchEdge>> {
@@ -652,6 +698,22 @@ mod tests {
 
         store.clear_branch_worktree_path("/tmp/wt/try-grpc").unwrap();
         assert!(store.list_branch_edges().unwrap()[0].worktree_path.is_none());
+
+        // Deleting a branch edge removes it and records a dismissal tombstone
+        store.delete_branch_edge("child-1").unwrap();
+        assert!(store.list_branch_edges().unwrap().is_empty());
+        assert!(store
+            .list_dismissed_branch_ids()
+            .unwrap()
+            .contains("child-1"));
+
+        // Re-inserting clears the dismissal tombstone
+        store.insert_branch_edge(&edge).unwrap();
+        assert_eq!(store.list_branch_edges().unwrap().len(), 1);
+        assert!(!store
+            .list_dismissed_branch_ids()
+            .unwrap()
+            .contains("child-1"));
     }
 
     #[test]

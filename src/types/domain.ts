@@ -223,6 +223,7 @@ export interface BranchLaunchResult {
   handoff_markdown: string | null;
   handoff_exceeds_budget: boolean;
   opening_prompt_copied: boolean;
+  accessibility_missing?: boolean;
   message: string;
 }
 

@@ -26,6 +26,9 @@ export const en = {
   "branchTree.worktreeBadge": "WT",
   "branchTree.returnToBranch": "Return to Branch",
   "branchTree.editMeta": "Edit branch info",
+  "branchTree.deleteBranch": "Delete branch",
+  "branchTree.confirmDelete": "Remove branch from tree?",
+  "branchTree.confirmDeleteAction": "Delete",
   "branchTree.kind.native_fork": "Native Fork",
   "branchTree.kind.context_handoff": "Context Handoff",
   "branchTree.notesPlaceholder": "Branch notes...",
@@ -93,6 +96,8 @@ export const en = {
   "draft.sendTo": "Send to {app} (⌘↵)",
   "draft.copyOnly": "Copy Feedback",
   "draft.sentCount": "{count} sent",
+  "draft.sentTitle": "Sent Comments ({count})",
+  "draft.sentBadge": "Sent",
 
   // Mismatch Guard
   "mismatch.title": "Session mismatch detected",
@@ -105,7 +110,7 @@ export const en = {
   // Accessibility Banner
   "accessibility.title": "Accessibility permission required for auto-paste",
   "accessibility.message":
-    "Feedback was copied to your clipboard. Grant Accessibility access to let NoteFork paste directly.",
+    "Content was copied to your clipboard. Grant Accessibility access to let NoteFork paste directly.",
   "accessibility.openSettings": "Open Accessibility Settings",
   "accessibility.dismiss": "Dismiss",
 
@@ -146,10 +151,11 @@ export const en = {
   "branchModal.cancel": "Cancel",
 
   // Pending Link Banner
-  "pendingLink.title": "New Antigravity session detected",
-  "pendingLink.message": "Link new Antigravity chat to branch \"{label}\"?",
+  "pendingLink.title": "New {app} session detected",
+  "pendingLink.waitingTitle": "Waiting for new {app} session",
+  "pendingLink.message": "Link new {app} chat to branch \"{label}\"?",
   "pendingLink.selectCandidate": "Candidate session",
-  "pendingLink.noCandidate": "Waiting for a new Antigravity chat to appear...",
+  "pendingLink.noCandidate": "Waiting for a new {app} chat to appear...",
   "pendingLink.confirm": "Link Branch",
   "pendingLink.dismiss": "Dismiss",
 
@@ -198,7 +204,8 @@ export const en = {
   "toast.alreadyRunning": "Branch session is already running — focused {app}.",
   "toast.settingsSaved": "Settings saved.",
   "toast.worktreeRemoved": "Worktree removed.",
-  "toast.branchLinked": "Linked Antigravity session to branch \"{label}\".",
+  "toast.branchLinked": "Linked {app} session to branch \"{label}\".",
+  "toast.branchDeleted": "Branch \"{label}\" removed from tree.",
   "toast.error": "Action failed: {error}",
   "common.close": "Close",
   "common.save": "Save",
