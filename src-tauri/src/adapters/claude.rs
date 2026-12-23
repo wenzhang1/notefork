@@ -7,7 +7,8 @@ use uuid::Uuid;
 
 use crate::adapters::{
     atomic_write, extract_headings, file_mtime_rfc3339, parse_complete_lines,
-    read_bounded_head_tail, truncate_chars, AdapterError, ForkedSessionResult, Result,
+    read_bounded_head_tail, truncate_chars, AdapterError, FileChangeTracker, ForkedSessionResult,
+    Result,
 };
 use crate::models::{AssistantBlock, HarnessKind, SessionSummary, ToolCallSummary, Turn};
 
@@ -757,6 +758,7 @@ struct WorkingTurn {
     thinking_parts: Vec<String>,
     tool_calls: Vec<ToolCallSummary>,
     tool_call_locs: HashMap<String, (usize, usize)>,
+    file_changes: FileChangeTracker,
     timestamp: String,
     last_context_tokens: Option<u64>,
     last_cache_read_tokens: Option<u64>,
@@ -836,6 +838,7 @@ impl WorkingTurn {
             headings,
             thinking,
             tool_calls: self.tool_calls,
+            modified_files: self.file_changes.into_vec(),
             timestamp: self.timestamp,
             last_context_tokens: self.last_context_tokens,
             last_cache_read_tokens: self.last_cache_read_tokens,
@@ -885,6 +888,7 @@ fn build_turns(records: &[Value], active_indices: &[usize]) -> Vec<Turn> {
                 thinking_parts: Vec::new(),
                 tool_calls: Vec::new(),
                 tool_call_locs: HashMap::new(),
+                file_changes: FileChangeTracker::default(),
                 timestamp,
                 last_context_tokens: None,
                 last_cache_read_tokens: None,
@@ -1007,6 +1011,9 @@ fn append_assistant_record(turn: &mut WorkingTurn, rec: &Value) {
                             .unwrap_or_default()
                             .to_string();
                         let input_summary = summarize_tool_input(item.get("input"));
+                        let rec_cwd = rec.get("cwd").and_then(Value::as_str).unwrap_or("");
+                        turn.file_changes
+                            .record_tool_call(&name, item.get("input"), rec_cwd);
                         let tool_call = ToolCallSummary {
                             id: id.clone(),
                             name,

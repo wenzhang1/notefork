@@ -976,6 +976,8 @@ pub fn run() {
             commands::get_session_window,
             commands::get_turn_steps,
             commands::read_local_image,
+            commands::read_local_file_cmd,
+            commands::open_external_url_cmd,
             commands::list_annotations,
             commands::save_annotation,
             commands::delete_annotation,

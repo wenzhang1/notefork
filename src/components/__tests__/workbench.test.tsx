@@ -2219,4 +2219,213 @@ describe("Workbench UI", () => {
       );
     });
   });
+
+  it("clears_bookmark_focus_when_clicking_outline_turn_and_auto_scrolls_outline", async () => {
+    const user = userEvent.setup();
+    const twoTurnDetail: SessionDetail = {
+      ...mainDetail,
+      turns: [
+        mainDetail.turns[0],
+        {
+          ...mainDetail.turns[0],
+          id: "turn-2",
+          index: 2,
+          user_text: "Second turn prompt",
+          assistant_blocks: [
+            { kind: "text", text: "Second turn reply body.", is_intermediate: false },
+          ],
+          assistant_markdown: "Second turn reply body.",
+          native_anchor_id: "uuid-2",
+        },
+      ],
+    };
+    const bm = {
+      id: "bm-turn2",
+      session_id: "sess-main",
+      turn_id: "turn-2",
+      quote: "Second turn reply",
+      prefix: "",
+      suffix: " body.",
+      start_offset: 0,
+      end_offset: 17,
+      note: "Pinned note",
+      created_at: "2026-12-23T08:00:00Z",
+    };
+
+    const scrollIntoViewSpy = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoViewSpy;
+
+    setupMockBackend({
+      annotationsBySession: { "sess-main": [] },
+      handlers: {
+        get_session_detail: () => twoTurnDetail,
+        list_bookmarks: () => [bm],
+      },
+    });
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByTestId("outline-turn-turn-2")).toHaveAttribute("data-active", "true");
+    });
+
+    // Click bookmark header badge and locate bookmark on Turn #2
+    await user.click(screen.getByTestId("bookmarks-header-badge"));
+    await user.click(await screen.findByText("Pinned note"));
+    scrollIntoViewSpy.mockClear();
+
+    // Clicking Turn #1 in the left outline must switch active turn to turn-1 and scroll to it
+    // without bouncing back to the highlighted bookmark on Turn #2.
+    await user.click(screen.getByTestId("outline-turn-turn-1"));
+    await waitFor(() => {
+      expect(screen.getByTestId("outline-turn-turn-1")).toHaveAttribute("data-active", "true");
+      expect(screen.getByTestId("outline-turn-turn-2")).toHaveAttribute("data-active", "false");
+    });
+    expect(scrollIntoViewSpy).toHaveBeenCalled();
+  });
+
+  it("opens_external_links_in_browser_and_opens_modified_or_linked_files_in_center_viewer_with_annotations", async () => {
+    const user = userEvent.setup();
+    const detailWithLinksAndFiles: SessionDetail = {
+      ...mainDetail,
+      turns: [
+        {
+          ...mainDetail.turns[0],
+          assistant_blocks: [
+            {
+              kind: "text",
+              text: "See [GitHub Docs](https://github.com/wenzhang1/notefork) and [design.md](file:///Users/dev/project/docs/design.md).",
+              is_intermediate: false,
+            },
+          ],
+          assistant_markdown:
+            "See [GitHub Docs](https://github.com/wenzhang1/notefork) and [design.md](file:///Users/dev/project/docs/design.md).",
+          modified_files: [
+            {
+              path: "/Users/dev/project/src/auth.ts",
+              display_path: "src/auth.ts",
+              added_lines: 12,
+              removed_lines: 4,
+              kind: "modified",
+            },
+            {
+              path: "/Users/dev/project/docs/design.md",
+              display_path: "docs/design.md",
+              added_lines: 20,
+              removed_lines: 0,
+              kind: "created",
+            },
+          ],
+        },
+      ],
+    };
+
+    setupMockBackend({
+      annotationsBySession: { "sess-main": [] },
+      handlers: {
+        get_session_detail: () => detailWithLinksAndFiles,
+        open_external_url_cmd: () => undefined,
+        copy_to_clipboard_cmd: () => undefined,
+        read_local_file_cmd: (args) => {
+          const p = String(args?.path ?? "");
+          if (p.endsWith("design.md")) {
+            return {
+              path: "/Users/dev/project/docs/design.md",
+              display_path: "docs/design.md",
+              file_name: "design.md",
+              language: "markdown",
+              is_markdown: true,
+              content: "# Architecture\n\nUse Redis tokens for fast revocation.",
+              line_count: 3,
+              git_diff: null,
+            };
+          }
+          return {
+            path: "/Users/dev/project/src/auth.ts",
+            display_path: "src/auth.ts",
+            file_name: "auth.ts",
+            language: "typescript",
+            is_markdown: false,
+            content: "export function verifyToken(token: string) {\n  return token.length > 0;\n}",
+            line_count: 3,
+            git_diff: "@@ -1,2 +1,3 @@\n+export function verifyToken(token: string) {}",
+          };
+        },
+      },
+    });
+
+    renderWorkbench();
+
+    // 1. Clicking an https:// link opens it in external browser instead of navigating
+    const extLink = await screen.findByRole("link", { name: /GitHub Docs/i });
+    await user.click(extLink);
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("open_external_url_cmd", {
+        url: "https://github.com/wenzhang1/notefork",
+      });
+    });
+
+    // 2. Modified Files summary card renders at bottom of turn ("2 files changed +32 -4")
+    const modCard = await screen.findByTestId("turn-modified-files-turn-1");
+    expect(within(modCard).getByText("2 files changed")).toBeInTheDocument();
+    expect(within(modCard).getByText("+32")).toBeInTheDocument();
+    expect(within(modCard).getByText("-4")).toBeInTheDocument();
+
+    // Expand modified files list and click src/auth.ts -> opens in center FileViewer
+    await user.click(screen.getByTestId("turn-modified-files-toggle-turn-1"));
+    await user.click(await screen.findByTestId("modified-file-item-src/auth.ts"));
+
+    const fileViewer = await screen.findByTestId("file-viewer");
+    expect(within(fileViewer).getByText("src/auth.ts")).toBeInTheDocument();
+    expect(screen.getByTestId("center-tab-file-auth.ts")).toBeInTheDocument();
+
+    // Highlight code on line 2 and add an inline comment with file+line reference
+    const codeRoot = await screen.findByTestId("file-source-code");
+    const line2Row = codeRoot.querySelector('[data-line-number="2"]') as HTMLElement;
+    const codeSpan = line2Row.querySelectorAll("span")[1];
+    const textNode = codeSpan.firstChild!;
+    const range = document.createRange();
+    range.setStart(textNode, 2);
+    range.setEnd(textNode, 25);
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+    fireEvent.mouseUp(codeRoot);
+
+    const dialog = await screen.findByRole("dialog", { name: "Add Comment" });
+    await user.type(within(dialog).getByRole("textbox"), "Check JWT signature here");
+    await user.click(within(dialog).getByRole("button", { name: /Save/ }));
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "save_annotation",
+        expect.objectContaining({
+          ann: expect.objectContaining({
+            turn_id: "file:/Users/dev/project/src/auth.ts#L2",
+            body: "Check JWT signature here",
+          }),
+        }),
+      );
+      expect(screen.getByText("auth.ts:L2")).toBeInTheDocument();
+    });
+
+    // Copying feedback formats the file+line label cleanly
+    await user.click(screen.getByRole("button", { name: "Copy Feedback" }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "copy_to_clipboard_cmd",
+        expect.objectContaining({
+          text: expect.stringContaining("[auth.ts:L2]"),
+        }),
+      );
+    });
+
+    // Switch back to Conversation tab and click file:// link to open design.md in Preview mode
+    await user.click(screen.getByTestId("center-tab-conversation"));
+    const mdLink = await screen.findByRole("link", { name: /design\.md/i });
+    await user.click(mdLink);
+    await waitFor(() => {
+      expect(screen.getByTestId("center-tab-file-design.md")).toBeInTheDocument();
+      expect(screen.getByTestId("file-markdown-preview")).toBeInTheDocument();
+    });
+  });
 });

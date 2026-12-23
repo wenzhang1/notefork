@@ -9,6 +9,7 @@ import type {
   DispatchResult,
   GitCommitInfo,
   HarnessKind,
+  LocalFileContent,
   OverlayContext,
   PendingLink,
   ReturnBranchResult,
@@ -109,6 +110,20 @@ export const tauriApi = {
 
   readLocalImage(path: string): Promise<string | null> {
     return invoke<string | null>("read_local_image", { path });
+  },
+
+  readLocalFile(
+    path: string,
+    workspace_root: string | null = null,
+  ): Promise<LocalFileContent> {
+    return invoke<LocalFileContent>("read_local_file_cmd", {
+      path,
+      workspace_root,
+    });
+  },
+
+  openExternalUrl(url: string): Promise<void> {
+    return invoke<void>("open_external_url_cmd", { url });
   },
 
   listAnnotations(

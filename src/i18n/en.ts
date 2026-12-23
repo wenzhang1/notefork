@@ -99,6 +99,22 @@ export const en = {
   "reader.imagePreviewAlt": "Uploaded image {index}",
   "reader.imageLightboxClose": "Close preview",
   "reader.scrollToBottom": "Latest",
+  "reader.filesChangedSingle": "1 file changed",
+  "reader.filesChangedPlural": "{count} files changed",
+  "reader.reviewFiles": "Review",
+  "reader.openExternalLink": "Open in browser",
+  "reader.openFileInReader": "Open in NoteFork",
+  "reader.tabConversation": "Conversation",
+  "fileViewer.loading": "Loading file...",
+  "fileViewer.preview": "Preview",
+  "fileViewer.source": "Source",
+  "fileViewer.diff": "Diff",
+  "fileViewer.reload": "Reload",
+  "fileViewer.revealFinder": "Reveal",
+  "fileViewer.linesCount": "{count} lines",
+  "fileViewer.backToChat": "Conversation",
+  "fileViewer.selectToComment": "Highlight any text or code to add an inline comment or bookmark.",
+  "fileViewer.noDiff": "No uncommitted git diff for this file.",
 
   // Comment Popover
   "commentPopover.addTitle": "Add Comment",
@@ -125,6 +141,8 @@ export const en = {
   "draft.empty": "Highlight any text in a response to attach an inline comment.",
   "draft.emptyThisTurn":
     "No draft comments on Turn #{index}. Highlight text to add one, or switch to All Turns.",
+  "draft.emptyThisFile":
+    "No draft comments on {file}. Highlight text or code in this file to add one, or switch to All.",
   "draft.otherTurnsDraftsHint": "{count} more draft(s) in other turns",
   "draft.turnTag": "Turn #{index}",
   "draft.locate": "Locate",

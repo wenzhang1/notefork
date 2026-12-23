@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::adapters::{
     extract_headings, file_mtime_rfc3339, parse_complete_lines, read_bounded_head_tail,
-    truncate_chars, AdapterError, Result,
+    truncate_chars, AdapterError, FileChangeTracker, Result,
 };
 use crate::models::{AssistantBlock, HarnessKind, SessionSummary, ToolCallSummary, Turn};
 
@@ -300,6 +300,7 @@ pub fn parse_antigravity_session(transcript_path: &Path) -> Result<(SessionSumma
                     assistant_blocks: Vec::new(),
                     thinking_parts: Vec::new(),
                     tool_calls: Vec::new(),
+                    file_changes: FileChangeTracker::default(),
                     timestamp: created_at.to_string(),
                     last_context_tokens: None,
                     last_cache_read_tokens: None,
@@ -350,6 +351,13 @@ pub fn parse_antigravity_session(transcript_path: &Path) -> Result<(SessionSumma
                         .unwrap_or_else(|| line_idx.to_string());
                     for (call_idx, call) in calls.iter().enumerate() {
                         let tool_call = parse_tool_call(call, &step_label, call_idx);
+                        let raw_args = call
+                            .get("args")
+                            .or_else(|| call.get("arguments"))
+                            .or_else(|| call.get("input"));
+                        current
+                            .file_changes
+                            .record_tool_call(&tool_call.name, raw_args, "");
                         current.tool_calls.push(tool_call.clone());
                         current
                             .assistant_blocks
@@ -719,6 +727,7 @@ struct WorkingTurn {
     assistant_blocks: Vec<AssistantBlock>,
     thinking_parts: Vec<String>,
     tool_calls: Vec<ToolCallSummary>,
+    file_changes: FileChangeTracker,
     timestamp: String,
     last_context_tokens: Option<u64>,
     last_cache_read_tokens: Option<u64>,
@@ -798,6 +807,7 @@ impl WorkingTurn {
             headings,
             thinking,
             tool_calls: self.tool_calls,
+            modified_files: self.file_changes.into_vec(),
             timestamp: self.timestamp,
             last_context_tokens: self.last_context_tokens,
             last_cache_read_tokens: self.last_cache_read_tokens,

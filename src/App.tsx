@@ -11,6 +11,7 @@ import { AboutModal } from "./components/AboutModal";
 import { BranchModal } from "./components/BranchModal";
 import { BranchTree, type DeleteBranchOptions } from "./components/BranchTree";
 import { DraftCommentsSidebar, type SidebarScope } from "./components/DraftCommentsSidebar";
+import { FileViewer } from "./components/FileViewer";
 import { MarkdownReader } from "./components/MarkdownReader";
 import { PendingLinkBanner } from "./components/PendingLinkBanner";
 import { SettingsModal } from "./components/SettingsModal";
@@ -25,6 +26,7 @@ import {
 } from "./lib/feedbackFormatter";
 import {
   isGuiChatHost,
+  parseFileTurnId,
   resolveDispatchTarget,
   sortDraftAnnotations,
 } from "./lib/formatters";
@@ -35,6 +37,7 @@ import type {
   Bookmark,
   BranchEdge,
   BranchLaunchResult,
+  LocalFileContent,
   OverlayContext,
   PendingLink,
   SessionDetail,
@@ -65,6 +68,14 @@ interface ToastMessage {
   id: number;
   text: string;
   tone: "info" | "error";
+}
+
+interface OpenedFileTab {
+  path: string;
+  fileName: string;
+  displayPath: string;
+  lineStart?: number;
+  lineEnd?: number;
 }
 
 export interface AppProps {
@@ -191,6 +202,15 @@ export function App({
   const [updateStatus, setUpdateStatus] = useState<AppUpdateStatus>("idle");
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
+
+  // In-session file viewer tabs
+  const [openFiles, setOpenFiles] = useState<OpenedFileTab[]>([]);
+  const [activeCenterTab, setActiveCenterTab] = useState<string>("conversation");
+  const [fileContentsByPath, setFileContentsByPath] = useState<
+    Record<string, LocalFileContent>
+  >({});
+  const [loadingFilePath, setLoadingFilePath] = useState<string | null>(null);
+  const [fileErrorByPath, setFileErrorByPath] = useState<Record<string, string>>({});
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const selectedSessionRef = useRef<SessionSummary | null>(null);
@@ -832,6 +852,11 @@ export function App({
     setActiveBookmarkId(null);
     setCommentScope("turn");
     setUncheckedDraftIds(new Set());
+    setOpenFiles([]);
+    setActiveCenterTab("conversation");
+    setFileContentsByPath({});
+    setLoadingFilePath(null);
+    setFileErrorByPath({});
     void loadSessionDetail(selectedSessionRefForLoad, false);
     void loadSessionAnnotations(selectedSessionRefForLoad.id);
     void loadSessionBookmarks(selectedSessionRefForLoad.id);
@@ -1211,21 +1236,83 @@ export function App({
     return turnIndexById[activeTurnId] ?? null;
   }, [activeTurnId, turnIndexById]);
 
-  const scopedDraftAnnotations = useMemo(
+  const activeFileTab = useMemo(
     () =>
-      commentScope === "turn" && activeTurnId
-        ? draftAnnotations.filter((ann) => ann.turn_id === activeTurnId)
-        : draftAnnotations,
-    [commentScope, activeTurnId, draftAnnotations],
+      activeCenterTab !== "conversation"
+        ? openFiles.find((f) => f.path === activeCenterTab) ?? null
+        : null,
+    [activeCenterTab, openFiles],
+  );
+  const activeFilePath = activeFileTab?.path ?? null;
+
+  const scopedDraftAnnotations = useMemo(() => {
+    if (commentScope !== "turn") {
+      return draftAnnotations;
+    }
+    if (activeFilePath) {
+      return draftAnnotations.filter(
+        (ann) => parseFileTurnId(ann.turn_id)?.path === activeFilePath,
+      );
+    }
+    if (activeTurnId) {
+      return draftAnnotations.filter((ann) => ann.turn_id === activeTurnId);
+    }
+    return draftAnnotations;
+  }, [commentScope, activeFilePath, activeTurnId, draftAnnotations]);
+
+  const scopedSentAnnotations = useMemo(() => {
+    if (commentScope !== "turn") {
+      return sentAnnotations;
+    }
+    if (activeFilePath) {
+      return sentAnnotations.filter(
+        (ann) => parseFileTurnId(ann.turn_id)?.path === activeFilePath,
+      );
+    }
+    if (activeTurnId) {
+      return sentAnnotations.filter((ann) => ann.turn_id === activeTurnId);
+    }
+    return sentAnnotations;
+  }, [commentScope, activeFilePath, activeTurnId, sentAnnotations]);
+
+  const activeFileAnnotations = useMemo(
+    () =>
+      activeFilePath
+        ? annotations.filter(
+            (ann) => parseFileTurnId(ann.turn_id)?.path === activeFilePath,
+          )
+        : [],
+    [annotations, activeFilePath],
   );
 
-  const scopedSentAnnotations = useMemo(
+  const activeFileBookmarks = useMemo(
     () =>
-      commentScope === "turn" && activeTurnId
-        ? sentAnnotations.filter((ann) => ann.turn_id === activeTurnId)
-        : sentAnnotations,
-    [commentScope, activeTurnId, sentAnnotations],
+      activeFilePath
+        ? bookmarks.filter(
+            (bm) => parseFileTurnId(bm.turn_id)?.path === activeFilePath,
+          )
+        : [],
+    [bookmarks, activeFilePath],
   );
+
+  const fileDraftNumberById = useMemo(() => {
+    const map: Record<string, number> = {};
+    draftAnnotations.forEach((ann, idx) => {
+      map[ann.id] = idx + 1;
+    });
+    return map;
+  }, [draftAnnotations]);
+
+  const draftCountByFilePath = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const ann of draftAnnotations) {
+      const ref = parseFileTurnId(ann.turn_id);
+      if (ref) {
+        counts[ref.path] = (counts[ref.path] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }, [draftAnnotations]);
 
   const selectedScopedDraftAnnotations = useMemo(
     () =>
@@ -1346,8 +1433,125 @@ export function App({
     [fetchSessionWindow, showToast],
   );
 
+  const handleOpenExternalUrl = useCallback(
+    async (url: string) => {
+      try {
+        await tauriApi.openExternalUrl(url);
+      } catch (err) {
+        showToast(t("toast.error", { error: String(err) }), "error");
+      }
+    },
+    [showToast, t],
+  );
+
+  const handleOpenLocalFile = useCallback(
+    async (rawPath: string, lineStart?: number, lineEnd?: number, forceReload = false) => {
+      const current = selectedSessionRef.current;
+      const workspaceRoot = current?.worktree_path ?? current?.cwd ?? null;
+      const fallbackName =
+        rawPath.replace(/\\/g, "/").split("/").pop() || rawPath;
+
+      setLoadingFilePath(rawPath);
+      try {
+        const content = await tauriApi.readLocalFile(rawPath, workspaceRoot);
+        if (!content || typeof content.path !== "string") {
+          throw new Error("Unable to read local file.");
+        }
+        setFileContentsByPath((prev) => ({
+          ...prev,
+          [content.path]: content,
+        }));
+        setFileErrorByPath((prev) => {
+          if (!prev[content.path] && !prev[rawPath]) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[content.path];
+          delete next[rawPath];
+          return next;
+        });
+        setOpenFiles((prev) => {
+          const existingIdx = prev.findIndex((f) => f.path === content.path);
+          const tab: OpenedFileTab = {
+            path: content.path,
+            fileName: content.file_name,
+            displayPath: content.display_path,
+            lineStart,
+            lineEnd,
+          };
+          if (existingIdx >= 0) {
+            const copy = [...prev];
+            copy[existingIdx] = {
+              ...copy[existingIdx],
+              ...tab,
+              lineStart: lineStart ?? (forceReload ? copy[existingIdx].lineStart : undefined),
+              lineEnd: lineEnd ?? (forceReload ? copy[existingIdx].lineEnd : undefined),
+            };
+            return copy;
+          }
+          return [...prev, tab];
+        });
+        setActiveCenterTab(content.path);
+        setScrollRequestNonce((n) => n + 1);
+      } catch (err) {
+        const msg = String(err);
+        setOpenFiles((prev) => {
+          if (prev.some((f) => f.path === rawPath)) {
+            return prev;
+          }
+          return [
+            ...prev,
+            {
+              path: rawPath,
+              fileName: fallbackName,
+              displayPath: rawPath,
+              lineStart,
+              lineEnd,
+            },
+          ];
+        });
+        setFileErrorByPath((prev) => ({ ...prev, [rawPath]: msg }));
+        setActiveCenterTab(rawPath);
+      } finally {
+        setLoadingFilePath((prev) => (prev === rawPath ? null : prev));
+      }
+    },
+    [],
+  );
+
+  const handleCloseFileTab = useCallback((filePath: string) => {
+    setOpenFiles((prev) => {
+      const idx = prev.findIndex((f) => f.path === filePath);
+      const next = prev.filter((f) => f.path !== filePath);
+      setActiveCenterTab((cur) => {
+        if (cur !== filePath) {
+          return cur;
+        }
+        if (next.length === 0) {
+          return "conversation";
+        }
+        return next[Math.max(0, idx - 1)]?.path ?? "conversation";
+      });
+      return next;
+    });
+  }, []);
+
+  const handleRevealFileInFinder = useCallback(
+    async (filePath: string) => {
+      try {
+        await tauriApi.revealWorktree(filePath, false);
+      } catch (err) {
+        showToast(t("toast.error", { error: String(err) }), "error");
+      }
+    },
+    [showToast, t],
+  );
+
   const handleSelectTurn = useCallback(
     (turn: TurnOutlineItem) => {
+      setActiveBookmarkId(null);
+      setActiveAnnotationId(null);
+      setActiveCenterTab("conversation");
       setActiveTurnId(turn.id);
       setScrollRequestNonce((n) => n + 1);
       void focusTurnInWindow(turn.id, turn.index);
@@ -1367,17 +1571,29 @@ export function App({
       setScrollRequestNonce((n) => n + 1);
       const target = annotations.find((a) => a.id === annotationId);
       if (target) {
-        setActiveTurnId(target.turn_id);
+        const fileRef = parseFileTurnId(target.turn_id);
+        if (fileRef) {
+          void handleOpenLocalFile(fileRef.path, fileRef.lineStart, fileRef.lineEnd);
+        } else {
+          setActiveCenterTab("conversation");
+          setActiveTurnId(target.turn_id);
+        }
       }
     },
-    [annotations],
+    [annotations, handleOpenLocalFile],
   );
 
   const handleLocateAnnotation = useCallback(
     (annotation: Annotation) => {
       setActiveBookmarkId(null);
-      setActiveTurnId(annotation.turn_id);
       setActiveAnnotationId(annotation.id);
+      const fileRef = parseFileTurnId(annotation.turn_id);
+      if (fileRef) {
+        void handleOpenLocalFile(fileRef.path, fileRef.lineStart, fileRef.lineEnd);
+        return;
+      }
+      setActiveCenterTab("conversation");
+      setActiveTurnId(annotation.turn_id);
       const targetIndex = turnIndexById[annotation.turn_id];
       if (targetIndex !== undefined && !document.getElementById(`turn-${annotation.turn_id}`)) {
         void focusTurnInWindow(annotation.turn_id, targetIndex, () => {
@@ -1387,7 +1603,7 @@ export function App({
         setScrollRequestNonce((n) => n + 1);
       }
     },
-    [focusTurnInWindow, turnIndexById],
+    [focusTurnInWindow, handleOpenLocalFile, turnIndexById],
   );
 
   const handleSelectBookmark = useCallback(
@@ -1398,17 +1614,29 @@ export function App({
       setScrollRequestNonce((n) => n + 1);
       const target = bookmarks.find((b) => b.id === bookmarkId);
       if (target) {
-        setActiveTurnId(target.turn_id);
+        const fileRef = parseFileTurnId(target.turn_id);
+        if (fileRef) {
+          void handleOpenLocalFile(fileRef.path, fileRef.lineStart, fileRef.lineEnd);
+        } else {
+          setActiveCenterTab("conversation");
+          setActiveTurnId(target.turn_id);
+        }
       }
     },
-    [bookmarks],
+    [bookmarks, handleOpenLocalFile],
   );
 
   const handleLocateBookmark = useCallback(
     (bookmark: Bookmark) => {
       setActiveAnnotationId(null);
-      setActiveTurnId(bookmark.turn_id);
       setActiveBookmarkId(bookmark.id);
+      const fileRef = parseFileTurnId(bookmark.turn_id);
+      if (fileRef) {
+        void handleOpenLocalFile(fileRef.path, fileRef.lineStart, fileRef.lineEnd);
+        return;
+      }
+      setActiveCenterTab("conversation");
+      setActiveTurnId(bookmark.turn_id);
       const targetIndex = turnIndexById[bookmark.turn_id];
       if (targetIndex !== undefined && !document.getElementById(`turn-${bookmark.turn_id}`)) {
         void focusTurnInWindow(bookmark.turn_id, targetIndex, () => {
@@ -1418,7 +1646,7 @@ export function App({
         setScrollRequestNonce((n) => n + 1);
       }
     },
-    [focusTurnInWindow, turnIndexById],
+    [focusTurnInWindow, handleOpenLocalFile, turnIndexById],
   );
 
   const handleCreateBookmark = useCallback(
@@ -1440,7 +1668,9 @@ export function App({
         created_at: new Date().toISOString(),
       };
       setBookmarks((prev) => [...prev, bookmark]);
-      setActiveTurnId(bookmark.turn_id);
+      if (!parseFileTurnId(bookmark.turn_id)) {
+        setActiveTurnId(bookmark.turn_id);
+      }
       setActiveAnnotationId(null);
       setActiveBookmarkId(bookmark.id);
       try {
@@ -1493,6 +1723,8 @@ export function App({
     if (!current) {
       return;
     }
+    setActiveBookmarkId(null);
+    setActiveAnnotationId(null);
     void loadSessionDetail(current, false);
   }, [loadSessionDetail]);
 
@@ -1659,7 +1891,9 @@ export function App({
         sent_at: null,
       };
       setAnnotations((prev) => [...prev, ann]);
-      setActiveTurnId(ann.turn_id);
+      if (!parseFileTurnId(ann.turn_id)) {
+        setActiveTurnId(ann.turn_id);
+      }
       setActiveAnnotationId(ann.id);
       setCommentScope((prev) => (prev === "bookmarks" ? "turn" : prev));
       try {
@@ -1734,7 +1968,9 @@ export function App({
         next.delete(ann.id);
         return next;
       });
-      setActiveTurnId(ann.turn_id);
+      if (!parseFileTurnId(ann.turn_id)) {
+        setActiveTurnId(ann.turn_id);
+      }
       setActiveAnnotationId(ann.id);
       try {
         await tauriApi.saveAnnotation(updated);
@@ -2314,36 +2550,157 @@ export function App({
           />
         </aside>
 
-        {/* Center column: Markdown Reader */}
-        <MarkdownReader
-          session={selectedSession}
-          turns={turns}
-          totalTurns={totalTurns || turns.length}
-          hasEarlierTurns={hasEarlierTurns}
-          hasLaterTurns={hasLaterTurns}
-          isLoadingTurnWindow={isLoadingTurnWindow}
-          loadedStepsByTurn={loadedStepsByTurn}
-          annotations={annotations}
-          bookmarks={bookmarks}
-          activeTurnId={activeTurnId}
-          activeAnnotationId={activeAnnotationId}
-          activeBookmarkId={activeBookmarkId}
-          autoExpandOnScroll={Boolean(preferences.auto_expand_on_scroll)}
-          scrollRequestNonce={scrollRequestNonce}
-          isLoading={isLoadingDetail}
-          onCreateAnnotation={handleCreateAnnotationStable}
-          onCreateBookmark={handleCreateBookmark}
-          onSelectAnnotation={handleSelectAnnotation}
-          onSelectBookmark={handleSelectBookmark}
-          onActiveTurnChange={handleActiveTurnChange}
-          onOpenBranchModal={handleOpenBranch}
-          onLoadEarlierTurns={handleLoadEarlierTurns}
-          onLoadNewerTurns={handleLoadNewerTurns}
-          onJumpToLatest={handleJumpToLatest}
-          onLoadTurnSteps={handleLoadTurnSteps}
-          onPopoverOpenChange={setCommentPopoverOpen}
-          scrollContainerRef={scrollContainerRef}
-        />
+        {/* Center column: Conversation & Opened Files */}
+        <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
+          {openFiles.length > 0 && (
+            <div
+              role="tablist"
+              aria-label="Center views"
+              data-testid="center-file-tabs"
+              className="nf-scroll flex h-9 shrink-0 items-center gap-1 overflow-x-auto border-b nf-border bg-black/[0.02] px-2.5 dark:bg-white/[0.025]"
+            >
+              <button
+                type="button"
+                role="tab"
+                data-testid="center-tab-conversation"
+                aria-selected={activeCenterTab === "conversation"}
+                onClick={() => setActiveCenterTab("conversation")}
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
+                  activeCenterTab === "conversation"
+                    ? "bg-white text-neutral-900 shadow-sm dark:bg-neutral-700/90 dark:text-neutral-50"
+                    : "text-neutral-600 hover:bg-black/[0.04] hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-white/[0.06] dark:hover:text-neutral-100"
+                }`}
+              >
+                <span>{t("reader.tabConversation")}</span>
+              </button>
+
+              {openFiles.map((tab) => {
+                const isSelected = activeCenterTab === tab.path;
+                const fileCommentCount = draftCountByFilePath[tab.path] ?? 0;
+                return (
+                  <div
+                    key={tab.path}
+                    className={`group inline-flex max-w-[200px] shrink-0 items-center rounded-md text-[11.5px] font-medium transition-colors ${
+                      isSelected
+                        ? "bg-white text-neutral-900 shadow-sm dark:bg-neutral-700/90 dark:text-neutral-50"
+                        : "text-neutral-600 hover:bg-black/[0.04] hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-white/[0.06] dark:hover:text-neutral-100"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      data-testid={`center-tab-file-${tab.fileName}`}
+                      aria-selected={isSelected}
+                      title={tab.displayPath}
+                      onClick={() => setActiveCenterTab(tab.path)}
+                      className="flex min-w-0 items-center gap-1.5 py-1 pl-2.5 pr-1 text-left"
+                    >
+                      <span className="truncate font-mono text-[11px]">
+                        {tab.fileName}
+                      </span>
+                      {fileCommentCount > 0 && (
+                        <span className="shrink-0 rounded-full bg-amber-500/20 px-1.5 py-0.2 text-[9.5px] font-semibold text-amber-800 dark:text-amber-300">
+                          {fileCommentCount}
+                        </span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid={`close-tab-file-${tab.fileName}`}
+                      aria-label={`${t("common.close")} ${tab.fileName}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleCloseFileTab(tab.path);
+                      }}
+                      className="mr-1 rounded px-1 py-0.5 text-[10px] text-neutral-400 hover:bg-black/[0.07] hover:text-neutral-800 dark:hover:bg-white/[0.1] dark:hover:text-neutral-100"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          <div
+            className={
+              activeCenterTab === "conversation"
+                ? "flex min-h-0 flex-1 flex-col overflow-hidden"
+                : "hidden"
+            }
+          >
+            <MarkdownReader
+              session={selectedSession}
+              turns={turns}
+              totalTurns={totalTurns || turns.length}
+              hasEarlierTurns={hasEarlierTurns}
+              hasLaterTurns={hasLaterTurns}
+              isLoadingTurnWindow={isLoadingTurnWindow}
+              loadedStepsByTurn={loadedStepsByTurn}
+              annotations={annotations}
+              bookmarks={bookmarks}
+              activeTurnId={activeTurnId}
+              activeAnnotationId={activeAnnotationId}
+              activeBookmarkId={activeBookmarkId}
+              autoExpandOnScroll={Boolean(preferences.auto_expand_on_scroll)}
+              scrollRequestNonce={scrollRequestNonce}
+              isLoading={isLoadingDetail}
+              onCreateAnnotation={handleCreateAnnotationStable}
+              onCreateBookmark={handleCreateBookmark}
+              onSelectAnnotation={handleSelectAnnotation}
+              onSelectBookmark={handleSelectBookmark}
+              onActiveTurnChange={handleActiveTurnChange}
+              onOpenBranchModal={handleOpenBranch}
+              onLoadEarlierTurns={handleLoadEarlierTurns}
+              onLoadNewerTurns={handleLoadNewerTurns}
+              onJumpToLatest={handleJumpToLatest}
+              onLoadTurnSteps={handleLoadTurnSteps}
+              onOpenExternalUrl={(url) => void handleOpenExternalUrl(url)}
+              onOpenLocalFile={(path, lineStart, lineEnd) =>
+                void handleOpenLocalFile(path, lineStart, lineEnd)
+              }
+              onPopoverOpenChange={setCommentPopoverOpen}
+              scrollContainerRef={scrollContainerRef}
+            />
+          </div>
+
+          {activeFileTab && (
+            <FileViewer
+              file={fileContentsByPath[activeFileTab.path] ?? null}
+              isLoading={
+                loadingFilePath === activeFileTab.path &&
+                !fileContentsByPath[activeFileTab.path]
+              }
+              error={fileErrorByPath[activeFileTab.path] ?? null}
+              targetLineStart={activeFileTab.lineStart}
+              targetLineEnd={activeFileTab.lineEnd}
+              scrollRequestNonce={scrollRequestNonce}
+              annotations={activeFileAnnotations}
+              bookmarks={activeFileBookmarks}
+              annotationNumberById={fileDraftNumberById}
+              activeAnnotationId={activeAnnotationId}
+              activeBookmarkId={activeBookmarkId}
+              onCreateAnnotation={handleCreateAnnotationStable}
+              onCreateBookmark={handleCreateBookmark}
+              onSelectAnnotation={handleSelectAnnotation}
+              onSelectBookmark={handleSelectBookmark}
+              onOpenExternalUrl={(url) => void handleOpenExternalUrl(url)}
+              onOpenLocalFile={(path, lineStart, lineEnd) =>
+                void handleOpenLocalFile(path, lineStart, lineEnd)
+              }
+              onReload={() =>
+                void handleOpenLocalFile(
+                  activeFileTab.path,
+                  activeFileTab.lineStart,
+                  activeFileTab.lineEnd,
+                  true,
+                )
+              }
+              onRevealInFinder={() => void handleRevealFileInFinder(activeFileTab.path)}
+              onPopoverOpenChange={setCommentPopoverOpen}
+            />
+          )}
+        </div>
 
         {/* Right column: Draft Comments Sidebar */}
         <DraftCommentsSidebar
@@ -2357,6 +2714,7 @@ export function App({
           onToggleDraftSelected={handleToggleDraftSelected}
           onToggleAllDraftsSelected={handleToggleAllDraftsSelected}
           activeTurnIndex={activeTurnIndex}
+          activeFileName={activeFileTab?.fileName ?? null}
           totalDraftCount={draftAnnotations.length}
           totalSentCount={sentCount}
           turnIndexById={turnIndexById}

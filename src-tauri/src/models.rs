@@ -81,6 +81,35 @@ pub enum AssistantBlock {
     ToolCall { tool_call: ToolCallSummary },
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FileChangeKind {
+    Created,
+    Modified,
+    Deleted,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModifiedFileSummary {
+    pub path: String,
+    pub display_path: String,
+    pub added_lines: usize,
+    pub removed_lines: usize,
+    pub kind: FileChangeKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LocalFileContent {
+    pub path: String,
+    pub display_path: String,
+    pub file_name: String,
+    pub language: String,
+    pub is_markdown: bool,
+    pub content: String,
+    pub line_count: usize,
+    pub git_diff: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Turn {
     pub id: String,
@@ -93,6 +122,8 @@ pub struct Turn {
     pub headings: Vec<String>,
     pub thinking: Option<String>,
     pub tool_calls: Vec<ToolCallSummary>,
+    #[serde(default)]
+    pub modified_files: Vec<ModifiedFileSummary>,
     pub timestamp: String,
     pub last_context_tokens: Option<u64>,
     pub last_cache_read_tokens: Option<u64>,

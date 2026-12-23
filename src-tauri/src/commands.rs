@@ -16,10 +16,10 @@ use crate::macos::{
 };
 use crate::models::{
     Annotation, AssistantBlock, Bookmark, BranchEdge, BranchKind, BranchLaunchResult, BranchRequest,
-    DispatchResult, DispatchStatus, FrontmostApp, GitCommitInfo, HarnessKind, OverlayContext,
-    PendingLink, ReturnBranchResult, SessionDetail, SessionPage, SessionSummary, SessionWindow,
-    Turn, TurnOutlineItem, TurnStepsPayload, UserPreferences, WorktreeBase, WorktreeStatus,
-    WorktreeView,
+    DispatchResult, DispatchStatus, FrontmostApp, GitCommitInfo, HarnessKind, LocalFileContent,
+    OverlayContext, PendingLink, ReturnBranchResult, SessionDetail, SessionPage, SessionSummary,
+    SessionWindow, Turn, TurnOutlineItem, TurnStepsPayload, UserPreferences, WorktreeBase,
+    WorktreeStatus, WorktreeView,
 };
 use crate::store::Store;
 use crate::updater::{self, StagedUpdate, UpdateCheckResult, UpdateDownloadResult};
@@ -1478,6 +1478,186 @@ pub async fn read_local_image(path: String) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || read_local_image_sync(&path))
         .await
         .map_err(|e| format!("read_local_image task failed: {e}"))?
+}
+
+const MAX_LOCAL_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+fn percent_decode_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn detect_language_from_path(path: &Path) -> (&'static str, bool) {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("md" | "markdown" | "mdx") => ("markdown", true),
+        Some("ts") => ("typescript", false),
+        Some("tsx") => ("tsx", false),
+        Some("js" | "mjs" | "cjs") => ("javascript", false),
+        Some("jsx") => ("jsx", false),
+        Some("rs") => ("rust", false),
+        Some("py") => ("python", false),
+        Some("go") => ("go", false),
+        Some("json" | "jsonc") => ("json", false),
+        Some("yaml" | "yml") => ("yaml", false),
+        Some("toml") => ("toml", false),
+        Some("css" | "scss" | "less") => ("css", false),
+        Some("html" | "htm" | "xml" | "svg") => ("xml", false),
+        Some("sh" | "bash" | "zsh") => ("bash", false),
+        Some("sql") => ("sql", false),
+        Some("java") => ("java", false),
+        Some("kt" | "kts") => ("kotlin", false),
+        Some("swift") => ("swift", false),
+        Some("c" | "h") => ("c", false),
+        Some("cc" | "cpp" | "cxx" | "hpp") => ("cpp", false),
+        Some("rb") => ("ruby", false),
+        Some("php") => ("php", false),
+        _ => ("plaintext", false),
+    }
+}
+
+pub(crate) fn read_local_file_sync(
+    raw_path: &str,
+    workspace_root: Option<&str>,
+) -> Result<LocalFileContent, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("File path is empty.".to_string());
+    }
+    // Strip optional `#L10-L20` fragment and `file://` scheme
+    let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
+    let without_scheme = without_fragment
+        .strip_prefix("file://")
+        .unwrap_or(without_fragment);
+    let decoded = percent_decode_path(without_scheme);
+
+    let candidate = PathBuf::from(&decoded);
+    let resolved = if candidate.is_absolute() {
+        candidate
+    } else if let Some(root) = workspace_root.filter(|r| !r.trim().is_empty()) {
+        Path::new(root).join(&candidate)
+    } else {
+        candidate
+    };
+
+    let meta = std::fs::metadata(&resolved)
+        .map_err(|_| format!("File not found: {}", resolved.display()))?;
+    if !meta.is_file() {
+        return Err(format!("Path is not a file: {}", resolved.display()));
+    }
+    if meta.len() > MAX_LOCAL_FILE_BYTES {
+        return Err("File exceeds 2 MiB preview limit.".to_string());
+    }
+
+    let bytes = std::fs::read(&resolved).map_err(|e| format!("Failed to read file: {e}"))?;
+    if bytes.iter().take(8192).any(|&b| b == 0) {
+        return Err("Binary files cannot be previewed in text editor.".to_string());
+    }
+    let content = String::from_utf8_lossy(&bytes).into_owned();
+    let line_count = if content.is_empty() {
+        0
+    } else {
+        content.lines().count()
+    };
+
+    let canonical_str = std::fs::canonicalize(&resolved)
+        .unwrap_or(resolved.clone())
+        .to_string_lossy()
+        .into_owned();
+    let cwd_str = workspace_root.unwrap_or("");
+    let display_path = crate::adapters::make_display_path(&canonical_str, cwd_str);
+    let file_name = resolved
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&display_path)
+        .to_string();
+    let (language, is_markdown) = detect_language_from_path(&resolved);
+
+    // Best-effort git diff against HEAD for quick inline review
+    let git_diff = resolved.parent().and_then(|parent| {
+        let repo_root = git::detect_repo_root(parent)?;
+        let out = std::process::Command::new("git")
+            .args(["-C", &repo_root.to_string_lossy(), "diff", "HEAD", "--"])
+            .arg(&resolved)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        if text.trim().is_empty() || text.len() > 512 * 1024 {
+            None
+        } else {
+            Some(text)
+        }
+    });
+
+    Ok(LocalFileContent {
+        path: canonical_str,
+        display_path,
+        file_name,
+        language: language.to_string(),
+        is_markdown,
+        content,
+        line_count,
+        git_diff,
+    })
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub async fn read_local_file_cmd(
+    path: String,
+    workspace_root: Option<String>,
+) -> Result<LocalFileContent, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        read_local_file_sync(&path, workspace_root.as_deref())
+    })
+    .await
+    .map_err(|e| format!("read_local_file task failed: {e}"))?
+}
+
+pub(crate) fn validate_external_http_url(url: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    let lc = trimmed.to_ascii_lowercase();
+    if !(lc.starts_with("http://") || lc.starts_with("https://")) {
+        return Err("Only http:// and https:// URLs can be opened in external browser.".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("Invalid control character in URL.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn open_external_url_cmd(url: String) -> Result<(), String> {
+    let safe_url = validate_external_http_url(&url)?;
+    let status = std::process::Command::new("open")
+        .arg(&safe_url)
+        .status()
+        .map_err(|e| format!("Failed to open browser: {e}"))?;
+    if !status.success() {
+        return Err(format!("open exited with status {status}"));
+    }
+    Ok(())
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -3935,5 +4115,37 @@ mod tests {
             assert!(st.pastes.is_empty());
             assert!(st.ghostty_spawns.is_empty());
         }
+    }
+
+    #[test]
+    fn reads_local_markdown_and_code_files_and_validates_external_urls() {
+        let dir = tempdir().unwrap();
+        let md_path = dir.path().join("notes.md");
+        fs::write(&md_path, "# Title\n\nBody line\n").unwrap();
+        let rs_path = dir.path().join("main.rs");
+        fs::write(&rs_path, "fn main() {\n    println!(\"hi\");\n}\n").unwrap();
+        let bin_path = dir.path().join("blob.bin");
+        fs::write(&bin_path, b"\x00\x01\x02binary").unwrap();
+
+        let md_uri = format!("file://{}#L1-L3", md_path.to_string_lossy());
+        let md = read_local_file_sync(&md_uri, Some(&dir.path().to_string_lossy())).unwrap();
+        assert!(md.is_markdown);
+        assert_eq!(md.language, "markdown");
+        assert_eq!(md.file_name, "notes.md");
+        assert_eq!(md.line_count, 3);
+
+        let rs = read_local_file_sync("main.rs", Some(&dir.path().to_string_lossy())).unwrap();
+        assert!(!rs.is_markdown);
+        assert_eq!(rs.language, "rust");
+        assert_eq!(rs.line_count, 3);
+
+        assert!(read_local_file_sync(&bin_path.to_string_lossy(), None).is_err());
+
+        assert_eq!(
+            validate_external_http_url("https://github.com/wenzhang1/notefork").unwrap(),
+            "https://github.com/wenzhang1/notefork"
+        );
+        assert!(validate_external_http_url("javascript:alert(1)").is_err());
+        assert!(validate_external_http_url("file:///etc/passwd").is_err());
     }
 }

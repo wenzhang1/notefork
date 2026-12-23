@@ -28,6 +28,27 @@ export type AssistantBlock =
   | { kind: "thinking"; text: string }
   | { kind: "tool_call"; tool_call: ToolCallSummary };
 
+export type FileChangeKind = "created" | "modified" | "deleted";
+
+export interface ModifiedFileSummary {
+  path: string;
+  display_path: string;
+  added_lines: number;
+  removed_lines: number;
+  kind: FileChangeKind;
+}
+
+export interface LocalFileContent {
+  path: string;
+  display_path: string;
+  file_name: string;
+  language: string;
+  is_markdown: boolean;
+  content: string;
+  line_count: number;
+  git_diff: string | null;
+}
+
 export interface Turn {
   id: string;
   index: number;
@@ -38,6 +59,7 @@ export interface Turn {
   headings: string[];
   thinking: string | null;
   tool_calls: ToolCallSummary[];
+  modified_files?: ModifiedFileSummary[];
   timestamp: string;
   last_context_tokens: number | null;
   last_cache_read_tokens: number | null;
