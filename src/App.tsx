@@ -1344,7 +1344,8 @@ export function App({
           );
         } else if (result.message) {
           const isClipboardFailure =
-            session.harness === "antigravity" && !result.copied_identifier;
+            (session.harness === "antigravity" || session.harness === "cursor") &&
+            !result.copied_identifier;
           showToast(result.message, isClipboardFailure ? "error" : "info");
         }
       } catch (err) {

@@ -14,6 +14,7 @@ pub enum HarnessKind {
     Claude,
     Codex,
     Antigravity,
+    Cursor,
 }
 
 impl HarnessKind {
@@ -22,6 +23,7 @@ impl HarnessKind {
             HarnessKind::Claude => "claude",
             HarnessKind::Codex => "codex",
             HarnessKind::Antigravity => "antigravity",
+            HarnessKind::Cursor => "cursor",
         }
     }
 }
@@ -40,6 +42,7 @@ impl FromStr for HarnessKind {
             "claude" => Ok(HarnessKind::Claude),
             "codex" => Ok(HarnessKind::Codex),
             "antigravity" => Ok(HarnessKind::Antigravity),
+            "cursor" => Ok(HarnessKind::Cursor),
             other => Err(format!("unknown harness kind: {other}")),
         }
     }

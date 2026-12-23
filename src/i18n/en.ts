@@ -5,6 +5,7 @@ export const en = {
   "topBar.filter.claude": "Claude",
   "topBar.filter.codex": "Codex",
   "topBar.filter.antigravity": "AGY",
+  "topBar.filter.cursor": "Cursor",
   "topBar.sessionPlaceholder": "Select a session...",
   "topBar.searchSessions": "Search sessions...",
   "topBar.noSessions": "No sessions found",
@@ -122,6 +123,7 @@ export const en = {
   "branchModal.cacheWarning":
     "Pruning middle turns cleans context, but prompt cache after the pruned turn will recalculate.",
   "branchModal.handoffTurnsTitle": "Include turns in Antigravity handoff",
+  "branchModal.handoffTurnsTitleCursor": "Include turns in Cursor handoff",
   "branchModal.handoffBudgetWarning":
     "Selected handoff exceeds recommended character budget ({chars} chars). Consider unchecking earlier turns.",
   "branchModal.latestForkHint":

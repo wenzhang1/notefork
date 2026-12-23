@@ -40,6 +40,8 @@ export function BranchModal({
 }: BranchModalProps) {
   const { lang, t } = useI18n();
   const isAntigravity = session.harness === "antigravity";
+  const isCursor = session.harness === "cursor";
+  const isHandoffHarness = isAntigravity || isCursor;
 
   const [label, setLabel] = useState("");
   const [notes, setNotes] = useState("");
@@ -50,7 +52,7 @@ export function BranchModal({
   const [commits, setCommits] = useState<GitCommitInfo[]>([]);
   const [selectedCommitSha, setSelectedCommitSha] = useState("");
   const [isGitRepo, setIsGitRepo] = useState<boolean>(
-    () => !isAntigravity && Boolean(sessionDetail?.is_git_repo),
+    () => !isHandoffHarness && Boolean(sessionDetail?.is_git_repo),
   );
   const [includeDrafts, setIncludeDrafts] = useState(false);
   const [openingPrompt, setOpeningPrompt] = useState("");
@@ -91,7 +93,7 @@ export function BranchModal({
 
   // Check git repo status & load commits via listGitCommits for Claude Code / Codex
   useEffect(() => {
-    if (isAntigravity) {
+    if (isHandoffHarness) {
       setIsGitRepo(false);
       setCommits([]);
       setSelectedCommitSha("");
@@ -129,7 +131,7 @@ export function BranchModal({
     return () => {
       cancelled = true;
     };
-  }, [isAntigravity, session.cwd, sessionDetail?.is_git_repo]);
+  }, [isHandoffHarness, session.cwd, sessionDetail?.is_git_repo]);
 
   // Esc closes modal without hiding overlay
   useEffect(() => {
@@ -150,7 +152,7 @@ export function BranchModal({
   }, [isLaunching, onClose]);
 
   const toggleTurn = (turn: Turn) => {
-    if (!isAntigravity && (turn.is_before_compaction || turn.id === targetTurn.id)) {
+    if (!isHandoffHarness && (turn.is_before_compaction || turn.id === targetTurn.id)) {
       return;
     }
     setExcludedIds((prev) => {
@@ -165,7 +167,7 @@ export function BranchModal({
   };
 
   const hasMiddlePruned = useMemo(() => {
-    if (isAntigravity) {
+    if (isHandoffHarness) {
       return false;
     }
     return candidateTurns.some(
@@ -174,10 +176,10 @@ export function BranchModal({
         turn.id !== targetTurn.id &&
         excludedIds.has(turn.id),
     );
-  }, [isAntigravity, candidateTurns, targetTurn.id, excludedIds]);
+  }, [isHandoffHarness, candidateTurns, targetTurn.id, excludedIds]);
 
   const handoffCharCount = useMemo(() => {
-    if (!isAntigravity || isLatestTurn) {
+    if (!isHandoffHarness || isLatestTurn) {
       return 0;
     }
     return candidateTurns
@@ -186,10 +188,10 @@ export function BranchModal({
         (sum, turn) => sum + turn.user_text.length + turn.assistant_markdown.length,
         0,
       );
-  }, [isAntigravity, isLatestTurn, candidateTurns, excludedIds]);
+  }, [isHandoffHarness, isLatestTurn, candidateTurns, excludedIds]);
 
-  const worktreeDisabled = isAntigravity || !isGitRepo;
-  const worktreeTooltip = isAntigravity
+  const worktreeDisabled = isHandoffHarness || !isGitRepo;
+  const worktreeTooltip = isHandoffHarness
     ? t("branchModal.worktreeDisabledAntigravity")
     : !isGitRepo
       ? t("branchModal.worktreeNotGitRepo")
@@ -234,7 +236,7 @@ export function BranchModal({
       .filter((part) => part.length > 0)
       .join("\n\n");
 
-    const excludedTurnIds = isAntigravity
+    const excludedTurnIds = isHandoffHarness
       ? []
       : candidateTurns
           .filter(
@@ -245,7 +247,7 @@ export function BranchModal({
           )
           .map((turn) => turn.id);
 
-    const selectedTurnIds = isAntigravity
+    const selectedTurnIds = isHandoffHarness
       ? candidateTurns
           .filter((turn) => !excludedIds.has(turn.id))
           .map((turn) => turn.id)
@@ -374,9 +376,11 @@ export function BranchModal({
                   className="flex w-full items-center justify-between px-3 py-2 text-left text-[11.5px] font-semibold text-neutral-700 transition-colors hover:bg-black/[0.03] dark:text-neutral-200 dark:hover:bg-white/[0.04]"
                 >
                   <span>
-                    {isAntigravity
-                      ? t("branchModal.handoffTurnsTitle")
-                      : t("branchModal.pruningTitle", { index: targetTurn.index })}
+                    {isCursor
+                      ? t("branchModal.handoffTurnsTitleCursor")
+                      : isAntigravity
+                        ? t("branchModal.handoffTurnsTitle")
+                        : t("branchModal.pruningTitle", { index: targetTurn.index })}
                   </span>
                   <span className="text-[10px] text-neutral-400">
                     {pruningOpen ? "▾" : "▸"}
@@ -388,10 +392,10 @@ export function BranchModal({
                     <div className="nf-scroll max-h-40 space-y-1 overflow-y-auto pr-1">
                       {candidateTurns.map((turn) => {
                         const isLockedPreCompaction =
-                          !isAntigravity && turn.is_before_compaction === true;
+                          !isHandoffHarness && turn.is_before_compaction === true;
                         const isTarget = turn.id === targetTurn.id;
                         const disabled =
-                          !isAntigravity && (isLockedPreCompaction || isTarget);
+                          !isHandoffHarness && (isLockedPreCompaction || isTarget);
                         const checked = disabled || !excludedIds.has(turn.id);
                         const preview =
                           turn.user_text.trim().length > 72
@@ -432,7 +436,7 @@ export function BranchModal({
                                 {t("branchModal.lockedBadge")}
                               </span>
                             )}
-                            {!isAntigravity && isTarget && !isLockedPreCompaction && (
+                            {!isHandoffHarness && isTarget && !isLockedPreCompaction && (
                               <span className="shrink-0 rounded bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-medium text-blue-700 dark:text-blue-300">
                                 {t("branchModal.targetTurnBadge")}
                               </span>
@@ -451,7 +455,7 @@ export function BranchModal({
                       </div>
                     )}
 
-                    {isAntigravity && handoffCharCount > HANDOFF_CHAR_BUDGET && (
+                    {isHandoffHarness && handoffCharCount > HANDOFF_CHAR_BUDGET && (
                       <div
                         role="alert"
                         className="mt-2 rounded-lg border border-amber-400/50 bg-amber-500/10 px-2.5 py-2 text-[11px] leading-relaxed text-amber-900 dark:text-amber-200"

@@ -70,6 +70,8 @@ export function harnessShortLabel(harness: HarnessKind): string {
       return "Codex";
     case "antigravity":
       return "AGY";
+    case "cursor":
+      return "Cursor";
   }
 }
 
@@ -81,6 +83,8 @@ export function harnessDotClass(harness: HarnessKind): string {
       return "bg-emerald-500";
     case "antigravity":
       return "bg-blue-500";
+    case "cursor":
+      return "bg-violet-500";
   }
 }
 
