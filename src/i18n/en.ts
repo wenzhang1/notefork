@@ -43,6 +43,11 @@ export const en = {
   // Markdown Reader
   "reader.empty": "Select a session from the top bar to begin reviewing.",
   "reader.loading": "Loading session...",
+  "reader.loadEarlier": "Load earlier turns (+{count})",
+  "reader.loadNewer": "Load newer turns (+{count})",
+  "reader.loadingTurns": "Loading turns...",
+  "reader.loadingSteps": "Loading steps...",
+  "reader.windowStatus": "Showing turns #{start}–#{end} of {total}",
   "reader.turnHeader": "Turn #{index}",
   "reader.userLabel": "You",
   "reader.assistantLabel": "Assistant",

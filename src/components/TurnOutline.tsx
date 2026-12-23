@@ -5,13 +5,13 @@ import {
   formatTokens,
   summarizeTurnPrompt,
 } from "../lib/formatters";
-import type { Turn } from "../types/domain";
+import type { TurnOutlineItem } from "../types/domain";
 
 export interface TurnOutlineProps {
-  turns: Turn[];
+  turns: TurnOutlineItem[];
   activeTurnId: string | null;
   commentCountsByTurn: Record<string, number>;
-  onSelectTurn: (turn: Turn) => void;
+  onSelectTurn: (turn: TurnOutlineItem) => void;
 }
 
 export const TurnOutline = memo(function TurnOutline({

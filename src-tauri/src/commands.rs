@@ -9,22 +9,332 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 use uuid::Uuid;
 
-use crate::adapters::{antigravity, claude, codex};
+use crate::adapters::{antigravity, claude, codex, truncate_chars};
 use crate::git;
 use crate::macos::{
     self, DispatchRequest, PlatformDriver, ANTIGRAVITY_BUNDLE_ID, GHOSTTY_BUNDLE_ID,
 };
 use crate::models::{
-    Annotation, BranchEdge, BranchKind, BranchLaunchResult, BranchRequest, DispatchResult,
-    DispatchStatus, FrontmostApp, GitCommitInfo, HarnessKind, OverlayContext, PendingLink,
-    ReturnBranchResult, SessionDetail, SessionPage, SessionSummary, UserPreferences, WorktreeBase,
-    WorktreeStatus, WorktreeView,
+    Annotation, AssistantBlock, BranchEdge, BranchKind, BranchLaunchResult, BranchRequest,
+    DispatchResult, DispatchStatus, FrontmostApp, GitCommitInfo, HarnessKind, OverlayContext,
+    PendingLink, ReturnBranchResult, SessionDetail, SessionPage, SessionSummary, SessionWindow,
+    Turn, TurnOutlineItem, TurnStepsPayload, UserPreferences, WorktreeBase, WorktreeStatus,
+    WorktreeView,
 };
 use crate::store::Store;
 use crate::watcher::{SessionIndexer, WatchRoots};
 
 pub const DEFAULT_HANDOFF_CHAR_BUDGET: usize = 12_000;
 pub const RECENT_COMMITS_LIMIT: usize = 20;
+const DETAIL_CACHE_CAPACITY: usize = 12;
+const OUTLINE_PREVIEW_MAX_CHARS: usize = 160;
+
+#[derive(Debug, Clone)]
+pub struct CachedSessionEntry {
+    pub harness: HarnessKind,
+    pub file_len: u64,
+    pub mtime: Option<SystemTime>,
+    pub summary: SessionSummary,
+    pub turns: Vec<Turn>,
+    pub codex_indexed: Option<codex::CodexIndexedSession>,
+    pub loaded_steps: HashMap<String, TurnStepsPayload>,
+    pub last_used_seq: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct SessionDetailCache {
+    pub entries: HashMap<PathBuf, CachedSessionEntry>,
+    pub git_roots: HashMap<String, Option<String>>,
+    pub seq: u64,
+}
+
+impl SessionDetailCache {
+    pub fn load_or_refresh(
+        &mut self,
+        harness: HarnessKind,
+        path: &Path,
+    ) -> Result<&mut CachedSessionEntry, String> {
+        let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+        let file_len = meta.len();
+        let mtime = meta.modified().ok();
+        let key = path.to_path_buf();
+
+        let exact_hit = self
+            .entries
+            .get(&key)
+            .is_some_and(|e| e.harness == harness && e.file_len == file_len && e.mtime == mtime);
+
+        if exact_hit {
+            self.seq += 1;
+            let seq = self.seq;
+            let entry = self.entries.get_mut(&key).expect("checked exact_hit");
+            entry.last_used_seq = seq;
+            return Ok(entry);
+        }
+
+        // Fast incremental tail append for Codex rollouts when the file only grew.
+        if harness == HarnessKind::Codex {
+            let prev_indexed = self
+                .entries
+                .get(&key)
+                .filter(|e| e.harness == HarnessKind::Codex)
+                .and_then(|e| e.codex_indexed.as_ref())
+                .filter(|idx| file_len >= idx.parsed_offset)
+                .cloned();
+
+            let indexed = codex::parse_codex_indexed_incremental(path, prev_indexed.as_ref())
+                .map_err(|e| e.to_string())?;
+            let summary = indexed.summary.clone();
+            let turns = indexed.turns.clone();
+            let mut loaded_steps = self
+                .entries
+                .get(&key)
+                .map(|e| e.loaded_steps.clone())
+                .unwrap_or_default();
+            // Invalidate the last turn's cached lazy steps since new records may have appended to it.
+            if let Some(last_turn) = turns.last() {
+                loaded_steps.remove(&last_turn.id);
+            }
+            return Ok(self.insert_entry(
+                key,
+                CachedSessionEntry {
+                    harness,
+                    file_len,
+                    mtime,
+                    summary,
+                    turns,
+                    codex_indexed: Some(indexed),
+                    loaded_steps,
+                    last_used_seq: 0,
+                },
+            ));
+        }
+
+        let (summary, turns) = match harness {
+            HarnessKind::Claude => claude::parse_claude_session(path),
+            HarnessKind::Antigravity => antigravity::parse_antigravity_session(path),
+            HarnessKind::Codex => unreachable!(),
+        }
+        .map_err(|e| e.to_string())?;
+
+        Ok(self.insert_entry(
+            key,
+            CachedSessionEntry {
+                harness,
+                file_len,
+                mtime,
+                summary,
+                turns,
+                codex_indexed: None,
+                loaded_steps: HashMap::new(),
+                last_used_seq: 0,
+            },
+        ))
+    }
+
+    fn insert_entry(
+        &mut self,
+        key: PathBuf,
+        mut entry: CachedSessionEntry,
+    ) -> &mut CachedSessionEntry {
+        if !self.entries.contains_key(&key) && self.entries.len() >= DETAIL_CACHE_CAPACITY {
+            if let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_used_seq)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&evict_key);
+            }
+        }
+        self.seq += 1;
+        entry.last_used_seq = self.seq;
+        self.entries.insert(key.clone(), entry);
+        self.entries.get_mut(&key).expect("just inserted")
+    }
+
+    pub fn cached_git_root(&mut self, cwd: &str) -> Option<String> {
+        if cwd.is_empty() {
+            return None;
+        }
+        if let Some(cached) = self.git_roots.get(cwd) {
+            return cached.clone();
+        }
+        let detected = git::detect_repo_root(Path::new(cwd))
+            .map(|p| p.to_string_lossy().into_owned());
+        self.git_roots.insert(cwd.to_string(), detected.clone());
+        detected
+    }
+}
+
+pub(crate) fn strip_turn_steps_for_window(turn: &Turn) -> Turn {
+    let thinking_count = turn
+        .thinking_count
+        .max(usize::from(turn.thinking.is_some()));
+    let tool_call_count = turn.tool_call_count.max(turn.tool_calls.len());
+    let has_steps = thinking_count > 0 || tool_call_count > 0;
+    if !has_steps {
+        return turn.clone();
+    }
+
+    let text_blocks: Vec<AssistantBlock> = turn
+        .assistant_blocks
+        .iter()
+        .filter(|b| matches!(b, AssistantBlock::Text { .. }))
+        .cloned()
+        .collect();
+
+    Turn {
+        assistant_blocks: text_blocks,
+        thinking: None,
+        tool_calls: Vec::new(),
+        thinking_count,
+        tool_call_count,
+        steps_lazy: true,
+        ..turn.clone()
+    }
+}
+
+pub(crate) fn build_session_window(
+    cache: &mut SessionDetailCache,
+    store: &Store,
+    harness: HarnessKind,
+    path: &Path,
+    end_exclusive: Option<usize>,
+    limit: usize,
+    focus_turn_index: Option<usize>,
+) -> Result<SessionWindow, String> {
+    let (mut summary, total_turns, window_start, window_end, outline, turns) = {
+        let entry = cache.load_or_refresh(harness, path)?;
+        let total = entry.turns.len();
+        let eff_limit = limit.clamp(1, 200);
+
+        let (window_start, window_end) = if total == 0 {
+            (0, 0)
+        } else if let Some(focus_1based) = focus_turn_index {
+            let pos = entry
+                .turns
+                .iter()
+                .position(|t| t.index == focus_1based)
+                .unwrap_or_else(|| total.saturating_sub(1));
+            let half = eff_limit / 2;
+            let end = (pos + eff_limit - half).min(total);
+            let start = end.saturating_sub(eff_limit);
+            (start, end)
+        } else if let Some(end_req) = end_exclusive {
+            let end = end_req.min(total);
+            let start = end.saturating_sub(eff_limit);
+            (start, end)
+        } else {
+            let end = total;
+            let start = end.saturating_sub(eff_limit);
+            (start, end)
+        };
+
+        let outline: Vec<TurnOutlineItem> = entry
+            .turns
+            .iter()
+            .map(|t| TurnOutlineItem {
+                id: t.id.clone(),
+                index: t.index,
+                user_text: truncate_chars(&t.user_text, OUTLINE_PREVIEW_MAX_CHARS),
+                headings: t.headings.clone(),
+                timestamp: t.timestamp.clone(),
+                last_context_tokens: t.last_context_tokens,
+                last_cache_read_tokens: t.last_cache_read_tokens,
+                total_output_tokens: t.total_output_tokens,
+                is_before_compaction: t.is_before_compaction,
+                is_truncated: t.is_truncated,
+                native_anchor_id: t.native_anchor_id.clone(),
+                thinking_count: t.thinking_count.max(usize::from(t.thinking.is_some())),
+                tool_call_count: t.tool_call_count.max(t.tool_calls.len()),
+            })
+            .collect();
+
+        let turns: Vec<Turn> = entry.turns[window_start..window_end]
+            .iter()
+            .map(strip_turn_steps_for_window)
+            .collect();
+
+        (
+            entry.summary.clone(),
+            total,
+            window_start,
+            window_end,
+            outline,
+            turns,
+        )
+    };
+
+    enrich_summaries(store, std::slice::from_mut(&mut summary));
+    let git_repo_root = cache.cached_git_root(&summary.cwd);
+
+    Ok(SessionWindow {
+        summary,
+        total_turns,
+        window_start,
+        window_end,
+        has_earlier: window_start > 0,
+        has_later: window_end < total_turns,
+        outline,
+        turns,
+        is_git_repo: git_repo_root.is_some(),
+        git_repo_root,
+    })
+}
+
+pub(crate) fn load_turn_steps_cached(
+    cache: &mut SessionDetailCache,
+    harness: HarnessKind,
+    path: &Path,
+    turn_id: &str,
+) -> Result<TurnStepsPayload, String> {
+    let entry = cache.load_or_refresh(harness, path)?;
+    if let Some(cached) = entry.loaded_steps.get(turn_id) {
+        return Ok(cached.clone());
+    }
+
+    let Some(turn_pos) = entry.turns.iter().position(|t| t.id == turn_id) else {
+        return Ok(TurnStepsPayload {
+            turn_id: turn_id.to_string(),
+            thinkings: Vec::new(),
+            tool_calls: Vec::new(),
+        });
+    };
+
+    let payload = if let Some(indexed) = entry.codex_indexed.as_ref().filter(|i| i.steps_lazy) {
+        let (byte_start, byte_end) = indexed
+            .turn_byte_ranges
+            .get(turn_pos)
+            .copied()
+            .unwrap_or((0, 0));
+        codex::parse_codex_turn_steps(path, turn_id, byte_start, byte_end)
+            .map_err(|e| e.to_string())?
+    } else {
+        let turn = &entry.turns[turn_pos];
+        let mut thinkings: Vec<String> = turn
+            .assistant_blocks
+            .iter()
+            .filter_map(|b| match b {
+                AssistantBlock::Thinking { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        if thinkings.is_empty() {
+            if let Some(t) = turn.thinking.as_ref().filter(|s| !s.is_empty()) {
+                thinkings.push(t.clone());
+            }
+        }
+        TurnStepsPayload {
+            turn_id: turn_id.to_string(),
+            thinkings,
+            tool_calls: turn.tool_calls.clone(),
+        }
+    };
+
+    entry.loaded_steps.insert(turn_id.to_string(), payload.clone());
+    Ok(payload)
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct OverlayState {
@@ -41,6 +351,7 @@ pub struct AppState {
     pub overlay: Arc<Mutex<OverlayState>>,
     pub sessions_cache: Arc<Mutex<Vec<SessionSummary>>>,
     pub summary_by_path: Arc<Mutex<HashMap<PathBuf, (SystemTime, SessionSummary)>>>,
+    pub detail_cache: Arc<Mutex<SessionDetailCache>>,
     pub initial_scan_done: Arc<Mutex<bool>>,
 }
 
@@ -624,31 +935,79 @@ pub async fn get_session_detail(
     state: State<'_, AppState>,
 ) -> Result<SessionDetail, String> {
     let store = Arc::clone(&state.store);
+    let detail_cache = Arc::clone(&state.detail_cache);
     tauri::async_runtime::spawn_blocking(move || {
         let path = Path::new(&file_path);
-        let (mut summary, turns) = match harness {
-            HarnessKind::Claude => claude::parse_claude_session(path),
-            HarnessKind::Codex => codex::parse_codex_session(path),
-            HarnessKind::Antigravity => antigravity::parse_antigravity_session(path),
-        }
-        .map_err(|e| e.to_string())?;
+        let mut cache = detail_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mut summary, turns) = {
+            let entry = cache.load_or_refresh(harness, path)?;
+            (entry.summary.clone(), entry.turns.clone())
+        };
+        let git_repo_root = cache.cached_git_root(&summary.cwd);
+        drop(cache);
 
         enrich_summaries(&store, std::slice::from_mut(&mut summary));
-        let git_repo_root = if summary.cwd.is_empty() {
-            None
-        } else {
-            git::detect_repo_root(Path::new(&summary.cwd))
-        };
 
         Ok(SessionDetail {
             summary,
             turns,
             is_git_repo: git_repo_root.is_some(),
-            git_repo_root: git_repo_root.map(|p| p.to_string_lossy().into_owned()),
+            git_repo_root,
         })
     })
     .await
     .map_err(|e| format!("get_session_detail task failed: {e}"))?
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub async fn get_session_window(
+    harness: HarnessKind,
+    file_path: String,
+    end_exclusive: Option<usize>,
+    limit: usize,
+    focus_turn_index: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<SessionWindow, String> {
+    let store = Arc::clone(&state.store);
+    let detail_cache = Arc::clone(&state.detail_cache);
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = Path::new(&file_path);
+        let mut cache = detail_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        build_session_window(
+            &mut cache,
+            &store,
+            harness,
+            path,
+            end_exclusive,
+            limit,
+            focus_turn_index,
+        )
+    })
+    .await
+    .map_err(|e| format!("get_session_window task failed: {e}"))?
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub async fn get_turn_steps(
+    harness: HarnessKind,
+    file_path: String,
+    turn_id: String,
+    state: State<'_, AppState>,
+) -> Result<TurnStepsPayload, String> {
+    let detail_cache = Arc::clone(&state.detail_cache);
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = Path::new(&file_path);
+        let mut cache = detail_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        load_turn_steps_cached(&mut cache, harness, path, &turn_id)
+    })
+    .await
+    .map_err(|e| format!("get_turn_steps task failed: {e}"))?
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1837,5 +2196,271 @@ mod tests {
         assert_eq!(second[0].id, "s1");
         assert_eq!(second[0].branch_label.as_deref(), Some("cached-label"));
         assert_eq!(second[0].worktree_path.as_deref(), Some("/tmp/wt-1"));
+    }
+
+    #[test]
+    fn session_window_defaults_to_latest_turns_supports_earlier_focus_incremental_and_lazy_steps() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("state.db")).unwrap();
+        let rollout_path = dir.path().join("rollout-large.jsonl");
+
+        // Build a >1 MiB Codex rollout (25 turns) with large encrypted reasoning & tool outputs
+        // to trigger lazy_steps mode, byte-range seek step loading, and incremental tail append.
+        let mut content = String::new();
+        content.push_str(
+            &serde_json::to_string(&json!({
+                "timestamp": "2026-12-22T00:00:00Z",
+                "type": "session_meta",
+                "payload": { "id": "codex-big", "cwd": "/tmp/codex-big" }
+            }))
+            .unwrap(),
+        );
+        content.push('\n');
+
+        let huge_encrypted = "E".repeat(45_000);
+        let huge_output = "O".repeat(20_000);
+        for i in 1..=25usize {
+            let ts = format!("2026-12-22T00:{:02}:00Z", i);
+            for rec in [
+                json!({
+                    "timestamp": ts,
+                    "type": "turn_context",
+                    "payload": { "turn_id": format!("t-{i}"), "cwd": "/tmp/codex-big" }
+                }),
+                json!({
+                    "timestamp": ts,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{ "type": "input_text", "text": format!("User question #{i}") }]
+                    }
+                }),
+                json!({
+                    "timestamp": ts,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "reasoning",
+                        "summary": [{ "type": "summary_text", "text": format!("Thinking for turn {i}") }],
+                        "encrypted_content": huge_encrypted
+                    }
+                }),
+                json!({
+                    "timestamp": ts,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "custom_tool_call",
+                        "call_id": format!("call-{i}"),
+                        "name": "shell",
+                        "input": { "command": format!("echo turn-{i}") }
+                    }
+                }),
+                json!({
+                    "timestamp": ts,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "custom_tool_call_output",
+                        "call_id": format!("call-{i}"),
+                        "output": { "output": format!("ok-{i} {huge_output}"), "metadata": { "exit_code": 0 } }
+                    }
+                }),
+                json!({
+                    "timestamp": ts,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": format!("## Answer #{i}\n\nFinal reply for turn {i}.") }]
+                    }
+                }),
+                json!({
+                    "timestamp": ts,
+                    "type": "event_msg",
+                    "payload": { "type": "task_complete", "turn_id": format!("t-{i}") }
+                }),
+            ] {
+                content.push_str(&serde_json::to_string(&rec).unwrap());
+                content.push('\n');
+            }
+        }
+        assert!(content.len() as u64 > codex::LAZY_STEPS_THRESHOLD_BYTES);
+        fs::write(&rollout_path, &content).unwrap();
+
+        let mut cache = SessionDetailCache::default();
+
+        // 1. Default window returns latest 15 turns (#11..=#25) with full 25-turn outline & lazy steps
+        let latest = build_session_window(
+            &mut cache,
+            &store,
+            HarnessKind::Codex,
+            &rollout_path,
+            None,
+            15,
+            None,
+        )
+        .unwrap();
+        assert_eq!(latest.total_turns, 25);
+        assert_eq!(latest.outline.len(), 25);
+        assert_eq!(latest.window_start, 10);
+        assert_eq!(latest.window_end, 25);
+        assert!(latest.has_earlier);
+        assert!(!latest.has_later);
+        assert_eq!(latest.turns.len(), 15);
+        assert_eq!(latest.turns.first().unwrap().index, 11);
+        assert_eq!(latest.turns.last().unwrap().index, 25);
+        let turn25 = latest.turns.last().unwrap();
+        assert!(turn25.steps_lazy);
+        assert_eq!(turn25.thinking_count, 1);
+        assert_eq!(turn25.tool_call_count, 1);
+        assert!(turn25.tool_calls.is_empty());
+
+        // 2. Load earlier page (end_exclusive = 10 -> turns #1..=#10)
+        let earlier = build_session_window(
+            &mut cache,
+            &store,
+            HarnessKind::Codex,
+            &rollout_path,
+            Some(10),
+            15,
+            None,
+        )
+        .unwrap();
+        assert_eq!(earlier.window_start, 0);
+        assert_eq!(earlier.window_end, 10);
+        assert!(!earlier.has_earlier);
+        assert!(earlier.has_later);
+        assert_eq!(earlier.turns.first().unwrap().index, 1);
+        assert_eq!(earlier.turns.last().unwrap().index, 10);
+
+        // 3. Focus a historical turn (#3)
+        let focused = build_session_window(
+            &mut cache,
+            &store,
+            HarnessKind::Codex,
+            &rollout_path,
+            None,
+            15,
+            Some(3),
+        )
+        .unwrap();
+        assert!(focused.turns.iter().any(|t| t.index == 3));
+        assert!(focused.has_later);
+
+        // 4. Lazy step expansion seeks ONLY Turn #25's byte range and returns exact thinking + tool output
+        let steps = load_turn_steps_cached(&mut cache, HarnessKind::Codex, &rollout_path, "t-25")
+            .unwrap();
+        assert_eq!(steps.turn_id, "t-25");
+        assert_eq!(steps.thinkings, vec!["Thinking for turn 25"]);
+        assert_eq!(steps.tool_calls.len(), 1);
+        assert_eq!(steps.tool_calls[0].name, "shell");
+        assert!(steps.tool_calls[0]
+            .output_summary
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("ok-25"));
+
+        // 5. Append Turn #26 and confirm incremental tail refresh updates total_turns to 26
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&rollout_path)
+            .unwrap();
+        use std::io::Write as _;
+        for rec in [
+            json!({
+                "timestamp": "2026-12-22T00:26:00Z",
+                "type": "turn_context",
+                "payload": { "turn_id": "t-26", "cwd": "/tmp/codex-big" }
+            }),
+            json!({
+                "timestamp": "2026-12-22T00:26:01Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": "Appended question #26" }]
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-22T00:26:02Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": "Appended reply #26" }]
+                }
+            }),
+        ] {
+            writeln!(file, "{}", serde_json::to_string(&rec).unwrap()).unwrap();
+        }
+        drop(file);
+
+        let after_append = build_session_window(
+            &mut cache,
+            &store,
+            HarnessKind::Codex,
+            &rollout_path,
+            None,
+            15,
+            None,
+        )
+        .unwrap();
+        assert_eq!(after_append.total_turns, 26);
+        assert_eq!(after_append.turns.last().unwrap().id, "t-26");
+        assert_eq!(
+            after_append.turns.last().unwrap().assistant_markdown,
+            "Appended reply #26"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_real_codex_rollout_window_and_cache() {
+        let home = std::env::var("HOME").unwrap();
+        let path = PathBuf::from(&home).join(
+            ".codex/sessions/2026/12/15/rollout-2026-12-15T00-57-17-01a278eb-95d3-7ee2-af0a-805ac2ad95b1.jsonl",
+        );
+        if !path.exists() {
+            return;
+        }
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("bench.db")).unwrap();
+        let mut cache = SessionDetailCache::default();
+
+        let t0 = std::time::Instant::now();
+        let win1 = build_session_window(&mut cache, &store, HarnessKind::Codex, &path, None, 15, None).unwrap();
+        let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = std::time::Instant::now();
+        let win2 = build_session_window(&mut cache, &store, HarnessKind::Codex, &path, None, 15, None).unwrap();
+        let hot_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        let ipc_bytes = serde_json::to_vec(&win1).unwrap().len();
+        let last_with_steps = win1
+            .turns
+            .iter()
+            .rev()
+            .find(|t| t.tool_call_count > 0)
+            .map(|t| t.id.clone());
+        let step_ms = if let Some(tid) = last_with_steps {
+            let t2 = std::time::Instant::now();
+            let steps = load_turn_steps_cached(&mut cache, HarnessKind::Codex, &path, &tid).unwrap();
+            let ms = t2.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "BENCH lazy_steps turn={tid}: thinkings={} tool_calls={} elapsed={ms:.2}ms",
+                steps.thinkings.len(),
+                steps.tool_calls.len()
+            );
+            ms
+        } else {
+            0.0
+        };
+
+        println!(
+            "BENCH 274MB Codex: total_turns={} window_turns={} cold={cold_ms:.1}ms hot={hot_ms:.2}ms ipc_kb={:.1}KB lazy_step={step_ms:.2}ms",
+            win1.total_turns,
+            win1.turns.len(),
+            ipc_bytes as f64 / 1024.0
+        );
+        assert_eq!(win1.total_turns, win2.total_turns);
     }
 }

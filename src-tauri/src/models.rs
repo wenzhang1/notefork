@@ -95,6 +95,12 @@ pub struct Turn {
     pub is_before_compaction: bool,
     pub is_truncated: bool,
     pub native_anchor_id: String,
+    #[serde(default)]
+    pub thinking_count: usize,
+    #[serde(default)]
+    pub tool_call_count: usize,
+    #[serde(default)]
+    pub steps_lazy: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -308,6 +314,44 @@ pub struct SessionDetail {
     pub turns: Vec<Turn>,
     pub is_git_repo: bool,
     pub git_repo_root: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TurnOutlineItem {
+    pub id: String,
+    pub index: usize,
+    pub user_text: String,
+    pub headings: Vec<String>,
+    pub timestamp: String,
+    pub last_context_tokens: Option<u64>,
+    pub last_cache_read_tokens: Option<u64>,
+    pub total_output_tokens: Option<u64>,
+    pub is_before_compaction: bool,
+    pub is_truncated: bool,
+    pub native_anchor_id: String,
+    pub thinking_count: usize,
+    pub tool_call_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionWindow {
+    pub summary: SessionSummary,
+    pub total_turns: usize,
+    pub window_start: usize,
+    pub window_end: usize,
+    pub has_earlier: bool,
+    pub has_later: bool,
+    pub outline: Vec<TurnOutlineItem>,
+    pub turns: Vec<Turn>,
+    pub is_git_repo: bool,
+    pub git_repo_root: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TurnStepsPayload {
+    pub turn_id: String,
+    pub thinkings: Vec<String>,
+    pub tool_calls: Vec<ToolCallSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

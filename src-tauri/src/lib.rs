@@ -18,6 +18,7 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 use crate::commands::{
     ensure_initial_scan, parse_session_summary, upsert_session_cache_entry, AppState, OverlayState,
+    SessionDetailCache,
 };
 use crate::macos::{MacOsDriver, NOTEFORK_BUNDLE_ID};
 use crate::models::{FrontmostApp, HarnessKind, OverlayContext, SessionSummary};
@@ -214,6 +215,7 @@ pub fn run() {
 
     let sessions_cache = Arc::new(Mutex::new(Vec::new()));
     let summary_by_path = Arc::new(Mutex::new(HashMap::new()));
+    let detail_cache = Arc::new(Mutex::new(SessionDetailCache::default()));
     let initial_scan_done = Arc::new(Mutex::new(false));
     let app_state = AppState {
         store: Arc::new(store),
@@ -227,6 +229,7 @@ pub fn run() {
         })),
         sessions_cache: Arc::clone(&sessions_cache),
         summary_by_path,
+        detail_cache,
         initial_scan_done: Arc::clone(&initial_scan_done),
     };
 
@@ -338,6 +341,8 @@ pub fn run() {
             commands::list_sessions,
             commands::list_sessions_page,
             commands::get_session_detail,
+            commands::get_session_window,
+            commands::get_turn_steps,
             commands::list_annotations,
             commands::save_annotation,
             commands::delete_annotation,

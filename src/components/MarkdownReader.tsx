@@ -33,11 +33,17 @@ import type {
   SessionSummary,
   ToolCallSummary,
   Turn,
+  TurnStepsPayload,
 } from "../types/domain";
 
 export interface MarkdownReaderProps {
   session: SessionSummary | null;
   turns: Turn[];
+  totalTurns?: number;
+  hasEarlierTurns?: boolean;
+  hasLaterTurns?: boolean;
+  isLoadingTurnWindow?: boolean;
+  loadedStepsByTurn?: Record<string, TurnStepsPayload>;
   annotations: Annotation[];
   activeAnnotationId: string | null;
   scrollRequestNonce?: number;
@@ -45,6 +51,9 @@ export interface MarkdownReaderProps {
   onCreateAnnotation: (anchor: TextAnchor, body: string) => void;
   onSelectAnnotation: (annotationId: string) => void;
   onOpenBranchModal: (turn: Turn) => void;
+  onLoadEarlierTurns?: () => void;
+  onLoadNewerTurns?: () => void;
+  onLoadTurnSteps?: (turnId: string) => Promise<void>;
   onPopoverOpenChange?: (open: boolean) => void;
   scrollContainerRef?: RefObject<HTMLDivElement | null>;
 }
@@ -463,28 +472,60 @@ const HighlightableProseBlock = memo(function HighlightableProseBlock({
 interface CollapsedStepsPillProps {
   thinkings: string[];
   toolCalls: ToolCallSummary[];
+  lazyThinkingCount?: number;
+  lazyToolCallCount?: number;
+  isLazy?: boolean;
+  onRequestLoad?: () => Promise<void>;
 }
 
-function CollapsedStepsPill({ thinkings, toolCalls }: CollapsedStepsPillProps) {
+const CollapsedStepsPill = memo(function CollapsedStepsPill({
+  thinkings,
+  toolCalls,
+  lazyThinkingCount = 0,
+  lazyToolCallCount = 0,
+  isLazy = false,
+  onRequestLoad,
+}: CollapsedStepsPillProps) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
+  const [loadingSteps, setLoadingSteps] = useState(false);
+
+  const effectiveThinkingCount = Math.max(thinkings.length, lazyThinkingCount);
+  const effectiveToolCount = Math.max(toolCalls.length, lazyToolCallCount);
 
   const labelParts: string[] = [];
-  if (thinkings.length > 0) {
+  if (effectiveThinkingCount > 0) {
     labelParts.push(t("reader.thinking"));
   }
-  if (toolCalls.length === 1) {
+  if (effectiveToolCount === 1) {
     labelParts.push(t("reader.toolCallSingle"));
-  } else if (toolCalls.length > 1) {
-    labelParts.push(t("reader.toolCalls", { count: toolCalls.length }));
+  } else if (effectiveToolCount > 1) {
+    labelParts.push(t("reader.toolCalls", { count: effectiveToolCount }));
   }
+
+  const handleToggle = () => {
+    const nextExpanded = !expanded;
+    setExpanded(nextExpanded);
+    if (
+      nextExpanded &&
+      isLazy &&
+      thinkings.length === 0 &&
+      toolCalls.length === 0 &&
+      onRequestLoad
+    ) {
+      setLoadingSteps(true);
+      void onRequestLoad().finally(() => {
+        setLoadingSteps(false);
+      });
+    }
+  };
 
   return (
     <div data-nf-ignore-anchor="true" className="my-2.5">
       <button
         type="button"
         aria-expanded={expanded}
-        onClick={() => setExpanded((prev) => !prev)}
+        onClick={handleToggle}
         className="inline-flex items-center gap-1.5 rounded-full border nf-border bg-black/[0.03] px-2.5 py-1 text-[11.5px] font-medium text-neutral-600 transition-colors hover:bg-black/[0.06] dark:bg-white/[0.05] dark:text-neutral-300 dark:hover:bg-white/[0.09]"
       >
         <span aria-hidden="true" className="text-[10px]">
@@ -495,6 +536,11 @@ function CollapsedStepsPill({ thinkings, toolCalls }: CollapsedStepsPillProps) {
 
       {expanded && (
         <div className="mt-2 space-y-2 rounded-lg border nf-border bg-black/[0.02] p-2.5 text-xs dark:bg-white/[0.03]">
+          {loadingSteps && thinkings.length === 0 && toolCalls.length === 0 && (
+            <div className="py-1 text-[11.5px] text-neutral-500">
+              {t("reader.loadingSteps")}
+            </div>
+          )}
           {thinkings.map((thought, idx) => (
             <div key={`think-${idx}`} className="rounded-md bg-black/[0.03] p-2 dark:bg-white/[0.04]">
               <div className="mb-1 text-[10.5px] font-semibold uppercase tracking-wide text-neutral-500">
@@ -505,9 +551,9 @@ function CollapsedStepsPill({ thinkings, toolCalls }: CollapsedStepsPillProps) {
               </p>
             </div>
           ))}
-          {toolCalls.map((tc) => (
+          {toolCalls.map((tc, idx) => (
             <div
-              key={tc.id}
+              key={tc.id || `tc-${idx}`}
               className="rounded-md border nf-border bg-white/75 p-2 dark:bg-neutral-900/60"
             >
               <div className="flex items-center gap-2">
@@ -546,11 +592,209 @@ function CollapsedStepsPill({ thinkings, toolCalls }: CollapsedStepsPillProps) {
       )}
     </div>
   );
+});
+
+interface TurnArticleProps {
+  turn: Turn;
+  eagerRender: boolean;
+  turnAnnotations: Annotation[];
+  annotationNumberById: Record<string, number>;
+  activeAnnotationId: string | null;
+  scrollRequestNonce: number;
+  loadedSteps?: TurnStepsPayload;
+  onSelectAnnotation: (annotationId: string) => void;
+  onSelectionCapture: (container: HTMLElement, turnId: string) => void;
+  onOpenBranchModal: (turn: Turn) => void;
+  onLoadTurnSteps?: (turnId: string) => Promise<void>;
 }
+
+const TurnArticle = memo(function TurnArticle({
+  turn,
+  eagerRender,
+  turnAnnotations,
+  annotationNumberById,
+  activeAnnotationId,
+  scrollRequestNonce,
+  loadedSteps,
+  onSelectAnnotation,
+  onSelectionCapture,
+  onOpenBranchModal,
+  onLoadTurnSteps,
+}: TurnArticleProps) {
+  const { t } = useI18n();
+  const articleRef = useRef<HTMLElement | null>(null);
+  const [rendered, setRendered] = useState<boolean>(
+    () => eagerRender || typeof IntersectionObserver === "undefined",
+  );
+
+  useEffect(() => {
+    if (eagerRender || rendered) {
+      if (!rendered) {
+        setRendered(true);
+      }
+      return;
+    }
+    const node = articleRef.current;
+    if (!node || typeof IntersectionObserver === "undefined") {
+      setRendered(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setRendered(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "700px 0px" },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [eagerRender, rendered]);
+
+  const groups = useMemo(() => buildRenderGroups(turn), [turn]);
+  const cachePct = computeCachePercent(
+    turn.last_context_tokens,
+    turn.last_cache_read_tokens,
+  );
+  const ctxBadge =
+    turn.last_context_tokens !== null
+      ? cachePct !== null
+        ? t("turn.ctxBadge", {
+            ctx: formatTokens(turn.last_context_tokens),
+            cache: cachePct,
+          })
+        : t("turn.ctxOnlyBadge", {
+            ctx: formatTokens(turn.last_context_tokens),
+          })
+      : null;
+  const tooltip = t("turn.tokensTooltip", {
+    input: formatTokens(turn.last_context_tokens),
+    cache: formatTokens(turn.last_cache_read_tokens),
+    output: formatTokens(turn.total_output_tokens),
+  });
+
+  const hasLazyStepsBanner =
+    Boolean(turn.steps_lazy) &&
+    ((turn.thinking_count ?? 0) > 0 || (turn.tool_call_count ?? 0) > 0) &&
+    !groups.some((g) => g.kind === "steps");
+
+  const handleRequestSteps = useCallback(async () => {
+    if (onLoadTurnSteps) {
+      await onLoadTurnSteps(turn.id);
+    }
+  }, [onLoadTurnSteps, turn.id]);
+
+  return (
+    <article
+      ref={articleRef}
+      id={`turn-${turn.id}`}
+      data-turn-id={turn.id}
+      className="scroll-mt-5"
+    >
+      {/* Turn metadata header */}
+      <div className="mb-3 flex flex-wrap items-center gap-2 border-b nf-border pb-2">
+        <span className="text-xs font-semibold text-neutral-800 dark:text-neutral-100">
+          {t("reader.turnHeader", { index: turn.index })}
+        </span>
+        <span className="text-xs text-neutral-400">·</span>
+        <span className="text-xs text-neutral-500 dark:text-neutral-400">
+          {t("reader.assistantLabel")}
+        </span>
+        {ctxBadge && (
+          <span
+            title={tooltip}
+            className="rounded-md bg-black/[0.045] px-1.5 py-0.5 text-[10.5px] font-medium text-neutral-600 dark:bg-white/[0.07] dark:text-neutral-300"
+          >
+            {ctxBadge}
+          </span>
+        )}
+        {turn.is_before_compaction && (
+          <span className="rounded-md bg-violet-500/12 px-1.5 py-0.5 text-[10.5px] font-medium text-violet-700 dark:text-violet-300">
+            {t("turnOutline.compactionBadge")}
+          </span>
+        )}
+        <button
+          type="button"
+          onClick={() => onOpenBranchModal(turn)}
+          className="ml-auto rounded-md border nf-border px-2 py-0.5 text-[11px] font-medium text-neutral-600 transition-colors hover:bg-black/[0.04] hover:text-neutral-900 dark:text-neutral-300 dark:hover:bg-white/[0.07] dark:hover:text-neutral-50"
+        >
+          {t("reader.branchFromTurn", { index: turn.index })}
+        </button>
+      </div>
+
+      {/* User prompt */}
+      {turn.user_text.trim().length > 0 && (
+        <div className="mb-4 rounded-xl bg-black/[0.03] px-4 py-2.5 dark:bg-white/[0.045]">
+          <div className="mb-0.5 text-[10.5px] font-semibold uppercase tracking-wide text-neutral-500 dark:text-neutral-400">
+            {t("reader.userLabel")}
+          </div>
+          <p className="whitespace-pre-wrap text-[13.5px] leading-relaxed text-neutral-800 dark:text-neutral-200">
+            {turn.user_text}
+          </p>
+        </div>
+      )}
+
+      {turn.is_truncated && (
+        <div className="mb-3 rounded-lg border border-amber-400/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+          {t("reader.truncatedWarning")}
+        </div>
+      )}
+
+      {!rendered ? (
+        <div className="min-h-[120px] rounded-lg bg-black/[0.02] p-3 text-xs text-neutral-400 dark:bg-white/[0.02]">
+          {turn.assistant_markdown.slice(0, 220)}
+        </div>
+      ) : (
+        <div className="space-y-1">
+          {hasLazyStepsBanner && (
+            <CollapsedStepsPill
+              thinkings={loadedSteps?.thinkings ?? []}
+              toolCalls={loadedSteps?.tool_calls ?? []}
+              lazyThinkingCount={turn.thinking_count ?? 0}
+              lazyToolCallCount={turn.tool_call_count ?? 0}
+              isLazy={!loadedSteps}
+              onRequestLoad={handleRequestSteps}
+            />
+          )}
+          {groups.map((group) =>
+            group.kind === "steps" ? (
+              <CollapsedStepsPill
+                key={group.key}
+                thinkings={group.thinkings}
+                toolCalls={group.toolCalls}
+              />
+            ) : (
+              <HighlightableProseBlock
+                key={group.key}
+                turnId={turn.id}
+                text={group.text}
+                isIntermediate={group.isIntermediate}
+                annotations={turnAnnotations}
+                annotationNumberById={annotationNumberById}
+                activeAnnotationId={activeAnnotationId}
+                scrollRequestNonce={scrollRequestNonce}
+                onSelectAnnotation={onSelectAnnotation}
+                onSelectionCapture={onSelectionCapture}
+              />
+            ),
+          )}
+        </div>
+      )}
+    </article>
+  );
+});
+
+const EMPTY_ANNOTATIONS: Annotation[] = [];
 
 export const MarkdownReader = memo(function MarkdownReader({
   session,
   turns,
+  totalTurns,
+  hasEarlierTurns = false,
+  hasLaterTurns = false,
+  isLoadingTurnWindow = false,
+  loadedStepsByTurn,
   annotations,
   activeAnnotationId,
   scrollRequestNonce = 0,
@@ -558,6 +802,9 @@ export const MarkdownReader = memo(function MarkdownReader({
   onCreateAnnotation,
   onSelectAnnotation,
   onOpenBranchModal,
+  onLoadEarlierTurns,
+  onLoadNewerTurns,
+  onLoadTurnSteps,
   onPopoverOpenChange,
   scrollContainerRef,
 }: MarkdownReaderProps) {
@@ -657,10 +904,41 @@ export const MarkdownReader = memo(function MarkdownReader({
     setPendingSelection(null);
   }, []);
 
+  const handleScroll = useCallback(
+    (event: React.UIEvent<HTMLDivElement>) => {
+      if (isLoadingTurnWindow) {
+        return;
+      }
+      const el = event.currentTarget;
+      if (hasEarlierTurns && onLoadEarlierTurns && el.scrollTop <= 80) {
+        onLoadEarlierTurns();
+      } else if (
+        hasLaterTurns &&
+        onLoadNewerTurns &&
+        el.scrollTop + el.clientHeight >= el.scrollHeight - 80
+      ) {
+        onLoadNewerTurns();
+      }
+    },
+    [
+      isLoadingTurnWindow,
+      hasEarlierTurns,
+      hasLaterTurns,
+      onLoadEarlierTurns,
+      onLoadNewerTurns,
+    ],
+  );
+
+  const windowFirstIndex = turns[0]?.index ?? 0;
+  const windowLastIndex = turns[turns.length - 1]?.index ?? 0;
+  const effectiveTotalTurns = totalTurns ?? turns.length;
+
   return (
     <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
       <div
         ref={scrollContainerRef}
+        data-testid="reader-scroll-container"
+        onScroll={handleScroll}
         className="nf-scroll min-h-0 flex-1 overflow-y-auto px-7 py-6"
       >
         {!session ? (
@@ -668,119 +946,88 @@ export const MarkdownReader = memo(function MarkdownReader({
             {t("reader.empty")}
           </div>
         ) : isLoading && turns.length === 0 ? (
-          <div className="flex h-full items-center justify-center text-sm text-neutral-500">
-            {t("reader.loading")}
+          <div className="flex h-full flex-col items-center justify-center gap-2 text-sm text-neutral-500">
+            <div className="h-4 w-4 animate-spin rounded-full border-2 border-neutral-400 border-t-transparent" />
+            <span>{t("reader.loading")}</span>
           </div>
         ) : (
-          <div className={`mx-auto max-w-[740px] space-y-8 pb-16 transition-opacity ${isLoading ? "opacity-60" : ""}`}>
-            {turns.map((turn) => {
-              const groups = buildRenderGroups(turn);
-              const turnAnnotations = annotationsByTurn[turn.id] ?? [];
-              const cachePct = computeCachePercent(
-                turn.last_context_tokens,
-                turn.last_cache_read_tokens,
-              );
-              const ctxBadge =
-                turn.last_context_tokens !== null
-                  ? cachePct !== null
-                    ? t("turn.ctxBadge", {
-                        ctx: formatTokens(turn.last_context_tokens),
-                        cache: cachePct,
-                      })
-                    : t("turn.ctxOnlyBadge", {
-                        ctx: formatTokens(turn.last_context_tokens),
-                      })
-                  : null;
-              const tooltip = t("turn.tokensTooltip", {
-                input: formatTokens(turn.last_context_tokens),
-                cache: formatTokens(turn.last_cache_read_tokens),
-                output: formatTokens(turn.total_output_tokens),
-              });
+          <div
+            className={`mx-auto max-w-[740px] space-y-8 pb-16 transition-opacity ${
+              isLoading ? "opacity-60" : ""
+            }`}
+          >
+            {hasEarlierTurns && (
+              <div className="flex items-center justify-between rounded-lg border nf-border bg-black/[0.025] px-3 py-2 text-xs dark:bg-white/[0.035]">
+                <span className="text-neutral-500 dark:text-neutral-400">
+                  {t("reader.windowStatus", {
+                    start: windowFirstIndex,
+                    end: windowLastIndex,
+                    total: effectiveTotalTurns,
+                  })}
+                </span>
+                <button
+                  type="button"
+                  data-testid="load-earlier-turns-btn"
+                  disabled={isLoadingTurnWindow}
+                  onClick={() => onLoadEarlierTurns?.()}
+                  className="rounded-md border nf-border bg-white/80 px-2.5 py-1 text-[11.5px] font-medium text-neutral-700 transition-colors hover:bg-white disabled:opacity-50 dark:bg-neutral-800 dark:text-neutral-200 dark:hover:bg-neutral-700"
+                >
+                  {isLoadingTurnWindow
+                    ? t("reader.loadingTurns")
+                    : t("reader.loadEarlier", { count: 15 })}
+                </button>
+              </div>
+            )}
+
+            {turns.map((turn, idx) => {
+              const turnAnnotations = annotationsByTurn[turn.id] ?? EMPTY_ANNOTATIONS;
+              const isNearTail = idx >= turns.length - 4;
+              const hasActiveAnnotation =
+                activeAnnotationId !== null &&
+                turnAnnotations.some((ann) => ann.id === activeAnnotationId);
+              const eagerRender =
+                turns.length <= 8 || isNearTail || hasActiveAnnotation;
 
               return (
-                <article
+                <TurnArticle
                   key={turn.id}
-                  id={`turn-${turn.id}`}
-                  data-turn-id={turn.id}
-                  className="scroll-mt-5"
-                >
-                  {/* Turn metadata header */}
-                  <div className="mb-3 flex flex-wrap items-center gap-2 border-b nf-border pb-2">
-                    <span className="text-xs font-semibold text-neutral-800 dark:text-neutral-100">
-                      {t("reader.turnHeader", { index: turn.index })}
-                    </span>
-                    <span className="text-xs text-neutral-400">·</span>
-                    <span className="text-xs text-neutral-500 dark:text-neutral-400">
-                      {t("reader.assistantLabel")}
-                    </span>
-                    {ctxBadge && (
-                      <span
-                        title={tooltip}
-                        className="rounded-md bg-black/[0.045] px-1.5 py-0.5 text-[10.5px] font-medium text-neutral-600 dark:bg-white/[0.07] dark:text-neutral-300"
-                      >
-                        {ctxBadge}
-                      </span>
-                    )}
-                    {turn.is_before_compaction && (
-                      <span className="rounded-md bg-violet-500/12 px-1.5 py-0.5 text-[10.5px] font-medium text-violet-700 dark:text-violet-300">
-                        {t("turnOutline.compactionBadge")}
-                      </span>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => onOpenBranchModal(turn)}
-                      className="ml-auto rounded-md border nf-border px-2 py-0.5 text-[11px] font-medium text-neutral-600 transition-colors hover:bg-black/[0.04] hover:text-neutral-900 dark:text-neutral-300 dark:hover:bg-white/[0.07] dark:hover:text-neutral-50"
-                    >
-                      {t("reader.branchFromTurn", { index: turn.index })}
-                    </button>
-                  </div>
-
-                  {/* User prompt */}
-                  {turn.user_text.trim().length > 0 && (
-                    <div className="mb-4 rounded-xl bg-black/[0.03] px-4 py-2.5 dark:bg-white/[0.045]">
-                      <div className="mb-0.5 text-[10.5px] font-semibold uppercase tracking-wide text-neutral-500 dark:text-neutral-400">
-                        {t("reader.userLabel")}
-                      </div>
-                      <p className="whitespace-pre-wrap text-[13.5px] leading-relaxed text-neutral-800 dark:text-neutral-200">
-                        {turn.user_text}
-                      </p>
-                    </div>
-                  )}
-
-                  {turn.is_truncated && (
-                    <div className="mb-3 rounded-lg border border-amber-400/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
-                      {t("reader.truncatedWarning")}
-                    </div>
-                  )}
-
-                  {/* Assistant content blocks */}
-                  <div className="space-y-1">
-                    {groups.map((group) =>
-                      group.kind === "steps" ? (
-                        <CollapsedStepsPill
-                          key={group.key}
-                          thinkings={group.thinkings}
-                          toolCalls={group.toolCalls}
-                        />
-                      ) : (
-                        <HighlightableProseBlock
-                          key={group.key}
-                          turnId={turn.id}
-                          text={group.text}
-                          isIntermediate={group.isIntermediate}
-                          annotations={turnAnnotations}
-                          annotationNumberById={annotationNumberById}
-                          activeAnnotationId={activeAnnotationId}
-                          scrollRequestNonce={scrollRequestNonce}
-                          onSelectAnnotation={onSelectAnnotation}
-                          onSelectionCapture={handleSelectionCapture}
-                        />
-                      ),
-                    )}
-                  </div>
-                </article>
+                  turn={turn}
+                  eagerRender={eagerRender}
+                  turnAnnotations={turnAnnotations}
+                  annotationNumberById={annotationNumberById}
+                  activeAnnotationId={activeAnnotationId}
+                  scrollRequestNonce={scrollRequestNonce}
+                  loadedSteps={loadedStepsByTurn?.[turn.id]}
+                  onSelectAnnotation={onSelectAnnotation}
+                  onSelectionCapture={handleSelectionCapture}
+                  onOpenBranchModal={onOpenBranchModal}
+                  onLoadTurnSteps={onLoadTurnSteps}
+                />
               );
             })}
+
+            {hasLaterTurns && (
+              <div className="flex items-center justify-between rounded-lg border nf-border bg-black/[0.025] px-3 py-2 text-xs dark:bg-white/[0.035]">
+                <span className="text-neutral-500 dark:text-neutral-400">
+                  {t("reader.windowStatus", {
+                    start: windowFirstIndex,
+                    end: windowLastIndex,
+                    total: effectiveTotalTurns,
+                  })}
+                </span>
+                <button
+                  type="button"
+                  data-testid="load-newer-turns-btn"
+                  disabled={isLoadingTurnWindow}
+                  onClick={() => onLoadNewerTurns?.()}
+                  className="rounded-md border nf-border bg-white/80 px-2.5 py-1 text-[11.5px] font-medium text-neutral-700 transition-colors hover:bg-white disabled:opacity-50 dark:bg-neutral-800 dark:text-neutral-200 dark:hover:bg-neutral-700"
+                >
+                  {isLoadingTurnWindow
+                    ? t("reader.loadingTurns")
+                    : t("reader.loadNewer", { count: 15 })}
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>

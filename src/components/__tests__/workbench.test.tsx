@@ -1036,4 +1036,148 @@ describe("Workbench UI", () => {
       expect(within(listEl).getByText("Codex Session #15")).toBeInTheDocument();
     });
   });
+
+  it("loads_latest_turn_window_prepends_earlier_turns_and_lazily_expands_steps", async () => {
+    const user = userEvent.setup();
+    const twentyFiveTurns = Array.from({ length: 25 }, (_, idx) => ({
+      id: `turn-big-${idx + 1}`,
+      index: idx + 1,
+      user_text: `Question #${idx + 1}`,
+      assistant_blocks: [
+        {
+          kind: "text" as const,
+          text: `Answer body for turn ${idx + 1}.`,
+          is_intermediate: false,
+        },
+      ],
+      assistant_markdown: `Answer body for turn ${idx + 1}.`,
+      headings: [],
+      thinking: null,
+      tool_calls: [],
+      timestamp: `2026-12-22T01:${String(idx).padStart(2, "0")}:00Z`,
+      last_context_tokens: 12000,
+      last_cache_read_tokens: 9000,
+      total_output_tokens: 200,
+      is_before_compaction: false,
+      is_truncated: false,
+      native_anchor_id: `anchor-${idx + 1}`,
+      thinking_count: idx === 24 ? 1 : 0,
+      tool_call_count: idx === 24 ? 2 : 0,
+      steps_lazy: idx === 24,
+    }));
+
+    const fullOutline = twentyFiveTurns.map((turn) => ({
+      id: turn.id,
+      index: turn.index,
+      user_text: turn.user_text,
+      headings: turn.headings,
+      timestamp: turn.timestamp,
+      last_context_tokens: turn.last_context_tokens,
+      last_cache_read_tokens: turn.last_cache_read_tokens,
+      total_output_tokens: turn.total_output_tokens,
+      is_before_compaction: turn.is_before_compaction,
+      is_truncated: turn.is_truncated,
+      native_anchor_id: turn.native_anchor_id,
+      thinking_count: turn.thinking_count,
+      tool_call_count: turn.tool_call_count,
+    }));
+
+    setupMockBackend({
+      sessions: [sessionMain],
+      annotationsBySession: { "sess-main": [] },
+      handlers: {
+        get_session_window: (args) => {
+          const limit = Number(args?.limit ?? 15);
+          const focus =
+            args?.focus_turn_index !== null && args?.focus_turn_index !== undefined
+              ? Number(args.focus_turn_index)
+              : null;
+          const endExclusive =
+            args?.end_exclusive !== null && args?.end_exclusive !== undefined
+              ? Number(args.end_exclusive)
+              : null;
+          const total = twentyFiveTurns.length;
+          let start = Math.max(0, total - limit);
+          let end = total;
+          if (focus !== null) {
+            const pos = focus - 1;
+            const half = Math.floor(limit / 2);
+            end = Math.min(total, pos + limit - half);
+            start = Math.max(0, end - limit);
+          } else if (endExclusive !== null) {
+            end = Math.min(total, endExclusive);
+            start = Math.max(0, end - limit);
+          }
+          return {
+            summary: sessionMain,
+            total_turns: total,
+            window_start: start,
+            window_end: end,
+            has_earlier: start > 0,
+            has_later: end < total,
+            outline: fullOutline,
+            turns: twentyFiveTurns.slice(start, end),
+            is_git_repo: true,
+            git_repo_root: "/Users/dev/project",
+          };
+        },
+        get_turn_steps: (args) => ({
+          turn_id: String(args?.turn_id ?? ""),
+          thinkings: ["Lazy loaded reasoning for turn 25"],
+          tool_calls: [
+            {
+              id: "lazy-tc-1",
+              name: "read_file",
+              input_summary: "src/perf.rs",
+              output_summary: "42 lines",
+              is_error: false,
+            },
+            {
+              id: "lazy-tc-2",
+              name: "cargo_test",
+              input_summary: "cargo test",
+              output_summary: "ok",
+              is_error: false,
+            },
+          ],
+        }),
+      },
+    });
+
+    renderWorkbench();
+
+    // Initially loads latest 15 turns (#11..#25) while TurnOutline shows all 25
+    await waitFor(() => {
+      expect(screen.getByText("Turn Outline (25)")).toBeInTheDocument();
+      expect(screen.getByText("Answer body for turn 25.")).toBeInTheDocument();
+    });
+    expect(screen.queryByText("Answer body for turn 5.")).not.toBeInTheDocument();
+    expect(screen.getByTestId("load-earlier-turns-btn")).toBeInTheDocument();
+
+    // Expand lazy steps on Turn #25 -> calls get_turn_steps on demand
+    const stepsBtn = screen.getByRole("button", { name: /Thinking · 2 tool calls/i });
+    await user.click(stepsBtn);
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("get_turn_steps", {
+        harness: "claude",
+        file_path: sessionMain.file_path,
+        turn_id: "turn-big-25",
+      });
+      expect(screen.getByText("Lazy loaded reasoning for turn 25")).toBeInTheDocument();
+      expect(screen.getByText("src/perf.rs")).toBeInTheDocument();
+    });
+
+    // Click "Load earlier turns (+15)" -> prepends turns #1..#10
+    await user.click(screen.getByTestId("load-earlier-turns-btn"));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("get_session_window", {
+        harness: "claude",
+        file_path: sessionMain.file_path,
+        end_exclusive: 10,
+        limit: 15,
+        focus_turn_index: null,
+      });
+      expect(screen.getByText("Answer body for turn 5.")).toBeInTheDocument();
+    });
+  });
 });

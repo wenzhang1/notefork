@@ -553,6 +553,8 @@ impl WorkingTurn {
             .join("\n\n");
 
         let headings = extract_headings(&assistant_markdown);
+        let thinking_count = self.thinking_parts.len();
+        let tool_call_count = self.tool_calls.len();
         let thinking = if self.thinking_parts.is_empty() {
             None
         } else {
@@ -575,6 +577,9 @@ impl WorkingTurn {
             is_before_compaction: false,
             is_truncated: self.is_truncated,
             native_anchor_id: self.native_anchor_id,
+            thinking_count,
+            tool_call_count,
+            steps_lazy: false,
         }
     }
 }

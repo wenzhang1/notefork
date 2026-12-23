@@ -44,6 +44,44 @@ export interface Turn {
   is_before_compaction: boolean;
   is_truncated: boolean;
   native_anchor_id: string;
+  thinking_count?: number;
+  tool_call_count?: number;
+  steps_lazy?: boolean;
+}
+
+export interface TurnOutlineItem {
+  id: string;
+  index: number;
+  user_text: string;
+  headings: string[];
+  timestamp: string;
+  last_context_tokens: number | null;
+  last_cache_read_tokens: number | null;
+  total_output_tokens: number | null;
+  is_before_compaction: boolean;
+  is_truncated: boolean;
+  native_anchor_id: string;
+  thinking_count?: number;
+  tool_call_count?: number;
+}
+
+export interface SessionWindow {
+  summary: SessionSummary;
+  total_turns: number;
+  window_start: number;
+  window_end: number;
+  has_earlier: boolean;
+  has_later: boolean;
+  outline: TurnOutlineItem[];
+  turns: Turn[];
+  is_git_repo: boolean;
+  git_repo_root: string | null;
+}
+
+export interface TurnStepsPayload {
+  turn_id: string;
+  thinkings: string[];
+  tool_calls: ToolCallSummary[];
 }
 
 export type AnnotationStatus = "draft" | "sent";

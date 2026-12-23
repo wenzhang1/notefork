@@ -1,8 +1,11 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use chrono::Utc;
+use memchr::memmem;
+use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -10,10 +13,884 @@ use crate::adapters::{
     atomic_write, extract_headings, file_mtime_rfc3339, parse_complete_lines,
     read_bounded_head_tail, truncate_chars, AdapterError, ForkedSessionResult, Result,
 };
-use crate::models::{AssistantBlock, HarnessKind, SessionSummary, ToolCallSummary, Turn};
+use crate::models::{
+    AssistantBlock, HarnessKind, SessionSummary, ToolCallSummary, Turn, TurnStepsPayload,
+};
 
 const SUMMARY_MAX_CHARS: usize = 240;
 const TITLE_MAX_CHARS: usize = 80;
+/// Codex files at or above 1 MiB defer parsing of heavy `reasoning` (encrypted blobs),
+/// `custom_tool_call`, and `custom_tool_call_output` payloads until a turn's steps are expanded.
+pub const LAZY_STEPS_THRESHOLD_BYTES: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct CodexIndexedSession {
+    pub summary: SessionSummary,
+    pub turns: Vec<Turn>,
+    /// Per-turn `(byte_start, byte_end)` offsets in the JSONL file (parallel with `turns`).
+    pub turn_byte_ranges: Vec<(u64, u64)>,
+    /// Byte offset immediately after the last complete `\n`-terminated line parsed.
+    pub parsed_offset: u64,
+    /// Whether heavy steps were deferred for lazy per-turn seek loading.
+    pub steps_lazy: bool,
+    pub(crate) cursor: CodexStreamCursor,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CodexStreamCursor {
+    session_id: Option<String>,
+    parent_thread_id: Option<String>,
+    latest_cwd: Option<String>,
+    latest_timestamp: Option<String>,
+    turns: Vec<StreamWorkingTurn>,
+    used_turn_ids: HashSet<String>,
+    pending_preamble_start: Option<u64>,
+    pending_turn_id: Option<String>,
+    turn_completed: bool,
+    line_idx: usize,
+}
+
+impl Default for CodexStreamCursor {
+    fn default() -> Self {
+        Self {
+            session_id: None,
+            parent_thread_id: None,
+            latest_cwd: None,
+            latest_timestamp: None,
+            turns: Vec::new(),
+            used_turn_ids: HashSet::new(),
+            pending_preamble_start: None,
+            pending_turn_id: None,
+            turn_completed: true,
+            line_idx: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct StreamWorkingTurn {
+    id: String,
+    index: usize,
+    user_text: String,
+    assistant_blocks: Vec<AssistantBlock>,
+    thinking_parts: Vec<String>,
+    tool_calls: Vec<ToolCallSummary>,
+    tool_call_locs: HashMap<String, (usize, usize)>,
+    thinking_count: usize,
+    tool_call_count: usize,
+    /// Index into `assistant_blocks` after the last tool call (tracks `is_intermediate` even when tool calls are skipped lazily).
+    last_tool_block_pos: Option<usize>,
+    timestamp: String,
+    last_context_tokens: Option<u64>,
+    last_cache_read_tokens: Option<u64>,
+    total_output_tokens: u64,
+    saw_usage: bool,
+    is_before_compaction: bool,
+    native_anchor_id: String,
+    byte_start: u64,
+    byte_end: u64,
+}
+
+impl StreamWorkingTurn {
+    fn to_turn(&self, steps_lazy: bool) -> Turn {
+        let mut assistant_blocks = self.assistant_blocks.clone();
+
+        if let Some(tool_pos) = self.last_tool_block_pos {
+            let has_text_after_tool = assistant_blocks
+                .iter()
+                .enumerate()
+                .any(|(i, b)| i >= tool_pos && matches!(b, AssistantBlock::Text { .. }));
+            if has_text_after_tool {
+                for (i, block) in assistant_blocks.iter_mut().enumerate() {
+                    if let AssistantBlock::Text {
+                        is_intermediate, ..
+                    } = block
+                    {
+                        *is_intermediate = i < tool_pos;
+                    }
+                }
+            } else if let Some(last_text_idx) = assistant_blocks
+                .iter()
+                .rposition(|b| matches!(b, AssistantBlock::Text { .. }))
+            {
+                for (i, block) in assistant_blocks.iter_mut().enumerate() {
+                    if let AssistantBlock::Text {
+                        is_intermediate, ..
+                    } = block
+                    {
+                        *is_intermediate = i != last_text_idx;
+                    }
+                }
+            }
+        }
+
+        let assistant_markdown = assistant_blocks
+            .iter()
+            .filter_map(|b| match b {
+                AssistantBlock::Text {
+                    text,
+                    is_intermediate: false,
+                } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+
+        let headings = extract_headings(&assistant_markdown);
+        let thinking = if steps_lazy || self.thinking_parts.is_empty() {
+            None
+        } else {
+            Some(self.thinking_parts.join("\n\n"))
+        };
+        let tool_calls = if steps_lazy {
+            Vec::new()
+        } else {
+            self.tool_calls.clone()
+        };
+
+        Turn {
+            id: self.id.clone(),
+            index: self.index,
+            user_text: self.user_text.clone(),
+            assistant_blocks,
+            assistant_markdown,
+            headings,
+            thinking,
+            tool_calls,
+            timestamp: self.timestamp.clone(),
+            last_context_tokens: self.last_context_tokens,
+            last_cache_read_tokens: self.last_cache_read_tokens,
+            total_output_tokens: self.saw_usage.then_some(self.total_output_tokens),
+            is_before_compaction: self.is_before_compaction,
+            is_truncated: false,
+            native_anchor_id: self.native_anchor_id.clone(),
+            thinking_count: self.thinking_count,
+            tool_call_count: self.tool_call_count,
+            steps_lazy: steps_lazy && (self.thinking_count > 0 || self.tool_call_count > 0),
+        }
+    }
+}
+
+/// Typed minimal envelope for fast display parsing (serde automatically skips unknown giant fields
+/// such as `encrypted_content` without allocating them).
+#[derive(Deserialize)]
+struct FastEnvelope {
+    #[serde(rename = "type")]
+    rec_type: Option<String>,
+    timestamp: Option<String>,
+    uuid: Option<String>,
+    id: Option<String>,
+    cwd: Option<String>,
+    usage: Option<FastUsage>,
+    payload: Option<FastPayload>,
+}
+
+#[derive(Deserialize)]
+struct FastPayload {
+    #[serde(rename = "type")]
+    payload_type: Option<String>,
+    id: Option<String>,
+    session_id: Option<String>,
+    parent_thread_id: Option<String>,
+    turn_id: Option<String>,
+    cwd: Option<String>,
+    role: Option<String>,
+    content: Option<Value>,
+    message: Option<String>,
+    text: Option<String>,
+    usage: Option<FastUsage>,
+}
+
+#[derive(Deserialize)]
+struct FastUsage {
+    input_tokens: Option<u64>,
+    cached_input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+}
+
+/// Streaming SIMD-prefiltered Codex parser supporting incremental tail appends and lazy steps.
+pub fn parse_codex_indexed(path: &Path) -> Result<CodexIndexedSession> {
+    parse_codex_indexed_incremental(path, None)
+}
+
+pub fn parse_codex_indexed_incremental(
+    path: &Path,
+    existing: Option<&CodexIndexedSession>,
+) -> Result<CodexIndexedSession> {
+    let mut file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+
+    let (mut cursor, mut offset, steps_lazy) = match existing {
+        Some(prev) if file_len >= prev.parsed_offset => {
+            file.seek(SeekFrom::Start(prev.parsed_offset))?;
+            (prev.cursor.clone(), prev.parsed_offset, prev.steps_lazy)
+        }
+        _ => (
+            CodexStreamCursor::default(),
+            0u64,
+            file_len >= LAZY_STEPS_THRESHOLD_BYTES,
+        ),
+    };
+
+    let find_compacted = memmem::Finder::new(b"\"compacted\"");
+    let find_context_compacted = memmem::Finder::new(b"\"context_compacted\"");
+    let find_world_state = memmem::Finder::new(b"\"world_state\"");
+    let find_thread_settings = memmem::Finder::new(b"\"thread_settings_applied\"");
+    let find_event_msg = memmem::Finder::new(b"\"event_msg\"");
+    let find_task_started = memmem::Finder::new(b"\"task_started\"");
+    let find_task_complete = memmem::Finder::new(b"\"task_complete\"");
+    let find_response_item = memmem::Finder::new(b"\"response_item\"");
+    let find_custom_tool_output = memmem::Finder::new(b"\"custom_tool_call_output\"");
+    let find_fn_call_output = memmem::Finder::new(b"\"function_call_output\"");
+    let find_reasoning = memmem::Finder::new(b"\"reasoning\"");
+    let find_custom_tool_call = memmem::Finder::new(b"\"custom_tool_call\"");
+    let find_fn_call = memmem::Finder::new(b"\"function_call\"");
+
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let mut raw_buf = Vec::with_capacity(8192);
+
+    loop {
+        raw_buf.clear();
+        let bytes_read = reader.read_until(b'\n', &mut raw_buf)?;
+        if bytes_read == 0 {
+            break;
+        }
+        // Leave incomplete trailing line (no trailing `\n`) unconsumed so live writes don't corrupt state.
+        if *raw_buf.last().unwrap_or(&0) != b'\n' {
+            break;
+        }
+
+        let line_start = offset;
+        offset += bytes_read as u64;
+        let line_end = offset;
+
+        let trimmed = raw_buf
+            .strip_suffix(b"\n")
+            .unwrap_or(&raw_buf)
+            .strip_suffix(b"\r")
+            .unwrap_or(&raw_buf[..raw_buf.len().saturating_sub(1)]);
+        if trimmed.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+
+        let idx = cursor.line_idx;
+        cursor.line_idx += 1;
+
+        // 1. Fast compaction check (skips ~40 MB compacted blob payloads with zero serde_json!)
+        if (find_compacted.find(trimmed).is_some()
+            && (memmem::find(trimmed, b"\"type\":\"compacted\"").is_some()
+                || memmem::find(trimmed, b"\"type\": \"compacted\"").is_some()))
+            || (find_event_msg.find(trimmed).is_some()
+                && find_context_compacted.find(trimmed).is_some())
+        {
+            for turn in &mut cursor.turns {
+                turn.is_before_compaction = true;
+            }
+            cursor.pending_preamble_start = None;
+            cursor.pending_turn_id = None;
+            cursor.turn_completed = true;
+            continue;
+        }
+
+        // 2. Skip pure noise records (world_state, thread_settings_applied, event_msg other than task_started/task_complete)
+        if find_world_state.find(trimmed).is_some()
+            || find_thread_settings.find(trimmed).is_some()
+        {
+            continue;
+        }
+        if find_event_msg.find(trimmed).is_some()
+            && find_task_started.find(trimmed).is_none()
+            && find_task_complete.find(trimmed).is_none()
+        {
+            continue;
+        }
+
+        // 3. In lazy_steps mode (files >= 1 MiB), bypass serde_json for heavy tool outputs,
+        //    encrypted reasoning blobs, and tool calls — recording exact counts & byte ranges.
+        if steps_lazy && find_response_item.find(trimmed).is_some() {
+            if find_custom_tool_output.find(trimmed).is_some()
+                || find_fn_call_output.find(trimmed).is_some()
+            {
+                if cursor.pending_preamble_start.is_none() {
+                    if let Some(current) = cursor.turns.last_mut() {
+                        current.byte_end = line_end;
+                        current.native_anchor_id = format!("line-{idx}");
+                    }
+                }
+                continue;
+            }
+            if find_reasoning.find(trimmed).is_some()
+                && memmem::find(trimmed, b"\"type\":\"reasoning\"").is_some()
+            {
+                if cursor.pending_preamble_start.is_none() {
+                    if let Some(current) = cursor.turns.last_mut() {
+                        current.thinking_count += 1;
+                        current.byte_end = line_end;
+                        current.native_anchor_id = format!("line-{idx}");
+                    }
+                }
+                continue;
+            }
+            if (find_custom_tool_call.find(trimmed).is_some()
+                && memmem::find(trimmed, b"\"type\":\"custom_tool_call\"").is_some())
+                || (find_fn_call.find(trimmed).is_some()
+                    && memmem::find(trimmed, b"\"type\":\"function_call\"").is_some())
+            {
+                if cursor.pending_preamble_start.is_none() {
+                    if let Some(current) = cursor.turns.last_mut() {
+                        current.tool_call_count += 1;
+                        current.last_tool_block_pos = Some(current.assistant_blocks.len());
+                        current.byte_end = line_end;
+                        current.native_anchor_id = format!("line-{idx}");
+                    }
+                }
+                continue;
+            }
+        }
+
+        // For non-lazy files that still have tool calls/reasoning, fall back to full Value only on those lines
+        if !steps_lazy
+            && find_response_item.find(trimmed).is_some()
+            && (find_reasoning.find(trimmed).is_some()
+                || find_custom_tool_call.find(trimmed).is_some()
+                || find_fn_call.find(trimmed).is_some()
+                || find_custom_tool_output.find(trimmed).is_some()
+                || find_fn_call_output.find(trimmed).is_some())
+        {
+            if let Ok(rec) = serde_json::from_slice::<Value>(trimmed) {
+                apply_inline_step_value(&mut cursor, &rec, idx, line_end);
+            }
+            continue;
+        }
+
+        let Ok(env) = serde_json::from_slice::<FastEnvelope>(trimmed) else {
+            continue;
+        };
+
+        if let Some(ts) = env.timestamp.as_deref().filter(|s| !s.is_empty()) {
+            cursor.latest_timestamp = Some(ts.to_string());
+        }
+        if let Some(c) = env
+            .payload
+            .as_ref()
+            .and_then(|p| p.cwd.as_deref())
+            .filter(|s| !s.is_empty())
+            .or_else(|| env.cwd.as_deref().filter(|s| !s.is_empty()))
+        {
+            cursor.latest_cwd = Some(c.to_string());
+        }
+
+        let anchor_id = fast_anchor_id(&env, idx);
+
+        match env.rec_type.as_deref() {
+            Some("session_meta") => {
+                if let Some(payload) = env.payload.as_ref() {
+                    if cursor.session_id.is_none() {
+                        cursor.session_id = payload
+                            .session_id
+                            .as_deref()
+                            .or(payload.id.as_deref())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                    }
+                    if cursor.parent_thread_id.is_none() {
+                        cursor.parent_thread_id = payload
+                            .parent_thread_id
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                    }
+                }
+            }
+            Some("turn_context") => {
+                let payload_turn_id = env
+                    .payload
+                    .as_ref()
+                    .and_then(|p| p.turn_id.as_deref())
+                    .filter(|s| !s.is_empty());
+                let starts_new_turn = cursor.turn_completed
+                    || cursor.turns.is_empty()
+                    || cursor.pending_preamble_start.is_some()
+                    || payload_turn_id.is_some_and(|tid| {
+                        cursor.turns.last().is_some_and(|cur| cur.id != tid)
+                    });
+                if starts_new_turn {
+                    cursor.pending_preamble_start.get_or_insert(line_start);
+                    if let Some(tid) = payload_turn_id {
+                        cursor.pending_turn_id = Some(tid.to_string());
+                    }
+                } else if let Some(current) = cursor.turns.last_mut() {
+                    current.native_anchor_id = anchor_id;
+                    current.byte_end = line_end;
+                }
+            }
+            Some("response_item") => {
+                let Some(payload) = env.payload.as_ref() else {
+                    continue;
+                };
+                match payload.payload_type.as_deref() {
+                    Some("message") => match payload.role.as_deref() {
+                        Some("user") => {
+                            if let Some(user_text) = extract_content_text(
+                                payload.content.as_ref(),
+                                &["input_text", "text"],
+                            ) {
+                                let candidate_id = cursor
+                                    .pending_turn_id
+                                    .take()
+                                    .or_else(|| {
+                                        payload
+                                            .turn_id
+                                            .as_deref()
+                                            .or(payload.id.as_deref())
+                                            .filter(|s| !s.is_empty())
+                                            .map(str::to_string)
+                                    })
+                                    .filter(|id| !cursor.used_turn_ids.contains(id))
+                                    .unwrap_or_else(|| format!("turn-{}", cursor.turns.len() + 1));
+                                cursor.used_turn_ids.insert(candidate_id.clone());
+
+                                let turn_byte_start =
+                                    cursor.pending_preamble_start.take().unwrap_or(line_start);
+                                let timestamp = env.timestamp.unwrap_or_default();
+
+                                cursor.turns.push(StreamWorkingTurn {
+                                    id: candidate_id,
+                                    index: cursor.turns.len() + 1,
+                                    user_text,
+                                    assistant_blocks: Vec::new(),
+                                    thinking_parts: Vec::new(),
+                                    tool_calls: Vec::new(),
+                                    tool_call_locs: HashMap::new(),
+                                    thinking_count: 0,
+                                    tool_call_count: 0,
+                                    last_tool_block_pos: None,
+                                    timestamp,
+                                    last_context_tokens: None,
+                                    last_cache_read_tokens: None,
+                                    total_output_tokens: 0,
+                                    saw_usage: false,
+                                    is_before_compaction: false,
+                                    native_anchor_id: anchor_id,
+                                    byte_start: turn_byte_start,
+                                    byte_end: line_end,
+                                });
+                                cursor.turn_completed = false;
+                            }
+                        }
+                        Some("assistant") => {
+                            if cursor.pending_preamble_start.is_none() {
+                                if let Some(current) = cursor.turns.last_mut() {
+                                    current.native_anchor_id = anchor_id;
+                                    current.byte_end = line_end;
+                                    if current.timestamp.is_empty() {
+                                        if let Some(ts) = env.timestamp.as_deref() {
+                                            current.timestamp = ts.to_string();
+                                        }
+                                    }
+                                    if let Some(text) = extract_content_text(
+                                        payload.content.as_ref(),
+                                        &["output_text", "text"],
+                                    ) {
+                                        current.assistant_blocks.push(AssistantBlock::Text {
+                                            text,
+                                            is_intermediate: false,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    },
+                    Some("agent_message") => {
+                        if cursor.pending_preamble_start.is_none() {
+                            if let Some(current) = cursor.turns.last_mut() {
+                                current.native_anchor_id = anchor_id;
+                                current.byte_end = line_end;
+                                if current.timestamp.is_empty() {
+                                    if let Some(ts) = env.timestamp.as_deref() {
+                                        current.timestamp = ts.to_string();
+                                    }
+                                }
+                                let text = payload
+                                    .message
+                                    .as_deref()
+                                    .or(payload.text.as_deref())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                                    .or_else(|| {
+                                        extract_content_text(
+                                            payload.content.as_ref(),
+                                            &["output_text", "text"],
+                                        )
+                                    });
+                                if let Some(t) = text {
+                                    current.assistant_blocks.push(AssistantBlock::Text {
+                                        text: t,
+                                        is_intermediate: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some("token_usage_record") => {
+                if cursor.pending_preamble_start.is_none() {
+                    if let Some(current) = cursor.turns.last_mut() {
+                        current.native_anchor_id = anchor_id;
+                        current.byte_end = line_end;
+                        if let Some(usage) = env
+                            .payload
+                            .as_ref()
+                            .and_then(|p| p.usage.as_ref())
+                            .or(env.usage.as_ref())
+                        {
+                            current.last_context_tokens = Some(usage.input_tokens.unwrap_or(0));
+                            current.last_cache_read_tokens =
+                                Some(usage.cached_input_tokens.unwrap_or(0));
+                            current.total_output_tokens += usage.output_tokens.unwrap_or(0);
+                            current.saw_usage = true;
+                        }
+                    }
+                }
+            }
+            Some("event_msg") => {
+                if let Some(payload) = env.payload.as_ref() {
+                    match payload.payload_type.as_deref() {
+                        Some("task_started") => {
+                            cursor.pending_preamble_start.get_or_insert(line_start);
+                            if let Some(tid) = payload.turn_id.as_deref().filter(|s| !s.is_empty())
+                            {
+                                cursor.pending_turn_id = Some(tid.to_string());
+                            }
+                        }
+                        Some("task_complete") => {
+                            if cursor.pending_preamble_start.is_none() {
+                                if let Some(current) = cursor.turns.last_mut() {
+                                    current.native_anchor_id = anchor_id;
+                                    current.byte_end = line_end;
+                                    cursor.turn_completed = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let id = cursor
+        .session_id
+        .clone()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    let cwd = cursor.latest_cwd.clone().unwrap_or_default();
+    let updated_at = cursor
+        .latest_timestamp
+        .clone()
+        .or_else(|| file_mtime_rfc3339(path))
+        .unwrap_or_default();
+
+    let turns: Vec<Turn> = cursor
+        .turns
+        .iter()
+        .map(|wt| wt.to_turn(steps_lazy))
+        .collect();
+    let turn_byte_ranges: Vec<(u64, u64)> = cursor
+        .turns
+        .iter()
+        .map(|wt| (wt.byte_start, wt.byte_end))
+        .collect();
+
+    let title = turns
+        .first()
+        .map(|t| derive_title(&t.user_text))
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| id.clone());
+
+    let (last_context_tokens, last_cache_read_tokens) = turns
+        .iter()
+        .rev()
+        .find(|t| t.last_context_tokens.is_some())
+        .map(|t| (t.last_context_tokens, t.last_cache_read_tokens))
+        .unwrap_or((None, None));
+
+    let summary = SessionSummary {
+        id,
+        harness: HarnessKind::Codex,
+        title,
+        cwd,
+        file_path: path.to_string_lossy().into_owned(),
+        updated_at,
+        turn_count: turns.len(),
+        last_context_tokens,
+        last_cache_read_tokens,
+        branch_parent_id: cursor.parent_thread_id.clone(),
+        branch_label: None,
+        worktree_path: None,
+    };
+
+    Ok(CodexIndexedSession {
+        summary,
+        turns,
+        turn_byte_ranges,
+        parsed_offset: offset,
+        steps_lazy,
+        cursor,
+    })
+}
+
+fn fast_anchor_id(env: &FastEnvelope, idx: usize) -> String {
+    if let Some(s) = env
+        .uuid
+        .as_deref()
+        .or(env.id.as_deref())
+        .filter(|s| !s.is_empty())
+    {
+        return s.to_string();
+    }
+    if let Some(payload) = env.payload.as_ref() {
+        if let Some(s) = payload
+            .turn_id
+            .as_deref()
+            .or(payload.id.as_deref())
+            .filter(|s| !s.is_empty())
+        {
+            return s.to_string();
+        }
+    }
+    format!("line-{idx}")
+}
+
+fn apply_inline_step_value(
+    cursor: &mut CodexStreamCursor,
+    rec: &Value,
+    idx: usize,
+    line_end: u64,
+) {
+    if let Some(ts) = rec_timestamp(rec) {
+        cursor.latest_timestamp = Some(ts.to_string());
+    }
+    if let Some(c) = record_cwd(rec) {
+        cursor.latest_cwd = Some(c.to_string());
+    }
+    if cursor.pending_preamble_start.is_some() {
+        return;
+    }
+    let Some(current) = cursor.turns.last_mut() else {
+        return;
+    };
+    let Some(payload) = rec.get("payload") else {
+        return;
+    };
+
+    match payload.get("type").and_then(Value::as_str) {
+        Some("reasoning") => {
+            current.native_anchor_id = record_anchor_id(rec, idx);
+            current.byte_end = line_end;
+            if let Some(text) = extract_reasoning_text(payload) {
+                current.thinking_count += 1;
+                current.thinking_parts.push(text.clone());
+                current
+                    .assistant_blocks
+                    .push(AssistantBlock::Thinking { text });
+            }
+        }
+        Some("custom_tool_call") | Some("function_call") => {
+            current.native_anchor_id = record_anchor_id(rec, idx);
+            current.byte_end = line_end;
+            let id = payload
+                .get("call_id")
+                .or_else(|| payload.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let name = payload
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let input_summary =
+                summarize_value(payload.get("input").or_else(|| payload.get("arguments")));
+            let tool_call = ToolCallSummary {
+                id: id.clone(),
+                name,
+                input_summary,
+                output_summary: None,
+                is_error: false,
+            };
+            let tc_idx = current.tool_calls.len();
+            let block_idx = current.assistant_blocks.len();
+            current.tool_call_count += 1;
+            current.last_tool_block_pos = Some(block_idx);
+            current.tool_calls.push(tool_call.clone());
+            current
+                .assistant_blocks
+                .push(AssistantBlock::ToolCall { tool_call });
+            if !id.is_empty() {
+                current.tool_call_locs.insert(id, (tc_idx, block_idx));
+            }
+        }
+        Some("custom_tool_call_output") | Some("function_call_output") => {
+            current.native_anchor_id = record_anchor_id(rec, idx);
+            current.byte_end = line_end;
+            let Some(call_id) = payload
+                .get("call_id")
+                .or_else(|| payload.get("id"))
+                .and_then(Value::as_str)
+            else {
+                return;
+            };
+            let Some(&(tc_idx, block_idx)) = current.tool_call_locs.get(call_id) else {
+                return;
+            };
+            let output = payload.get("output");
+            let output_summary = output.map(summarize_output_value);
+            let is_error = payload
+                .get("is_error")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| output.is_some_and(output_has_nonzero_exit));
+            if let Some(tc) = current.tool_calls.get_mut(tc_idx) {
+                tc.output_summary = output_summary.clone();
+                tc.is_error = is_error;
+            }
+            if let Some(AssistantBlock::ToolCall { tool_call }) =
+                current.assistant_blocks.get_mut(block_idx)
+            {
+                tool_call.output_summary = output_summary;
+                tool_call.is_error = is_error;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// On-demand seek parser that extracts thinking summaries and tool calls for a SINGLE turn's
+/// `[byte_start..byte_end]` range in a large Codex rollout without scanning the rest of the file.
+pub fn parse_codex_turn_steps(
+    path: &Path,
+    turn_id: &str,
+    byte_start: u64,
+    byte_end: u64,
+) -> Result<TurnStepsPayload> {
+    if byte_end <= byte_start {
+        return Ok(TurnStepsPayload {
+            turn_id: turn_id.to_string(),
+            thinkings: Vec::new(),
+            tool_calls: Vec::new(),
+        });
+    }
+
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(byte_start))?;
+    let slice_len = (byte_end - byte_start) as usize;
+    let mut chunk = vec![0u8; slice_len];
+    file.read_exact(&mut chunk)?;
+
+    let find_response_item = memmem::Finder::new(b"\"response_item\"");
+    let find_reasoning = memmem::Finder::new(b"\"reasoning\"");
+    let find_custom_tool = memmem::Finder::new(b"\"custom_tool_call\"");
+    let find_fn_call = memmem::Finder::new(b"\"function_call\"");
+    let find_custom_output = memmem::Finder::new(b"\"custom_tool_call_output\"");
+    let find_fn_output = memmem::Finder::new(b"\"function_call_output\"");
+
+    let mut thinkings: Vec<String> = Vec::new();
+    let mut tool_calls: Vec<ToolCallSummary> = Vec::new();
+    let mut call_idx_by_id: HashMap<String, usize> = HashMap::new();
+
+    for raw_line in chunk.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.is_empty() || find_response_item.find(line).is_none() {
+            continue;
+        }
+        let is_step = find_reasoning.find(line).is_some()
+            || find_custom_tool.find(line).is_some()
+            || find_fn_call.find(line).is_some()
+            || find_custom_output.find(line).is_some()
+            || find_fn_output.find(line).is_some();
+        if !is_step {
+            continue;
+        }
+        let Ok(rec) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        if rec_type(&rec) != Some("response_item") {
+            continue;
+        }
+        let Some(payload) = rec.get("payload") else {
+            continue;
+        };
+        match payload.get("type").and_then(Value::as_str) {
+            Some("reasoning") => {
+                if let Some(text) = extract_reasoning_text(payload) {
+                    thinkings.push(text);
+                }
+            }
+            Some("custom_tool_call") | Some("function_call") => {
+                let id = payload
+                    .get("call_id")
+                    .or_else(|| payload.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let name = payload
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let input_summary =
+                    summarize_value(payload.get("input").or_else(|| payload.get("arguments")));
+                let idx = tool_calls.len();
+                tool_calls.push(ToolCallSummary {
+                    id: id.clone(),
+                    name,
+                    input_summary,
+                    output_summary: None,
+                    is_error: false,
+                });
+                if !id.is_empty() {
+                    call_idx_by_id.insert(id, idx);
+                }
+            }
+            Some("custom_tool_call_output") | Some("function_call_output") => {
+                let Some(call_id) = payload
+                    .get("call_id")
+                    .or_else(|| payload.get("id"))
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                if let Some(&tc_idx) = call_idx_by_id.get(call_id) {
+                    let output = payload.get("output");
+                    if let Some(tc) = tool_calls.get_mut(tc_idx) {
+                        tc.output_summary = output.map(summarize_output_value);
+                        tc.is_error = payload
+                            .get("is_error")
+                            .and_then(Value::as_bool)
+                            .unwrap_or_else(|| output.is_some_and(output_has_nonzero_exit));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(TurnStepsPayload {
+        turn_id: turn_id.to_string(),
+        thinkings,
+        tool_calls,
+    })
+}
 
 pub fn parse_codex_session(path: &Path) -> Result<(SessionSummary, Vec<Turn>)> {
     let bytes = fs::read(path)?;
@@ -355,7 +1232,7 @@ fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() || needle.len() > haystack.len() {
         return false;
     }
-    haystack.windows(needle.len()).any(|w| w == needle)
+    memmem::find(haystack, needle).is_some()
 }
 
 fn rec_type(rec: &Value) -> Option<&str> {
@@ -520,6 +1397,8 @@ impl WorkingTurn {
             .join("\n\n");
 
         let headings = extract_headings(&assistant_markdown);
+        let thinking_count = self.thinking_parts.len();
+        let tool_call_count = self.tool_calls.len();
         let thinking = if self.thinking_parts.is_empty() {
             None
         } else {
@@ -542,6 +1421,9 @@ impl WorkingTurn {
             is_before_compaction: self.is_before_compaction,
             is_truncated: false,
             native_anchor_id: self.native_anchor_id,
+            thinking_count,
+            tool_call_count,
+            steps_lazy: false,
         }
     }
 }

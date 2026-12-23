@@ -14,6 +14,8 @@ import type {
   SessionDetail,
   SessionPage,
   SessionSummary,
+  SessionWindow,
+  TurnStepsPayload,
   UserPreferences,
   WorktreeView,
 } from "../types/domain";
@@ -71,6 +73,34 @@ export const tauriApi = {
     return invoke<SessionDetail>("get_session_detail", {
       harness,
       file_path,
+    });
+  },
+
+  getSessionWindow(
+    harness: HarnessKind,
+    file_path: string,
+    end_exclusive: number | null,
+    limit: number,
+    focus_turn_index: number | null = null,
+  ): Promise<SessionWindow> {
+    return invoke<SessionWindow>("get_session_window", {
+      harness,
+      file_path,
+      end_exclusive,
+      limit,
+      focus_turn_index,
+    });
+  },
+
+  getTurnSteps(
+    harness: HarnessKind,
+    file_path: string,
+    turn_id: string,
+  ): Promise<TurnStepsPayload> {
+    return invoke<TurnStepsPayload>("get_turn_steps", {
+      harness,
+      file_path,
+      turn_id,
     });
   },
 

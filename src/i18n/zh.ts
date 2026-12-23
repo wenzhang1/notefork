@@ -45,6 +45,11 @@ export const zh = {
   // Markdown Reader
   "reader.empty": "请从顶部栏选择一个会话开始批注或分叉。",
   "reader.loading": "正在加载会话...",
+  "reader.loadEarlier": "加载更早轮次 (+{count})",
+  "reader.loadNewer": "加载更新轮次 (+{count})",
+  "reader.loadingTurns": "正在加载轮次...",
+  "reader.loadingSteps": "正在加载步骤...",
+  "reader.windowStatus": "当前显示第 {start}–{end} 轮（共 {total} 轮）",
   "reader.turnHeader": "第 {index} 轮",
   "reader.userLabel": "用户",
   "reader.assistantLabel": "助手",

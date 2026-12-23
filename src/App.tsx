@@ -32,7 +32,10 @@ import type {
   PendingLink,
   SessionDetail,
   SessionSummary,
+  SessionWindow,
   Turn,
+  TurnOutlineItem,
+  TurnStepsPayload,
   UserPreferences,
 } from "./types/domain";
 
@@ -112,6 +115,7 @@ export function App({
   const { lang, setLang, t } = useI18n();
 
   const SESSION_PAGE_SIZE = 10;
+  const TURN_WINDOW_SIZE = 15;
 
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [totalSessions, setTotalSessions] = useState<number>(0);
@@ -123,6 +127,16 @@ export function App({
   const [harnessFilter, setHarnessFilter] = useState<HarnessFilter>("all");
   const [selectedSession, setSelectedSession] = useState<SessionSummary | null>(null);
   const [sessionDetail, setSessionDetail] = useState<SessionDetail | null>(null);
+  const [turnOutline, setTurnOutline] = useState<TurnOutlineItem[]>([]);
+  const [totalTurns, setTotalTurns] = useState<number>(0);
+  const [windowStart, setWindowStart] = useState<number>(0);
+  const [windowEnd, setWindowEnd] = useState<number>(0);
+  const [hasEarlierTurns, setHasEarlierTurns] = useState<boolean>(false);
+  const [hasLaterTurns, setHasLaterTurns] = useState<boolean>(false);
+  const [isLoadingTurnWindow, setIsLoadingTurnWindow] = useState<boolean>(false);
+  const [loadedStepsByTurn, setLoadedStepsByTurn] = useState<
+    Record<string, TurnStepsPayload>
+  >({});
   const [isLoadingDetail, setIsLoadingDetail] = useState<boolean>(false);
   const [annotations, setAnnotations] = useState<Annotation[]>([]);
   const [preferences, setPreferences] = useState<UserPreferences>(DEFAULT_PREFERENCES);
@@ -154,6 +168,12 @@ export function App({
   const harnessFilterRef = useRef<HarnessFilter>("all");
   const sessionSearchRef = useRef<string>("");
   const sessionsCountRef = useRef<number>(0);
+  const windowStartRef = useRef<number>(0);
+  const windowEndRef = useRef<number>(0);
+  const hasEarlierTurnsRef = useRef<boolean>(false);
+  const hasLaterTurnsRef = useRef<boolean>(false);
+  const isLoadingTurnWindowRef = useRef<boolean>(false);
+  const detailRequestSeqRef = useRef<number>(0);
   const toastTimerRef = useRef<number | null>(null);
   const popoverOpenRef = useRef(false);
   const tRef = useRef(t);
@@ -162,6 +182,11 @@ export function App({
   harnessFilterRef.current = harnessFilter;
   sessionSearchRef.current = sessionSearch;
   sessionsCountRef.current = sessions.length;
+  windowStartRef.current = windowStart;
+  windowEndRef.current = windowEnd;
+  hasEarlierTurnsRef.current = hasEarlierTurns;
+  hasLaterTurnsRef.current = hasLaterTurns;
+  isLoadingTurnWindowRef.current = isLoadingTurnWindow;
   popoverOpenRef.current = commentPopoverOpen;
   tRef.current = t;
 
@@ -251,50 +276,305 @@ export function App({
     }
   }, []);
 
+  const fetchSessionWindow = useCallback(
+    async (
+      session: SessionSummary,
+      endExclusive: number | null,
+      limit: number,
+      focusTurnIndex: number | null = null,
+    ): Promise<SessionWindow> => {
+      try {
+        const win = await tauriApi.getSessionWindow(
+          session.harness,
+          session.file_path,
+          endExclusive,
+          limit,
+          focusTurnIndex,
+        );
+        if (win && Array.isArray(win.turns)) {
+          return win;
+        }
+      } catch {
+        // Fallback to legacy getSessionDetail (e.g. older test mocks without get_session_window).
+      }
+      const detail = await tauriApi.getSessionDetail(
+        session.harness,
+        session.file_path,
+      );
+      const all = detail.turns ?? [];
+      const total = all.length;
+      let start = 0;
+      let end = total;
+      if (total > 0) {
+        if (focusTurnIndex !== null) {
+          const pos = all.findIndex((turn) => turn.index === focusTurnIndex);
+          const anchor = pos >= 0 ? pos : total - 1;
+          const half = Math.floor(limit / 2);
+          end = Math.min(total, anchor + limit - half);
+          start = Math.max(0, end - limit);
+        } else if (endExclusive !== null) {
+          end = Math.min(total, endExclusive);
+          start = Math.max(0, end - limit);
+        } else {
+          end = total;
+          start = Math.max(0, end - limit);
+        }
+      }
+      const outline: TurnOutlineItem[] = all.map((turn) => ({
+        id: turn.id,
+        index: turn.index,
+        user_text: turn.user_text,
+        headings: turn.headings,
+        timestamp: turn.timestamp,
+        last_context_tokens: turn.last_context_tokens,
+        last_cache_read_tokens: turn.last_cache_read_tokens,
+        total_output_tokens: turn.total_output_tokens,
+        is_before_compaction: turn.is_before_compaction,
+        is_truncated: turn.is_truncated,
+        native_anchor_id: turn.native_anchor_id,
+        thinking_count: turn.thinking_count,
+        tool_call_count: turn.tool_call_count,
+      }));
+      return {
+        summary: detail.summary,
+        total_turns: total,
+        window_start: start,
+        window_end: end,
+        has_earlier: start > 0,
+        has_later: end < total,
+        outline,
+        turns: all.slice(start, end),
+        is_git_repo: detail.is_git_repo,
+        git_repo_root: detail.git_repo_root,
+      };
+    },
+    [],
+  );
+
   const loadSessionDetail = useCallback(
     async (session: SessionSummary, preserveScroll: boolean) => {
+      const reqSeq = ++detailRequestSeqRef.current;
       const savedScrollTop = preserveScroll
         ? scrollContainerRef.current?.scrollTop ?? null
         : null;
-      let loadingTimer: number | null = null;
       if (!preserveScroll) {
-        loadingTimer = window.setTimeout(() => {
-          if (selectedSessionRef.current?.id === session.id) {
-            setIsLoadingDetail(true);
-          }
-        }, 150);
+        setSessionDetail(null);
+        setTurnOutline([]);
+        setTotalTurns(0);
+        setWindowStart(0);
+        setWindowEnd(0);
+        setHasEarlierTurns(false);
+        setHasLaterTurns(false);
+        setLoadedStepsByTurn({});
+        setIsLoadingDetail(true);
       }
       try {
-        const detail = await tauriApi.getSessionDetail(
-          session.harness,
-          session.file_path,
+        const win = await fetchSessionWindow(
+          session,
+          null,
+          TURN_WINDOW_SIZE,
+          null,
         );
-        if (selectedSessionRef.current?.id !== session.id) {
+        if (
+          detailRequestSeqRef.current !== reqSeq ||
+          selectedSessionRef.current?.id !== session.id
+        ) {
           return;
         }
-        setSessionDetail(detail);
+        setSessionDetail({
+          summary: win.summary,
+          turns: win.turns,
+          is_git_repo: win.is_git_repo,
+          git_repo_root: win.git_repo_root,
+        });
+        setTurnOutline(win.outline);
+        setTotalTurns(win.total_turns);
+        setWindowStart(win.window_start);
+        setWindowEnd(win.window_end);
+        setHasEarlierTurns(win.has_earlier);
+        setHasLaterTurns(win.has_later);
         if (preserveScroll && savedScrollTop !== null) {
           requestAnimationFrame(() => {
             if (scrollContainerRef.current) {
               scrollContainerRef.current.scrollTop = savedScrollTop;
             }
           });
-        } else if (detail.turns.length > 0) {
-          setActiveTurnId(detail.turns[0].id);
+        } else if (win.turns.length > 0) {
+          // Default focus on the latest turn (user's preferred reading direction).
+          const latestTurn = win.turns[win.turns.length - 1];
+          setActiveTurnId(latestTurn.id);
+          if (win.turns.length > 1) {
+            requestAnimationFrame(() => {
+              const latestEl = document.getElementById(`turn-${latestTurn.id}`);
+              if (latestEl?.scrollIntoView) {
+                latestEl.scrollIntoView({ behavior: "auto", block: "start" });
+              } else if (scrollContainerRef.current) {
+                scrollContainerRef.current.scrollTop =
+                  scrollContainerRef.current.scrollHeight;
+              }
+            });
+          }
         }
       } catch (err) {
-        showToast(tRef.current("toast.error", { error: String(err) }), "error");
-      } finally {
-        if (loadingTimer !== null) {
-          window.clearTimeout(loadingTimer);
+        if (detailRequestSeqRef.current === reqSeq) {
+          showToast(tRef.current("toast.error", { error: String(err) }), "error");
         }
-        if (!preserveScroll && selectedSessionRef.current?.id === session.id) {
+      } finally {
+        if (
+          !preserveScroll &&
+          detailRequestSeqRef.current === reqSeq &&
+          selectedSessionRef.current?.id === session.id
+        ) {
           setIsLoadingDetail(false);
         }
       }
     },
-    [showToast],
+    [fetchSessionWindow, showToast],
   );
+
+  const handleLoadEarlierTurns = useCallback(async () => {
+    const current = selectedSessionRef.current;
+    if (
+      !current ||
+      isLoadingTurnWindowRef.current ||
+      !hasEarlierTurnsRef.current ||
+      windowStartRef.current <= 0
+    ) {
+      return;
+    }
+    const reqSeq = detailRequestSeqRef.current;
+    const prevScrollHeight = scrollContainerRef.current?.scrollHeight ?? 0;
+    const prevScrollTop = scrollContainerRef.current?.scrollTop ?? 0;
+    setIsLoadingTurnWindow(true);
+    try {
+      const win = await fetchSessionWindow(
+        current,
+        windowStartRef.current,
+        TURN_WINDOW_SIZE,
+        null,
+      );
+      if (
+        detailRequestSeqRef.current !== reqSeq ||
+        selectedSessionRef.current?.id !== current.id
+      ) {
+        return;
+      }
+      setSessionDetail((prev) => {
+        if (!prev) {
+          return {
+            summary: win.summary,
+            turns: win.turns,
+            is_git_repo: win.is_git_repo,
+            git_repo_root: win.git_repo_root,
+          };
+        }
+        const existingIds = new Set(prev.turns.map((turn) => turn.id));
+        const prepended = win.turns.filter((turn) => !existingIds.has(turn.id));
+        return {
+          ...prev,
+          turns: [...prepended, ...prev.turns],
+        };
+      });
+      setTurnOutline(win.outline);
+      setTotalTurns(win.total_turns);
+      setWindowStart(win.window_start);
+      setHasEarlierTurns(win.has_earlier);
+      requestAnimationFrame(() => {
+        const scroller = scrollContainerRef.current;
+        if (scroller && prevScrollHeight > 0) {
+          const delta = scroller.scrollHeight - prevScrollHeight;
+          if (delta > 0) {
+            scroller.scrollTop = prevScrollTop + delta;
+          }
+        }
+      });
+    } catch {
+      // Non-fatal pagination error.
+    } finally {
+      if (detailRequestSeqRef.current === reqSeq) {
+        setIsLoadingTurnWindow(false);
+      }
+    }
+  }, [fetchSessionWindow]);
+
+  const handleLoadNewerTurns = useCallback(async () => {
+    const current = selectedSessionRef.current;
+    if (
+      !current ||
+      isLoadingTurnWindowRef.current ||
+      !hasLaterTurnsRef.current
+    ) {
+      return;
+    }
+    const reqSeq = detailRequestSeqRef.current;
+    setIsLoadingTurnWindow(true);
+    try {
+      const nextEnd = windowEndRef.current + TURN_WINDOW_SIZE;
+      const win = await fetchSessionWindow(
+        current,
+        nextEnd,
+        TURN_WINDOW_SIZE,
+        null,
+      );
+      if (
+        detailRequestSeqRef.current !== reqSeq ||
+        selectedSessionRef.current?.id !== current.id
+      ) {
+        return;
+      }
+      setSessionDetail((prev) => {
+        if (!prev) {
+          return {
+            summary: win.summary,
+            turns: win.turns,
+            is_git_repo: win.is_git_repo,
+            git_repo_root: win.git_repo_root,
+          };
+        }
+        const existingIds = new Set(prev.turns.map((turn) => turn.id));
+        const appended = win.turns.filter((turn) => !existingIds.has(turn.id));
+        return {
+          ...prev,
+          turns: [...prev.turns, ...appended],
+        };
+      });
+      setTurnOutline(win.outline);
+      setTotalTurns(win.total_turns);
+      setWindowEnd(win.window_end);
+      setHasLaterTurns(win.has_later);
+    } catch {
+      // Non-fatal pagination error.
+    } finally {
+      if (detailRequestSeqRef.current === reqSeq) {
+        setIsLoadingTurnWindow(false);
+      }
+    }
+  }, [fetchSessionWindow]);
+
+  const handleLoadTurnSteps = useCallback(async (turnId: string) => {
+    const current = selectedSessionRef.current;
+    if (!current) {
+      return;
+    }
+    try {
+      const payload = await tauriApi.getTurnSteps(
+        current.harness,
+        current.file_path,
+        turnId,
+      );
+      if (selectedSessionRef.current?.id !== current.id) {
+        return;
+      }
+      if (payload) {
+        setLoadedStepsByTurn((prev) => ({
+          ...prev,
+          [turnId]: payload,
+        }));
+      }
+    } catch (err) {
+      showToast(tRef.current("toast.error", { error: String(err) }), "error");
+    }
+  }, [showToast]);
 
   const loadSessionAnnotations = useCallback(async (sessionId: string) => {
     try {
@@ -633,13 +913,57 @@ export function App({
 
   const turns = useMemo(() => sessionDetail?.turns ?? [], [sessionDetail]);
 
+  const outlineItems = useMemo<TurnOutlineItem[]>(() => {
+    if (turnOutline.length > 0) {
+      return turnOutline;
+    }
+    return turns;
+  }, [turnOutline, turns]);
+
+  const branchSessionDetail = useMemo<SessionDetail | null>(() => {
+    if (!sessionDetail) {
+      return null;
+    }
+    if (turnOutline.length <= sessionDetail.turns.length) {
+      return sessionDetail;
+    }
+    const loadedById = new Map(sessionDetail.turns.map((turn) => [turn.id, turn]));
+    const mergedTurns: Turn[] = turnOutline.map(
+      (item) =>
+        loadedById.get(item.id) ?? {
+          id: item.id,
+          index: item.index,
+          user_text: item.user_text,
+          assistant_blocks: [],
+          assistant_markdown: "",
+          headings: item.headings,
+          thinking: null,
+          tool_calls: [],
+          timestamp: item.timestamp,
+          last_context_tokens: item.last_context_tokens,
+          last_cache_read_tokens: item.last_cache_read_tokens,
+          total_output_tokens: item.total_output_tokens,
+          is_before_compaction: item.is_before_compaction,
+          is_truncated: item.is_truncated,
+          native_anchor_id: item.native_anchor_id,
+          thinking_count: item.thinking_count,
+          tool_call_count: item.tool_call_count,
+          steps_lazy: true,
+        },
+    );
+    return {
+      ...sessionDetail,
+      turns: mergedTurns,
+    };
+  }, [sessionDetail, turnOutline]);
+
   const turnIndexById = useMemo(() => {
     const map: Record<string, number> = {};
-    for (const turn of turns) {
+    for (const turn of outlineItems) {
       map[turn.id] = turn.index;
     }
     return map;
-  }, [turns]);
+  }, [outlineItems]);
 
   const draftAnnotations = useMemo(
     () =>
@@ -682,11 +1006,70 @@ export function App({
     setSelectedSession(session);
   }, []);
 
-  const handleSelectTurn = useCallback((turn: Turn) => {
-    setActiveTurnId(turn.id);
-    const el = document.getElementById(`turn-${turn.id}`);
-    el?.scrollIntoView?.({ behavior: "smooth", block: "start" });
-  }, []);
+  const focusTurnInWindow = useCallback(
+    async (turnId: string, turnIndex: number, onAfterMount?: () => void) => {
+      const existingEl = document.getElementById(`turn-${turnId}`);
+      if (existingEl) {
+        existingEl.scrollIntoView?.({ behavior: "smooth", block: "start" });
+        onAfterMount?.();
+        return;
+      }
+      const current = selectedSessionRef.current;
+      if (!current) {
+        return;
+      }
+      const reqSeq = ++detailRequestSeqRef.current;
+      setIsLoadingTurnWindow(true);
+      try {
+        const win = await fetchSessionWindow(
+          current,
+          null,
+          TURN_WINDOW_SIZE,
+          turnIndex,
+        );
+        if (
+          detailRequestSeqRef.current !== reqSeq ||
+          selectedSessionRef.current?.id !== current.id
+        ) {
+          return;
+        }
+        setSessionDetail({
+          summary: win.summary,
+          turns: win.turns,
+          is_git_repo: win.is_git_repo,
+          git_repo_root: win.git_repo_root,
+        });
+        setTurnOutline(win.outline);
+        setTotalTurns(win.total_turns);
+        setWindowStart(win.window_start);
+        setWindowEnd(win.window_end);
+        setHasEarlierTurns(win.has_earlier);
+        setHasLaterTurns(win.has_later);
+        requestAnimationFrame(() => {
+          const el = document.getElementById(`turn-${turnId}`);
+          el?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+          onAfterMount?.();
+        });
+      } catch (err) {
+        if (detailRequestSeqRef.current === reqSeq) {
+          showToast(tRef.current("toast.error", { error: String(err) }), "error");
+        }
+      } finally {
+        if (detailRequestSeqRef.current === reqSeq) {
+          setIsLoadingTurnWindow(false);
+        }
+      }
+    },
+    [fetchSessionWindow, showToast],
+  );
+
+  const handleSelectTurn = useCallback(
+    (turn: TurnOutlineItem) => {
+      setActiveTurnId(turn.id);
+      void focusTurnInWindow(turn.id, turn.index);
+    },
+    [focusTurnInWindow],
+  );
 
   const handleSelectAnnotation = useCallback(
     (annotationId: string) => {
@@ -700,11 +1083,21 @@ export function App({
     [annotations],
   );
 
-  const handleLocateAnnotation = useCallback((annotation: Annotation) => {
-    setActiveTurnId(annotation.turn_id);
-    setActiveAnnotationId(annotation.id);
-    setScrollRequestNonce((n) => n + 1);
-  }, []);
+  const handleLocateAnnotation = useCallback(
+    (annotation: Annotation) => {
+      setActiveTurnId(annotation.turn_id);
+      setActiveAnnotationId(annotation.id);
+      const targetIndex = turnIndexById[annotation.turn_id];
+      if (targetIndex !== undefined && !document.getElementById(`turn-${annotation.turn_id}`)) {
+        void focusTurnInWindow(annotation.turn_id, targetIndex, () => {
+          setScrollRequestNonce((n) => n + 1);
+        });
+      } else {
+        setScrollRequestNonce((n) => n + 1);
+      }
+    },
+    [focusTurnInWindow, turnIndexById],
+  );
 
   const handleCreateAnnotation = useCallback(
     async (anchor: TextAnchor, body: string) => {
@@ -1161,7 +1554,7 @@ export function App({
             returningSessionId={returningSessionId}
           />
           <TurnOutline
-            turns={turns}
+            turns={outlineItems}
             activeTurnId={activeTurnId}
             commentCountsByTurn={commentCountsByTurn}
             onSelectTurn={handleSelectTurn}
@@ -1172,6 +1565,11 @@ export function App({
         <MarkdownReader
           session={selectedSession}
           turns={turns}
+          totalTurns={totalTurns || turns.length}
+          hasEarlierTurns={hasEarlierTurns}
+          hasLaterTurns={hasLaterTurns}
+          isLoadingTurnWindow={isLoadingTurnWindow}
+          loadedStepsByTurn={loadedStepsByTurn}
           annotations={annotations}
           activeAnnotationId={activeAnnotationId}
           scrollRequestNonce={scrollRequestNonce}
@@ -1179,6 +1577,9 @@ export function App({
           onCreateAnnotation={handleCreateAnnotationStable}
           onSelectAnnotation={handleSelectAnnotation}
           onOpenBranchModal={handleOpenBranch}
+          onLoadEarlierTurns={handleLoadEarlierTurns}
+          onLoadNewerTurns={handleLoadNewerTurns}
+          onLoadTurnSteps={handleLoadTurnSteps}
           onPopoverOpenChange={setCommentPopoverOpen}
           scrollContainerRef={scrollContainerRef}
         />
@@ -1231,7 +1632,7 @@ export function App({
           renderBranchModal({
             targetTurn: branchTargetTurn,
             session: selectedSession,
-            sessionDetail,
+            sessionDetail: branchSessionDetail,
             draftAnnotations,
             onClose: () => setBranchTargetTurn(null),
             onLaunched: handleBranchLaunched,
@@ -1240,7 +1641,7 @@ export function App({
           <BranchModal
             targetTurn={branchTargetTurn}
             session={selectedSession}
-            sessionDetail={sessionDetail}
+            sessionDetail={branchSessionDetail}
             draftAnnotations={draftAnnotations}
             feedbackTemplate={
               lang === "zh"
