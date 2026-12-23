@@ -272,9 +272,9 @@ export function BranchModal({
       worktree_base: worktreeBase,
       opening_prompt: combinedPrompt.length > 0 ? combinedPrompt : null,
       is_latest_turn: false,
-      open_in_new_window: isCodex
+      open_in_new_window: !isHandoffHarness
         ? (!worktreeDisabled && isolateWorktree) || openInNewWindow
-        : !isHandoffHarness,
+        : false,
     };
 
     try {
@@ -561,8 +561,8 @@ export function BranchModal({
               )}
             </section>
 
-            {/* Codex launch mode: default pastes `/resume <id>` in current dialog; optional new window */}
-            {isCodex && (
+            {/* Claude Code & Codex launch mode: default pastes `/resume <id>` in current dialog; optional new window */}
+            {!isHandoffHarness && (
               <section className="rounded-xl border nf-border bg-white/50 p-3 dark:bg-neutral-900/40">
                 <label
                   className={`flex items-start gap-2 select-none ${
@@ -585,7 +585,9 @@ export function BranchModal({
                     <span className="mt-0.5 text-[11px] text-neutral-500 dark:text-neutral-400">
                       {!worktreeDisabled && isolateWorktree
                         ? t("branchModal.openInNewWindowRequiredByWorktree")
-                        : t("branchModal.openInNewWindowHint")}
+                        : t("branchModal.openInNewWindowHint", {
+                            harness: isCodex ? "Codex" : "Claude Code",
+                          })}
                     </span>
                   </span>
                 </label>

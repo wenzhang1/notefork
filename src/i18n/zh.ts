@@ -156,7 +156,7 @@ export const zh = {
   "branchModal.noCommits": "未找到提交记录",
   "branchModal.openInNewWindowToggle": "在新终端窗口中打开分支会话",
   "branchModal.openInNewWindowHint":
-    "默认：直接向当前 Codex 对话框粘贴 `/resume <session_id>` 切换分支。",
+    "默认：直接向当前 {harness} 对话框粘贴 `/resume <session_id>` 切换分支。",
   "branchModal.openInNewWindowRequiredByWorktree":
     "启用 git worktree 代码隔离时需要在新窗口打开。",
   "branchModal.attachDrafts": "附加 {count} 条待发送批注",

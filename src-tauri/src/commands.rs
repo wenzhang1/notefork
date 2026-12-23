@@ -848,13 +848,17 @@ pub(crate) fn execute_branch_session(
     };
     store.insert_branch_edge(&edge).map_err(|e| e.to_string())?;
 
-    // Codex defaults to pasting `/resume <session_id>` into the active Codex dialog in Ghostty,
-    // unless the user explicitly chooses a new terminal window or enables git worktree isolation
-    // (which requires a new working directory).
-    let open_in_new_window =
-        req.harness != HarnessKind::Codex || req.isolate_worktree || req.open_in_new_window;
+    // Claude Code & Codex default to pasting `/resume <session_id>` into the active dialog in
+    // Ghostty, unless the user explicitly chooses a new terminal window or enables git worktree
+    // isolation (which requires a new working directory).
+    let open_in_new_window = req.isolate_worktree || req.open_in_new_window;
 
     if !open_in_new_window {
+        let cli_name = match req.harness {
+            HarnessKind::Codex => "Codex",
+            HarnessKind::Claude => "Claude Code",
+            HarnessKind::Antigravity | HarnessKind::Cursor => unreachable!(),
+        };
         let resume_slash = format!("/resume {}", forked.new_session_id);
         let copied = driver.set_clipboard(&resume_slash).is_ok();
         let trusted = driver.is_accessibility_trusted();
@@ -869,7 +873,7 @@ pub(crate) fn execute_branch_session(
         let message = if !trusted {
             if copied {
                 format!(
-                    "Accessibility permission is missing. Copied `{resume_slash}` to clipboard — paste it into Codex."
+                    "Accessibility permission is missing. Copied `{resume_slash}` to clipboard — paste it into {cli_name}."
                 )
             } else {
                 format!(
@@ -878,14 +882,17 @@ pub(crate) fn execute_branch_session(
             }
         } else if pasted {
             format!(
-                "Forked branch ready. Pasted `{resume_slash}` into Codex — press Enter to switch."
+                "Forked branch ready. Pasted `{resume_slash}` into {cli_name} — press Enter to switch."
             )
         } else if copied {
             format!(
-                "Forked branch ready. Copied `{resume_slash}` to clipboard — paste it into Codex."
+                "Forked branch ready. Copied `{resume_slash}` to clipboard — paste it into {cli_name}."
             )
         } else {
-            format!("Forked branch `{}` created, but failed to copy `{resume_slash}` to clipboard.", forked.new_session_id)
+            format!(
+                "Forked branch `{}` created, but failed to copy `{resume_slash}` to clipboard.",
+                forked.new_session_id
+            )
         };
 
         return Ok(BranchLaunchResult {
@@ -3441,5 +3448,79 @@ mod tests {
             untrusted.state.lock().unwrap().clipboard,
             vec![format!("/resume {untrusted_id}")]
         );
+
+        // 4. Claude Code also defaults to pasting `/resume <new_id>` when open_in_new_window = false.
+        let claude_dir = dir.path().join(".claude/projects/-tmp-repo");
+        fs::create_dir_all(&claude_dir).unwrap();
+        let claude_file = claude_dir.join("claude-orig.jsonl");
+        fs::write(
+            &claude_file,
+            [
+                json!({
+                    "type": "user",
+                    "uuid": "u1",
+                    "parentUuid": null,
+                    "sessionId": "claude-orig",
+                    "cwd": "/tmp/repo",
+                    "timestamp": "2026-12-23T01:00:00Z",
+                    "message": { "role": "user", "content": "Inspect PR" }
+                }),
+                json!({
+                    "type": "assistant",
+                    "uuid": "a1",
+                    "parentUuid": "u1",
+                    "sessionId": "claude-orig",
+                    "cwd": "/tmp/repo",
+                    "timestamp": "2026-12-23T01:00:02Z",
+                    "message": { "role": "assistant", "content": [{ "type": "text", "text": "Looks good." }] }
+                }),
+            ]
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let claude_roots = WatchRoots {
+            claude_projects: dir.path().join(".claude/projects"),
+            ..WatchRoots::default()
+        };
+        let claude_driver = StubDriver::new(true);
+        let claude_res = execute_branch_session(
+            &store,
+            &claude_roots,
+            dir.path(),
+            &claude_driver,
+            BranchRequest {
+                harness: HarnessKind::Claude,
+                source_session_id: "claude-orig".into(),
+                source_file_path: claude_file.to_string_lossy().into_owned(),
+                source_cwd: "/tmp/repo".into(),
+                target_turn_id: "u1".into(),
+                target_turn_index: 1,
+                target_anchor_id: "a1".into(),
+                label: "claude-inline".into(),
+                notes: "".into(),
+                excluded_turn_ids: vec![],
+                selected_turn_ids: vec![],
+                isolate_worktree: false,
+                worktree_base: None,
+                opening_prompt: None,
+                is_latest_turn: true,
+                open_in_new_window: false,
+            },
+            || {},
+        )
+        .unwrap();
+        let claude_new_id = claude_res.new_session_id.expect("new claude session id");
+        assert!(claude_res.message.contains("Claude Code"));
+        {
+            let st = claude_driver.state.lock().unwrap();
+            assert!(st.ghostty_spawns.is_empty());
+            assert_eq!(st.clipboard, vec![format!("/resume {claude_new_id}")]);
+            assert_eq!(st.activated, vec![GHOSTTY_BUNDLE_ID.to_string()]);
+            assert_eq!(st.pastes, vec![false]);
+        }
     }
 }

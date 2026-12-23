@@ -158,7 +158,7 @@ export const en = {
   "branchModal.noCommits": "No commits found",
   "branchModal.openInNewWindowToggle": "Open forked session in a new terminal window",
   "branchModal.openInNewWindowHint":
-    "Default: pastes `/resume <session_id>` into your current Codex dialog.",
+    "Default: pastes `/resume <session_id>` into your current {harness} dialog.",
   "branchModal.openInNewWindowRequiredByWorktree":
     "Required when isolating code in a git worktree.",
   "branchModal.attachDrafts": "Attach {count} draft comment(s)",
