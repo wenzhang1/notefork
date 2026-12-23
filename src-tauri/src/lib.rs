@@ -51,6 +51,12 @@ fn default_watch_roots(home: &PathBuf) -> WatchRoots {
         claude_projects: home.join(".claude").join("projects"),
         codex_sessions: home.join(".codex").join("sessions"),
         antigravity_brain: home.join(".gemini").join("antigravity").join("brain"),
+        cursor_projects: home.join(".cursor").join("projects"),
+        cursor_user_dir: home
+            .join("Library")
+            .join("Application Support")
+            .join("Cursor")
+            .join("User"),
     }
 }
 
@@ -84,6 +90,16 @@ fn match_summoned_session(
         return summaries
             .iter()
             .find(|s| s.harness == HarnessKind::Antigravity)
+            .cloned();
+    }
+    if bid == crate::macos::CURSOR_BUNDLE_ID
+        || bid.contains("cursor")
+        || name.contains("cursor")
+        || name.contains("grok build")
+    {
+        return summaries
+            .iter()
+            .find(|s| s.harness == HarnessKind::Cursor)
             .cloned();
     }
     if bid.contains("ghostty") || name.contains("ghostty") {
@@ -213,6 +229,12 @@ fn toggle_overlay(app: &AppHandle) {
         let name = app_info.name.to_ascii_lowercase();
         if bid.contains("antigravity") || name.contains("antigravity") {
             Some(HarnessKind::Antigravity)
+        } else if bid == crate::macos::CURSOR_BUNDLE_ID
+            || bid.contains("cursor")
+            || name.contains("cursor")
+            || name.contains("grok build")
+        {
+            Some(HarnessKind::Cursor)
         } else if bid.contains("ghostty") || name.contains("ghostty") {
             terminal_hint.as_ref().and_then(|h| h.harness)
         } else {
@@ -253,6 +275,7 @@ fn toggle_overlay(app: &AppHandle) {
         &mut fresh_candidates,
         Some(&state.watch_roots.codex_sessions),
         Some(&state.watch_roots.antigravity_brain),
+        Some(&state.watch_roots.cursor_user_dir),
     );
     if !fresh_candidates.is_empty() {
         crate::commands::merge_sessions_cache(&state.sessions_cache, fresh_candidates.clone());
@@ -431,6 +454,13 @@ pub fn run() {
                             .get(&session_id)
                             .is_some_and(|m| m.is_subagent)
                         }
+                        HarnessKind::Cursor => {
+                            crate::adapters::cursor::load_cursor_metadata(
+                                &watcher_roots.cursor_user_dir,
+                            )
+                            .get(&session_id)
+                            .is_some_and(|m| m.is_subagent)
+                        }
                         HarnessKind::Claude => false,
                     };
                     if is_subagent {
@@ -458,6 +488,26 @@ pub fn run() {
                         return;
                     }
                     if let Some(summary) = parse_session_summary(HarnessKind::Antigravity, &path) {
+                        upsert_session_cache_entry(&watcher_cache, summary);
+                    }
+                    let _ = watcher_handle.emit(
+                        "pending-link-candidate",
+                        PendingLinkCandidateEvent {
+                            session_id,
+                            path: path.to_string_lossy().into_owned(),
+                        },
+                    );
+                }
+                WatcherEvent::NewCursorSession { session_id, path } => {
+                    if crate::adapters::cursor::load_cursor_metadata(
+                        &watcher_roots.cursor_user_dir,
+                    )
+                    .get(&session_id)
+                    .is_some_and(|m| m.is_subagent)
+                    {
+                        return;
+                    }
+                    if let Some(summary) = parse_session_summary(HarnessKind::Cursor, &path) {
                         upsert_session_cache_entry(&watcher_cache, summary);
                     }
                     let _ = watcher_handle.emit(
@@ -677,5 +727,19 @@ mod tests {
         assert_eq!(match_summoned_session_id(Some(&chrome), &both), None);
         assert_eq!(match_summoned_session_id(Some(&vscode), &both), None);
         assert_eq!(match_summoned_session_id(None, &both), None);
+
+        let with_cursor = vec![
+            summary("c-1", HarnessKind::Claude, "2026-12-22T02:00:00Z"),
+            summary("cur-1", HarnessKind::Cursor, "2026-12-22T01:00:00Z"),
+        ];
+        let grok_build = FrontmostApp {
+            bundle_id: crate::macos::CURSOR_BUNDLE_ID.to_string(),
+            pid: 6,
+            name: "Grok Build".to_string(),
+        };
+        assert_eq!(
+            match_summoned_session_id(Some(&grok_build), &with_cursor).as_deref(),
+            Some("cur-1")
+        );
     }
 }

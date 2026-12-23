@@ -59,7 +59,10 @@ export const BranchTree = memo(function BranchTree({
           parent_turn_id: "",
           parent_turn_index: 0,
           harness: s.harness,
-          branch_kind: s.harness === "antigravity" ? "context_handoff" : "native_fork",
+          branch_kind:
+            s.harness === "antigravity" || s.harness === "cursor"
+              ? "context_handoff"
+              : "native_fork",
           label: s.branch_label ?? s.title,
           notes: "",
           worktree_path: s.worktree_path,

@@ -1,4 +1,4 @@
-export type HarnessKind = "claude" | "codex" | "antigravity";
+export type HarnessKind = "claude" | "codex" | "antigravity" | "cursor";
 
 export interface SessionSummary {
   id: string;

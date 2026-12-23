@@ -37,10 +37,15 @@ export function PendingLinkBanner({
   );
 
   const buildCandidates = (pending: PendingLink): CandidateOption[] => {
+    const parentHarness = sessions.find(
+      (s) => s.id === pending.parent_session_id,
+    )?.harness;
     const unmatched = sessions
       .filter(
         (s) =>
-          s.harness === "antigravity" &&
+          (parentHarness
+            ? s.harness === parentHarness
+            : s.harness === "antigravity" || s.harness === "cursor") &&
           !linkedChildIds.has(s.id) &&
           s.id !== pending.parent_session_id,
       )

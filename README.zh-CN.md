@@ -18,7 +18,7 @@
   <h3 align="center">NoteFork</h3>
 
   <p align="center">
-    面向 Claude Code、Codex 与 Antigravity 的 macOS 悬浮伴侣：像 Google Docs 一样划词批注，无损回溯并分叉对话。
+    面向 Claude Code、Codex、Antigravity 与 Cursor 的 macOS 悬浮伴侣：像 Google Docs 一样划词批注，无损回溯并分叉对话。
     <br />
     <a href="README.md">English</a> &middot; <strong>简体中文</strong>
     <br />
@@ -90,6 +90,7 @@
 | **Claude Code** | `~/.claude/projects/**/*.jsonl` | 剪贴板 + 自动粘贴至 Ghostty | 原生 JSONL 分叉 + `claude --resume` | 支持 |
 | **Codex** | `~/.codex/sessions/**/*.jsonl` + `state_5.sqlite` | 剪贴板 + 自动粘贴至 Ghostty | 原生 JSONL 分叉 + `codex resume` | 支持 |
 | **Antigravity** | `~/.gemini/antigravity/brain/*/transcript.jsonl` + `conversation_summaries.db` | 剪贴板 + 自动粘贴至 Antigravity | `/fork`（最新轮）或上下文交接 | 规划中 |
+| **Cursor / Grok Build** | `~/.cursor/projects/*/agent-transcripts/*/*.jsonl` + `state.vscdb` | 剪贴板 + 自动粘贴至 Cursor | 上下文交接（`Cmd+N` + 粘贴） | 规划中 |
 
 <p align="right">(<a href="#readme-top">返回顶部</a>)</p>
 

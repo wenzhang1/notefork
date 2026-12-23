@@ -10,7 +10,7 @@ use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::adapters::{antigravity, codex, parse_complete_lines, parse_summary_fast};
+use crate::adapters::{antigravity, codex, cursor, parse_complete_lines, parse_summary_fast};
 use crate::models::{HarnessKind, SessionPage, SessionSummary};
 
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(150);
@@ -35,11 +35,13 @@ pub enum WatcherError {
 
 pub type Result<T> = std::result::Result<T, WatcherError>;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WatchRoots {
     pub claude_projects: PathBuf,
     pub codex_sessions: PathBuf,
     pub antigravity_brain: PathBuf,
+    pub cursor_projects: PathBuf,
+    pub cursor_user_dir: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +52,10 @@ pub enum WatcherEvent {
         path: PathBuf,
     },
     NewAntigravitySession {
+        session_id: String,
+        path: PathBuf,
+    },
+    NewCursorSession {
         session_id: String,
         path: PathBuf,
     },
@@ -141,6 +147,18 @@ impl SessionIndexer {
             }
         }
 
+        let cursor_meta = cursor::load_cursor_metadata(&roots.cursor_user_dir);
+        let cursor_files: Vec<PathBuf> = discover_cursor_transcripts(&roots.cursor_projects)
+            .into_iter()
+            .filter(|(id, _path)| !cursor_meta.get(id).is_some_and(|m| m.is_subagent))
+            .map(|(_id, path)| path)
+            .collect();
+        for path in newest_by_mtime(cursor_files, max_per_harness) {
+            if let Ok(summary) = parse_summary_fast(HarnessKind::Cursor, &path) {
+                summaries.push(summary);
+            }
+        }
+
         summaries.sort_by(|a, b| {
             b.updated_at
                 .cmp(&a.updated_at)
@@ -212,6 +230,23 @@ impl SessionIndexer {
             }
         }
 
+        if include(HarnessKind::Cursor) {
+            let cursor_meta = cursor::load_cursor_metadata(&roots.cursor_user_dir);
+            for (composer_id, path) in discover_cursor_transcripts(&roots.cursor_projects) {
+                if cursor_meta.get(&composer_id).is_some_and(|m| m.is_subagent) {
+                    continue;
+                }
+                let mtime = fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                entries.push(CatalogEntry {
+                    mtime,
+                    harness: HarnessKind::Cursor,
+                    path,
+                });
+            }
+        }
+
         entries.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| b.path.cmp(&a.path)));
         entries
     }
@@ -236,6 +271,7 @@ impl SessionIndexer {
         if let Some(q) = query {
             let codex_titles = codex::load_codex_metadata_titles(&roots.codex_sessions);
             let agy_meta = antigravity::load_antigravity_metadata(&roots.antigravity_brain);
+            let cursor_meta = cursor::load_cursor_metadata(&roots.cursor_user_dir);
             let mut matched = Vec::new();
             let mut skipped = 0usize;
             let mut has_more = false;
@@ -254,12 +290,21 @@ impl SessionIndexer {
                         .get(&summary.id)
                         .and_then(|m| m.title.as_deref())
                         .unwrap_or(summary.title.as_str()),
+                    HarnessKind::Cursor => cursor_meta
+                        .get(&summary.id)
+                        .and_then(|m| m.title.as_deref())
+                        .unwrap_or(summary.title.as_str()),
                     HarnessKind::Claude => summary.title.as_str(),
                 };
                 let effective_cwd = if summary.harness == HarnessKind::Antigravity
                     && summary.cwd.is_empty()
                 {
                     agy_meta
+                        .get(&summary.id)
+                        .and_then(|m| m.cwd.as_deref())
+                        .unwrap_or("")
+                } else if summary.harness == HarnessKind::Cursor && summary.cwd.is_empty() {
+                    cursor_meta
                         .get(&summary.id)
                         .and_then(|m| m.cwd.as_deref())
                         .unwrap_or("")
@@ -378,6 +423,11 @@ impl SessionWatcher {
                 .into_iter()
                 .map(|(id, _path)| id)
                 .collect();
+        let known_cursor_ids: HashSet<String> =
+            discover_cursor_transcripts(&roots.cursor_projects)
+                .into_iter()
+                .map(|(id, _path)| id)
+                .collect();
 
         let normalized_roots = NormalizedRoots::from_watch_roots(&roots);
 
@@ -391,6 +441,7 @@ impl SessionWatcher {
             &roots.claude_projects,
             &roots.codex_sessions,
             &roots.antigravity_brain,
+            &roots.cursor_projects,
         ] {
             if dir.is_dir() {
                 watcher.watch(dir, RecursiveMode::Recursive)?;
@@ -404,6 +455,7 @@ impl SessionWatcher {
                     rx,
                     normalized_roots,
                     known_antigravity_ids,
+                    known_cursor_ids,
                     on_event,
                 );
             })?;
@@ -429,6 +481,7 @@ fn run_debounce_loop(
     rx: mpsc::Receiver<WatcherMsg>,
     roots: NormalizedRoots,
     mut known_antigravity_ids: HashSet<String>,
+    mut known_cursor_ids: HashSet<String>,
     on_event: impl Fn(WatcherEvent) + Send + 'static,
 ) {
     let mut pending: HashMap<PathBuf, Instant> = HashMap::new();
@@ -443,6 +496,7 @@ fn run_debounce_loop(
                     now,
                     &roots,
                     &mut known_antigravity_ids,
+                    &mut known_cursor_ids,
                     &mut tailer,
                     &on_event,
                 );
@@ -456,6 +510,7 @@ fn run_debounce_loop(
                         Instant::now(),
                         &roots,
                         &mut known_antigravity_ids,
+                        &mut known_cursor_ids,
                         &mut tailer,
                         &on_event,
                     );
@@ -493,6 +548,7 @@ fn flush_ready_paths(
     now: Instant,
     roots: &NormalizedRoots,
     known_antigravity_ids: &mut HashSet<String>,
+    known_cursor_ids: &mut HashSet<String>,
     tailer: &mut IncrementalTailer,
     on_event: &impl Fn(WatcherEvent),
 ) {
@@ -531,6 +587,31 @@ fn flush_ready_paths(
                     }
                 }
             }
+            HarnessKind::Cursor => {
+                let Some(session_id) = normalized_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                else {
+                    continue;
+                };
+                if known_cursor_ids.insert(session_id.clone()) {
+                    on_event(WatcherEvent::NewCursorSession {
+                        session_id: session_id.clone(),
+                        path: normalized_path.clone(),
+                    });
+                }
+                if let Ok(lines) = tailer.read_new_complete_lines(&normalized_path) {
+                    if !lines.is_empty() {
+                        on_event(WatcherEvent::SessionUpdated {
+                            harness,
+                            session_id,
+                            path: normalized_path,
+                        });
+                    }
+                }
+            }
             HarnessKind::Claude | HarnessKind::Codex => {
                 if let Ok(lines) = tailer.read_new_complete_lines(&normalized_path) {
                     if !lines.is_empty() {
@@ -545,7 +626,7 @@ fn flush_ready_paths(
                                     .and_then(|p| p.get("id").or_else(|| p.get("session_id")))
                                     .and_then(Value::as_str)
                             }),
-                            HarnessKind::Antigravity => unreachable!(),
+                            HarnessKind::Antigravity | HarnessKind::Cursor => unreachable!(),
                         };
                         on_event(WatcherEvent::SessionUpdated {
                             harness,
@@ -587,6 +668,7 @@ struct NormalizedRoots {
     claude_projects: WatchedRoot,
     codex_sessions: WatchedRoot,
     antigravity_brain: WatchedRoot,
+    cursor_projects: WatchedRoot,
 }
 
 impl NormalizedRoots {
@@ -595,6 +677,7 @@ impl NormalizedRoots {
             claude_projects: WatchedRoot::new(roots.claude_projects.clone()),
             codex_sessions: WatchedRoot::new(roots.codex_sessions.clone()),
             antigravity_brain: WatchedRoot::new(roots.antigravity_brain.clone()),
+            cursor_projects: WatchedRoot::new(roots.cursor_projects.clone()),
         }
     }
 
@@ -612,6 +695,11 @@ impl NormalizedRoots {
         if let Some((normalized, rel)) = self.antigravity_brain.normalize_relative(path) {
             if is_valid_antigravity_rel(rel) {
                 return Some((HarnessKind::Antigravity, normalized));
+            }
+        }
+        if let Some((normalized, rel)) = self.cursor_projects.normalize_relative(path) {
+            if is_valid_cursor_rel(rel) {
+                return Some((HarnessKind::Cursor, normalized));
             }
         }
         None
@@ -669,6 +757,73 @@ fn is_valid_antigravity_rel(rel: &Path) -> bool {
         && parts[1] == ".system_generated"
         && parts[2] == "logs"
         && parts[3] == "transcript.jsonl"
+}
+
+fn is_valid_cursor_rel(rel: &Path) -> bool {
+    if !is_valid_jsonl_rel(rel) {
+        return false;
+    }
+    let parts: Vec<&str> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    // Matches `<project>/agent-transcripts/<id>/<id>.jsonl` or `<project>/agent-transcripts/<id>.jsonl`
+    // while excluding any `subagents` subdirectory.
+    (parts.len() == 3 || parts.len() == 4)
+        && parts[1] == "agent-transcripts"
+        && !parts.contains(&"subagents")
+}
+
+fn discover_cursor_transcripts(projects_root: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(project_entries) = fs::read_dir(projects_root) else {
+        return Vec::new();
+    };
+    let mut results = Vec::new();
+    for proj in project_entries.flatten() {
+        let Ok(ft) = proj.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let Some(proj_name) = proj.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if proj_name.starts_with('.') {
+            continue;
+        }
+        let transcripts_dir = proj.path().join("agent-transcripts");
+        let Ok(entries) = fs::read_dir(&transcripts_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(eft) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.starts_with('.') || name_str == "subagents" {
+                continue;
+            }
+            let path = entry.path();
+            if eft.is_dir() {
+                let nested = path.join(format!("{name_str}.jsonl"));
+                if nested.is_file() {
+                    results.push((name_str.to_string(), nested));
+                }
+            } else if eft.is_file() && is_valid_jsonl_file_name(name_str) {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    results.push((stem.to_string(), path));
+                }
+            }
+        }
+    }
+    results
 }
 
 fn collect_jsonl_files(dir: &Path, skip_subagents: bool, out: &mut Vec<PathBuf>) {
@@ -860,6 +1015,7 @@ mod tests {
             claude_projects: dir.path().join("claude_projects"),
             codex_sessions: dir.path().join("codex_sessions"),
             antigravity_brain: dir.path().join("antigravity_brain"),
+            ..WatchRoots::default()
         };
 
         // Oldest: Claude (2026-12-22T01:00:00Z)
@@ -980,6 +1136,7 @@ mod tests {
             claude_projects: dir.path().join("claude_projects"),
             codex_sessions: dir.path().join("missing_codex"),
             antigravity_brain: dir.path().join("missing_ag"),
+            ..WatchRoots::default()
         };
 
         // Valid Claude session
@@ -1032,6 +1189,7 @@ mod tests {
             claude_projects: dir.path().join("claude_projects"),
             codex_sessions: dir.path().join("nonexistent_codex"),
             antigravity_brain: dir.path().join("antigravity_brain"),
+            ..WatchRoots::default()
         };
         fs::create_dir_all(&roots.claude_projects).unwrap();
         // Pre-existing Antigravity session should not emit NewAntigravitySession.
@@ -1102,6 +1260,7 @@ mod tests {
             claude_projects: dir.path().join("claude_projects"),
             codex_sessions: dir.path().join("codex_sessions"),
             antigravity_brain: dir.path().join("antigravity_brain"),
+            ..WatchRoots::default()
         };
         let session_file = roots.claude_projects.join("-tmp-repo").join("sess-burst.jsonl");
         write_jsonl(
@@ -1179,6 +1338,7 @@ mod tests {
             claude_projects: dir.path().join("claude"),
             codex_sessions: dir.path().join("codex"),
             antigravity_brain: dir.path().join("agy"),
+            ..WatchRoots::default()
         };
 
         // 2 MB+ Codex file with corrupt middle section (which full parse would fail on,
@@ -1284,6 +1444,7 @@ mod tests {
             claude_projects: dir.path().join("claude"),
             codex_sessions: dir.path().join("codex"),
             antigravity_brain: dir.path().join("agy"),
+            ..WatchRoots::default()
         };
 
         for i in 1..=4 {
@@ -1320,6 +1481,7 @@ mod tests {
             claude_projects: dir.path().join("claude"),
             codex_sessions: dir.path().join("codex"),
             antigravity_brain: dir.path().join("agy"),
+            ..WatchRoots::default()
         };
 
         for i in 1..=15 {
@@ -1455,6 +1617,7 @@ mod tests {
             claude_projects: claude_root,
             codex_sessions,
             antigravity_brain: agy_brain,
+            ..WatchRoots::default()
         };
         let mut cache = HashMap::new();
         let page = SessionIndexer::scan_page(&roots, None, 0, 20, None, &mut cache);
@@ -1466,5 +1629,61 @@ mod tests {
         assert!(!ids.contains("agent-sub123"));
         assert!(!ids.contains(sub_codex_id));
         assert!(!ids.contains("agy-sub"));
+    }
+
+    #[test]
+    fn discovers_cursor_agent_transcripts_and_skips_subagents() {
+        let dir = tempdir().unwrap();
+        let cursor_projects = dir.path().join(".cursor/projects");
+        let cursor_user_dir = dir.path().join("Cursor/User");
+        fs::create_dir_all(cursor_user_dir.join("globalStorage")).unwrap();
+
+        {
+            let conn =
+                rusqlite::Connection::open(cursor_user_dir.join("globalStorage/state.vscdb"))
+                    .unwrap();
+            conn.execute_batch(
+                "CREATE TABLE composerHeaders (composerId TEXT PRIMARY KEY, workspaceId TEXT, createdAt INTEGER, lastUpdatedAt INTEGER, isArchived INTEGER, isSubagent INTEGER, value TEXT);
+                 INSERT INTO composerHeaders VALUES ('cur-main', 'ws-1', 1797995304508, 1797995405324, 0, 0, '{\"name\":\"Cursor Main Chat\"}');
+                 INSERT INTO composerHeaders VALUES ('cur-sub', 'ws-1', 1797995304508, 1797995405324, 0, 1, '{\"name\":\"Cursor Subagent\"}');",
+            )
+            .unwrap();
+        }
+
+        write_jsonl(
+            &cursor_projects
+                .join("Users-dev-repo/agent-transcripts/cur-main/cur-main.jsonl"),
+            &[json!({
+                "role": "user",
+                "message": { "content": [{ "type": "text", "text": "<user_query>\nCheck git SHA\n</user_query>" }] }
+            })],
+        );
+        write_jsonl(
+            &cursor_projects
+                .join("Users-dev-repo/agent-transcripts/cur-sub/cur-sub.jsonl"),
+            &[json!({
+                "role": "user",
+                "message": { "content": [{ "type": "text", "text": "<user_query>\nSubagent\n</user_query>" }] }
+            })],
+        );
+        write_jsonl(
+            &cursor_projects
+                .join("Users-dev-repo/agent-transcripts/subagents/nested-sub.jsonl"),
+            &[json!({
+                "role": "user",
+                "message": { "content": [{ "type": "text", "text": "<user_query>\nNested\n</user_query>" }] }
+            })],
+        );
+
+        let roots = WatchRoots {
+            cursor_projects,
+            cursor_user_dir,
+            ..WatchRoots::default()
+        };
+        let mut cache = HashMap::new();
+        let page = SessionIndexer::scan_page(&roots, Some(HarnessKind::Cursor), 0, 10, None, &mut cache);
+        assert_eq!(page.sessions.len(), 1);
+        assert_eq!(page.sessions[0].id, "cur-main");
+        assert_eq!(page.sessions[0].harness, HarnessKind::Cursor);
     }
 }

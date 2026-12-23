@@ -9,10 +9,11 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 use uuid::Uuid;
 
-use crate::adapters::{antigravity, claude, codex, truncate_chars};
+use crate::adapters::{antigravity, claude, codex, cursor, truncate_chars};
 use crate::git;
 use crate::macos::{
-    self, DispatchRequest, PlatformDriver, ANTIGRAVITY_BUNDLE_ID, GHOSTTY_BUNDLE_ID,
+    self, DispatchRequest, PlatformDriver, ANTIGRAVITY_BUNDLE_ID, CURSOR_BUNDLE_ID,
+    GHOSTTY_BUNDLE_ID,
 };
 use crate::models::{
     Annotation, AssistantBlock, BranchEdge, BranchKind, BranchLaunchResult, BranchRequest,
@@ -113,6 +114,7 @@ impl SessionDetailCache {
         let (summary, turns) = match harness {
             HarnessKind::Claude => claude::parse_claude_session(path),
             HarnessKind::Antigravity => antigravity::parse_antigravity_session(path),
+            HarnessKind::Cursor => cursor::parse_cursor_session(path),
             HarnessKind::Codex => unreachable!(),
         }
         .map_err(|e| e.to_string())?;
@@ -437,7 +439,7 @@ pub(crate) fn normalize_shortcut(hotkey: &str) -> Result<Shortcut, String> {
 }
 
 fn enrich_summaries(store: &Store, summaries: &mut [SessionSummary]) {
-    enrich_summaries_with_roots(store, summaries, None, None);
+    enrich_summaries_with_roots(store, summaries, None, None, None);
 }
 
 pub(crate) fn enrich_summaries_with_roots(
@@ -445,6 +447,7 @@ pub(crate) fn enrich_summaries_with_roots(
     summaries: &mut [SessionSummary],
     codex_sessions_root: Option<&Path>,
     antigravity_brain_root: Option<&Path>,
+    cursor_user_dir: Option<&Path>,
 ) {
     let codex_titles = if summaries.iter().any(|s| s.harness == HarnessKind::Codex) {
         codex_sessions_root
@@ -460,6 +463,14 @@ pub(crate) fn enrich_summaries_with_roots(
     {
         antigravity_brain_root
             .map(antigravity::load_antigravity_metadata)
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
+    let cursor_meta = if summaries.iter().any(|s| s.harness == HarnessKind::Cursor) {
+        cursor_user_dir
+            .map(cursor::load_cursor_metadata)
             .unwrap_or_default()
     } else {
         HashMap::new()
@@ -496,6 +507,24 @@ pub(crate) fn enrich_summaries_with_roots(
                 if summary.cwd.is_empty() {
                     if let Some(ref cwd) = meta.cwd {
                         summary.cwd = cwd.clone();
+                    }
+                }
+            }
+        } else if summary.harness == HarnessKind::Cursor {
+            if let Some(meta) = cursor_meta.get(&summary.id) {
+                if let Some(ref title) = meta.title {
+                    if !title.is_empty() {
+                        summary.title = title.clone();
+                    }
+                }
+                if summary.cwd.is_empty() {
+                    if let Some(ref cwd) = meta.cwd {
+                        summary.cwd = cwd.clone();
+                    }
+                }
+                if let Some(ref ts) = meta.updated_at {
+                    if ts.as_str() > summary.updated_at.as_str() {
+                        summary.updated_at = ts.clone();
                     }
                 }
             }
@@ -556,6 +585,93 @@ pub(crate) fn execute_branch_session(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let now = Utc::now().to_rfc3339();
+
+    if req.harness == HarnessKind::Cursor {
+        if req.isolate_worktree {
+            return Err("Worktree isolation is not supported for Cursor in V1.".to_string());
+        }
+
+        let (_summary, turns) =
+            cursor::parse_cursor_session(Path::new(&req.source_file_path))
+                .map_err(|e| e.to_string())?;
+        let selected_ids: Vec<String> = if req.selected_turn_ids.is_empty() {
+            turns
+                .iter()
+                .filter(|t| t.index <= req.target_turn_index)
+                .map(|t| t.id.clone())
+                .collect()
+        } else {
+            req.selected_turn_ids.clone()
+        };
+
+        let handoff = cursor::build_cursor_handoff(
+            &turns,
+            &selected_ids,
+            DEFAULT_HANDOFF_CHAR_BUDGET,
+        );
+        let payload = match opening_prompt {
+            Some(prompt) if handoff.markdown.is_empty() => {
+                format!("## Opening Prompt\n{prompt}")
+            }
+            Some(prompt) => format!("{}\n\n## Opening Prompt\n{prompt}", handoff.markdown),
+            None => handoff.markdown.clone(),
+        };
+        if payload.trim().is_empty() {
+            return Err("No turns or opening prompt selected for Cursor handoff.".to_string());
+        }
+
+        let pending_link = PendingLink {
+            id: Uuid::new_v4().to_string(),
+            parent_session_id: req.source_session_id,
+            parent_turn_index: req.target_turn_index,
+            label,
+            notes: req.notes,
+            created_at: now,
+        };
+        store
+            .insert_pending_link(&pending_link)
+            .map_err(|e| e.to_string())?;
+
+        let copied = driver.set_clipboard(&payload).is_ok();
+        let opening_prompt_copied = opening_prompt.is_some() && copied;
+        on_before_switch();
+        let _ = driver.activate_app(CURSOR_BUNDLE_ID);
+
+        let trusted = driver.is_accessibility_trusted();
+        let pasted = if trusted && copied {
+            driver.send_cmd_n().is_ok() && driver.send_paste(false).is_ok()
+        } else {
+            false
+        };
+
+        let message = if !trusted {
+            if copied {
+                "Accessibility permission is missing. Context handoff copied to clipboard — press Cmd+N and Cmd+V in Cursor."
+                    .to_string()
+            } else {
+                "Accessibility permission is missing and failed to copy context handoff to clipboard."
+                    .to_string()
+            }
+        } else if pasted {
+            "Opened a new Cursor chat and pasted context handoff. Link it from the pending banner once detected."
+                .to_string()
+        } else if copied {
+            "Context handoff copied to clipboard and switched to Cursor.".to_string()
+        } else {
+            "Switched to Cursor, but failed to copy context handoff to clipboard.".to_string()
+        };
+
+        return Ok(BranchLaunchResult {
+            new_session_id: None,
+            branch_edge: None,
+            pending_link: Some(pending_link),
+            worktree: None,
+            handoff_markdown: Some(payload),
+            handoff_exceeds_budget: handoff.exceeds_budget,
+            opening_prompt_copied,
+            message,
+        });
+    }
 
     if req.harness == HarnessKind::Antigravity {
         if req.isolate_worktree {
@@ -741,7 +857,7 @@ pub(crate) fn execute_branch_session(
             &req.excluded_turn_ids,
             new_cwd,
         ),
-        HarnessKind::Antigravity => unreachable!(),
+        HarnessKind::Antigravity | HarnessKind::Cursor => unreachable!(),
     };
 
     let forked = match fork_res {
@@ -823,6 +939,37 @@ pub(crate) fn execute_return_to_branch(
     title: String,
     on_before_switch: impl FnOnce(),
 ) -> Result<ReturnBranchResult, String> {
+    if harness == HarnessKind::Cursor {
+        let identifier = if title.trim().is_empty() {
+            session_id.clone()
+        } else {
+            format!("{} ({session_id})", title.trim())
+        };
+        let copied = driver.set_clipboard(&identifier).is_ok();
+        on_before_switch();
+        driver
+            .activate_app(CURSOR_BUNDLE_ID)
+            .map_err(|e| e.to_string())?;
+        let (copied_identifier, message) = if copied {
+            (
+                Some(identifier),
+                "Switched to Cursor and copied conversation identifier to clipboard.".to_string(),
+            )
+        } else {
+            (
+                None,
+                "Switched to Cursor, but failed to copy conversation identifier to clipboard."
+                    .to_string(),
+            )
+        };
+        return Ok(ReturnBranchResult {
+            already_running: false,
+            activated_app: "Cursor".to_string(),
+            copied_identifier,
+            message,
+        });
+    }
+
     if harness == HarnessKind::Antigravity {
         let identifier = if title.trim().is_empty() {
             session_id.clone()
@@ -917,6 +1064,7 @@ pub(crate) fn list_sessions_from_cache(
         &mut summaries,
         Some(&watch_roots.codex_sessions),
         Some(&watch_roots.antigravity_brain),
+        Some(&watch_roots.cursor_user_dir),
     );
     summaries
 }
@@ -977,6 +1125,7 @@ pub async fn list_sessions_page(
             &mut page.sessions,
             Some(&watch_roots.codex_sessions),
             Some(&watch_roots.antigravity_brain),
+            Some(&watch_roots.cursor_user_dir),
         );
         if !page.sessions.is_empty() {
             merge_sessions_cache(&sessions_cache, page.sessions.clone());
@@ -997,6 +1146,7 @@ pub async fn get_session_detail(
     let detail_cache = Arc::clone(&state.detail_cache);
     let watch_roots_codex = state.watch_roots.codex_sessions.clone();
     let watch_roots_agy = state.watch_roots.antigravity_brain.clone();
+    let watch_roots_cursor = state.watch_roots.cursor_user_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let path = Path::new(&file_path);
         let mut cache = detail_cache
@@ -1011,7 +1161,12 @@ pub async fn get_session_detail(
             std::slice::from_mut(&mut summary),
             Some(&watch_roots_codex),
             Some(&watch_roots_agy),
+            Some(&watch_roots_cursor),
         );
+        if summary.harness == HarnessKind::Cursor && summary.last_context_tokens.is_none() {
+            summary.last_context_tokens =
+                cursor::load_cursor_context_tokens(&watch_roots_cursor, &summary.id);
+        }
         let git_repo_root = cache.cached_git_root(&summary.cwd);
         drop(cache);
 
@@ -1039,6 +1194,7 @@ pub async fn get_session_window(
     let detail_cache = Arc::clone(&state.detail_cache);
     let watch_roots_codex = state.watch_roots.codex_sessions.clone();
     let watch_roots_agy = state.watch_roots.antigravity_brain.clone();
+    let watch_roots_cursor = state.watch_roots.cursor_user_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let path = Path::new(&file_path);
         let mut cache = detail_cache
@@ -1058,7 +1214,12 @@ pub async fn get_session_window(
             std::slice::from_mut(&mut win.summary),
             Some(&watch_roots_codex),
             Some(&watch_roots_agy),
+            Some(&watch_roots_cursor),
         );
+        if win.summary.harness == HarnessKind::Cursor && win.summary.last_context_tokens.is_none() {
+            win.summary.last_context_tokens =
+                cursor::load_cursor_context_tokens(&watch_roots_cursor, &win.summary.id);
+        }
         if win.git_repo_root.is_none() && !win.summary.cwd.is_empty() {
             win.git_repo_root = cache.cached_git_root(&win.summary.cwd);
             win.is_git_repo = win.git_repo_root.is_some();
@@ -1317,12 +1478,24 @@ pub fn confirm_pending_link(
         .find(|p| p.id == pending_id)
         .ok_or_else(|| format!("Pending link not found: {pending_id}"))?;
 
+    let inferred_harness = state
+        .sessions_cache
+        .lock()
+        .ok()
+        .and_then(|guard| {
+            guard
+                .iter()
+                .find(|s| s.id == new_session_id || s.id == pending.parent_session_id)
+                .map(|s| s.harness)
+        })
+        .unwrap_or(HarnessKind::Antigravity);
+
     let edge = BranchEdge {
         child_session_id: new_session_id,
         parent_session_id: pending.parent_session_id,
         parent_turn_id: format!("turn-{}", pending.parent_turn_index),
         parent_turn_index: pending.parent_turn_index,
-        harness: HarnessKind::Antigravity,
+        harness: inferred_harness,
         branch_kind: BranchKind::ContextHandoff,
         label: pending.label,
         notes: pending.notes,
@@ -1765,6 +1938,7 @@ mod tests {
             claude_projects: dir.path().join("claude"),
             codex_sessions: dir.path().join("codex"),
             antigravity_brain: dir.path().join("agy"),
+            ..WatchRoots::default()
         };
         let worktrees_root = dir.path().join("wt");
         let store = Store::open_in_memory().unwrap();
@@ -1930,6 +2104,7 @@ mod tests {
             claude_projects: dir.path().join("claude"),
             codex_sessions: dir.path().join("codex"),
             antigravity_brain: dir.path().join("agy"),
+            ..WatchRoots::default()
         };
         let worktrees_root = dir.path().join("wt");
         let store = Store::open_in_memory().unwrap();
@@ -2127,6 +2302,7 @@ mod tests {
             claude_projects: dir.path().join("claude"),
             codex_sessions: dir.path().join("codex"),
             antigravity_brain: dir.path().join("agy"),
+            ..WatchRoots::default()
         };
         let worktrees_root = dir.path().join("wt");
         let ag_file = watch_roots
@@ -2293,6 +2469,7 @@ mod tests {
             claude_projects: dir.path().join("claude"),
             codex_sessions: dir.path().join("codex"),
             antigravity_brain: dir.path().join("agy"),
+            ..WatchRoots::default()
         };
         let store = Store::open_in_memory().unwrap();
         let cache = Mutex::new(Vec::new());

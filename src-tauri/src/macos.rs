@@ -11,6 +11,7 @@ pub use crate::models::{DispatchResult, DispatchStatus, FrontmostApp, HarnessKin
 
 pub const GHOSTTY_BUNDLE_ID: &str = "com.mitchellh.ghostty";
 pub const ANTIGRAVITY_BUNDLE_ID: &str = "com.google.antigravity";
+pub const CURSOR_BUNDLE_ID: &str = "com.todesktop.230313mzl4w4u92";
 pub const NOTEFORK_BUNDLE_ID: &str = "com.notefork.app";
 
 #[cfg(target_os = "macos")]
@@ -578,7 +579,9 @@ pub fn build_shell_resume_command(harness: HarnessKind, session_id: &str) -> Res
     match harness {
         HarnessKind::Claude => Ok(format!("claude --resume {quoted_id}")),
         HarnessKind::Codex => Ok(format!("codex resume {quoted_id}")),
-        HarnessKind::Antigravity => Err(MacOsError::UnsupportedHarness(harness)),
+        HarnessKind::Antigravity | HarnessKind::Cursor => {
+            Err(MacOsError::UnsupportedHarness(harness))
+        }
     }
 }
 
@@ -618,7 +621,9 @@ pub fn is_session_running(
     harness: HarnessKind,
     session_id: &str,
 ) -> bool {
-    if session_id.is_empty() || harness == HarnessKind::Antigravity {
+    if session_id.is_empty()
+        || matches!(harness, HarnessKind::Antigravity | HarnessKind::Cursor)
+    {
         return false;
     }
 
@@ -664,7 +669,7 @@ fn cmdline_matches_session(line: &str, harness: HarnessKind, session_id: &str) -
                 .any(|w| matches!(w[0].as_str(), "resume" | "--resume") && w[1] == session_id)
                 || tokens[1..].iter().any(|tok| tok == &resume_eq)
         }
-        HarnessKind::Antigravity => false,
+        HarnessKind::Antigravity | HarnessKind::Cursor => false,
     }
 }
 

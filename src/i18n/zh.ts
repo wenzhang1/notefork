@@ -7,6 +7,7 @@ export const zh = {
   "topBar.filter.claude": "Claude",
   "topBar.filter.codex": "Codex",
   "topBar.filter.antigravity": "AGY",
+  "topBar.filter.cursor": "Cursor",
   "topBar.sessionPlaceholder": "选择一个会话...",
   "topBar.searchSessions": "搜索会话...",
   "topBar.noSessions": "未找到会话",
@@ -122,6 +123,7 @@ export const zh = {
   "branchModal.cacheWarning":
     "裁剪中间轮次可精简上下文，但被裁剪轮次之后的 Prompt Cache 将重新计算。",
   "branchModal.handoffTurnsTitle": "选择要纳入 Antigravity 交接的轮次",
+  "branchModal.handoffTurnsTitleCursor": "选择要纳入 Cursor 交接的轮次",
   "branchModal.handoffBudgetWarning":
     "当前交接内容超出建议字符预算（{chars} 字符），建议取消勾选较早的轮次。",
   "branchModal.latestForkHint": "从最新一轮分叉时，将向 Antigravity 粘贴 /fork。",
