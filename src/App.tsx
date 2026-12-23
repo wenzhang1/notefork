@@ -187,7 +187,7 @@ export function App({
   const [latestCandidateSessionId, setLatestCandidateSessionId] = useState<string | null>(
     null,
   );
-  const [appVersion, setAppVersion] = useState<string>("0.1.0");
+  const [appVersion, setAppVersion] = useState<string>("0.2.0");
   const [updateStatus, setUpdateStatus] = useState<AppUpdateStatus>("idle");
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
