@@ -187,25 +187,50 @@ pub(crate) fn clean_antigravity_user_text_and_images(raw: &str) -> (String, Vec<
         }
     }
 
-    // Prefer the inner body of <USER_REQUEST>...</USER_REQUEST> when present.
+    // Prefer the inner body of <USER_REQUEST>...</USER_REQUEST> when present, while preserving
+    // meaningful prefix lines (e.g. "Comments on artifact URI: ... The user has approved this document.").
     let cleaned = if let Some(start) = raw.find("<USER_REQUEST>") {
+        let raw_prefix = &raw[..start];
+        let clean_prefix = strip_xml_block(
+            &strip_xml_block(
+                &strip_xml_block(raw_prefix, "<CONTEXT_SUMMARY>", "</CONTEXT_SUMMARY>"),
+                "<ADDITIONAL_METADATA>",
+                "</ADDITIONAL_METADATA>",
+            ),
+            "<USER_SETTINGS_CHANGE>",
+            "</USER_SETTINGS_CHANGE>",
+        );
+        let clean_prefix = clean_prefix.trim();
+
         let inner_start = start + "<USER_REQUEST>".len();
-        if let Some(rel_end) = raw[inner_start..].find("</USER_REQUEST>") {
+        let inner = if let Some(rel_end) = raw[inner_start..].find("</USER_REQUEST>") {
             raw[inner_start..inner_start + rel_end].trim().to_string()
         } else {
-            let without_meta = strip_xml_block(
+            strip_xml_block(
                 &raw[inner_start..],
                 "<ADDITIONAL_METADATA>",
                 "</ADDITIONAL_METADATA>",
-            );
-            without_meta.trim().to_string()
+            )
+            .trim()
+            .to_string()
+        };
+
+        match (clean_prefix.is_empty(), inner.is_empty()) {
+            (false, false) => format!("{clean_prefix}\n\n{inner}"),
+            (false, true) => clean_prefix.to_string(),
+            (true, _) => inner,
         }
     } else {
         let without_meta =
             strip_xml_block(raw, "<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>");
         let without_ctx =
             strip_xml_block(&without_meta, "<CONTEXT_SUMMARY>", "</CONTEXT_SUMMARY>");
-        without_ctx.trim().to_string()
+        let without_settings = strip_xml_block(
+            &without_ctx,
+            "<USER_SETTINGS_CHANGE>",
+            "</USER_SETTINGS_CHANGE>",
+        );
+        without_settings.trim().to_string()
     };
 
     (cleaned, images)
@@ -1183,5 +1208,16 @@ You can embed these images in an artifact if you need the USER to review them.
 
         let sub_meta = meta.get("conv-sub").unwrap();
         assert!(sub_meta.is_subagent);
+    }
+
+    #[test]
+    fn preserves_artifact_approval_prefix_when_user_request_tag_is_empty() {
+        let raw = "Comments on artifact URI: file:///Users/dev/design-spec.md\n\nThe user has approved this document.\n\n\n<USER_REQUEST>\n\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-22.\n</ADDITIONAL_METADATA>";
+        let (cleaned, images) = clean_antigravity_user_text_and_images(raw);
+        assert!(images.is_empty());
+        assert_eq!(
+            cleaned,
+            "Comments on artifact URI: file:///Users/dev/design-spec.md\n\nThe user has approved this document."
+        );
     }
 }

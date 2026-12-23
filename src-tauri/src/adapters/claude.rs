@@ -546,7 +546,70 @@ fn extract_human_user_images(rec: &Value) -> Vec<String> {
     images
 }
 
-fn extract_human_user_text(rec: &Value) -> Option<String> {
+fn is_compact_summary(rec: &Value) -> bool {
+    rec.get("isCompactSummary")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn rec_origin_kind(rec: &Value) -> Option<&str> {
+    rec.get("origin")
+        .and_then(|o| o.get("kind"))
+        .and_then(Value::as_str)
+}
+
+fn extract_xml_tag_body<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = text.find(&open)? + open.len();
+    let end = text[start..].find(&close)?;
+    let inner = text[start..start + end].trim();
+    (!inner.is_empty()).then_some(inner)
+}
+
+fn is_synthetic_claude_user_record(rec: &Value, raw_text: &str) -> bool {
+    if is_compact_summary(rec) {
+        return true;
+    }
+    if let Some(kind) = rec_origin_kind(rec) {
+        if matches!(
+            kind,
+            "task-notification" | "peer" | "auto-continuation" | "system"
+        ) {
+            return true;
+        }
+    }
+    let trimmed = raw_text.trim_start();
+    const SYNTHETIC_PREFIXES: &[&str] = &[
+        "<task-notification>",
+        "<local-command-stdout>",
+        "<local-command-stderr>",
+        "<local-command-caveat>",
+        "<system-reminder>",
+    ];
+    SYNTHETIC_PREFIXES.iter().any(|p| trimmed.starts_with(p))
+}
+
+fn clean_claude_slash_command(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !trimmed.contains("<command-name>") && !trimmed.contains("<command-message>") {
+        return None;
+    }
+    let cmd_name = extract_xml_tag_body(trimmed, "command-name")
+        .or_else(|| extract_xml_tag_body(trimmed, "command-message"))?;
+    let normalized = if cmd_name.starts_with('/') {
+        cmd_name.to_string()
+    } else {
+        format!("/{cmd_name}")
+    };
+    if let Some(args) = extract_xml_tag_body(trimmed, "command-args") {
+        Some(format!("{normalized} {args}"))
+    } else {
+        Some(normalized)
+    }
+}
+
+fn extract_raw_user_text(rec: &Value) -> Option<String> {
     if rec_type(rec) != Some("user") || is_sidechain(rec) || is_meta(rec) {
         return None;
     }
@@ -554,11 +617,7 @@ fn extract_human_user_text(rec: &Value) -> Option<String> {
     match content {
         Value::String(s) => {
             let trimmed = s.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
         }
         Value::Array(items) => {
             let parts: Vec<&str> = items
@@ -568,14 +627,71 @@ fn extract_human_user_text(rec: &Value) -> Option<String> {
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
                 .collect();
-            if parts.is_empty() {
-                None
-            } else {
-                Some(parts.join("\n\n"))
-            }
+            (!parts.is_empty()).then(|| parts.join("\n\n"))
         }
         _ => None,
     }
+}
+
+fn parse_synthetic_user_step(rec: &Value) -> Option<ToolCallSummary> {
+    let raw = extract_raw_user_text(rec)?;
+    if !is_synthetic_claude_user_record(rec, &raw) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    let id = rec_uuid(rec).unwrap_or("synthetic").to_string();
+
+    if rec_origin_kind(rec) == Some("task-notification") || trimmed.starts_with("<task-notification>") {
+        let status = extract_xml_tag_body(trimmed, "status").unwrap_or("completed");
+        let summary = extract_xml_tag_body(trimmed, "summary")
+            .unwrap_or("Background task notification");
+        let task_id = extract_xml_tag_body(trimmed, "task-id");
+        let input_summary = match task_id {
+            Some(tid) => truncate_chars(&format!("[{tid}] {summary}"), SUMMARY_MAX_CHARS),
+            None => truncate_chars(summary, SUMMARY_MAX_CHARS),
+        };
+        return Some(ToolCallSummary {
+            id,
+            name: "task-notification".to_string(),
+            input_summary,
+            output_summary: Some(status.to_string()),
+            is_error: status.eq_ignore_ascii_case("failed")
+                || status.eq_ignore_ascii_case("error"),
+        });
+    }
+
+    if let Some(stdout) = extract_xml_tag_body(trimmed, "local-command-stdout") {
+        return Some(ToolCallSummary {
+            id,
+            name: "local-command".to_string(),
+            input_summary: truncate_chars(stdout, SUMMARY_MAX_CHARS),
+            output_summary: None,
+            is_error: false,
+        });
+    }
+
+    if let Some(stderr) = extract_xml_tag_body(trimmed, "local-command-stderr") {
+        return Some(ToolCallSummary {
+            id,
+            name: "local-command".to_string(),
+            input_summary: truncate_chars(stderr, SUMMARY_MAX_CHARS),
+            output_summary: None,
+            is_error: true,
+        });
+    }
+
+    None
+}
+
+fn extract_human_user_text(rec: &Value) -> Option<String> {
+    let raw = extract_raw_user_text(rec)?;
+    if is_synthetic_claude_user_record(rec, &raw) {
+        return None;
+    }
+    if let Some(cmd) = clean_claude_slash_command(&raw) {
+        return Some(cmd);
+    }
+    Some(raw)
 }
 
 struct TurnMeta {
@@ -790,7 +906,16 @@ fn build_turns(records: &[Value], active_indices: &[usize]) -> Vec<Turn> {
 
         match rec_type(rec) {
             Some("assistant") => append_assistant_record(current, rec),
-            Some("user") => append_tool_results(current, rec),
+            Some("user") => {
+                if let Some(step) = parse_synthetic_user_step(rec) {
+                    current.tool_calls.push(step.clone());
+                    current
+                        .assistant_blocks
+                        .push(AssistantBlock::ToolCall { tool_call: step });
+                } else {
+                    append_tool_results(current, rec);
+                }
+            }
             _ => {}
         }
     }
@@ -1618,5 +1743,131 @@ Regular text #not-a-heading
             parse_claude_session(&file).unwrap().0.title,
             "My Renamed Session"
         );
+    }
+
+    #[test]
+    fn folds_task_notifications_compact_summaries_and_cleans_slash_commands() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("claude-synthetic.jsonl");
+        let records = vec![
+            user_text_record(
+                "u1",
+                None,
+                "sess-syn",
+                "/Users/dev/repo",
+                "2026-12-22T01:00:00Z",
+                "Run background review tasks",
+            ),
+            assistant_record(
+                "a1",
+                "u1",
+                "sess-syn",
+                "/Users/dev/repo",
+                "2026-12-22T01:00:02Z",
+                json!([{ "type": "text", "text": "Dispatched background agent." }]),
+                None,
+            ),
+            json!({
+                "type": "user",
+                "uuid": "tn1",
+                "parentUuid": "a1",
+                "sessionId": "sess-syn",
+                "cwd": "/Users/dev/repo",
+                "timestamp": "2026-12-22T01:01:00Z",
+                "origin": { "kind": "task-notification", "producer": "session-task" },
+                "message": {
+                    "role": "user",
+                    "content": "<task-notification>\n<task-id>a70faad</task-id>\n<status>failed</status>\n<summary>Agent \"Review R06-2 Task 9\" failed: HTTP 429</summary>\n</task-notification>"
+                }
+            }),
+            assistant_record(
+                "a2",
+                "tn1",
+                "sess-syn",
+                "/Users/dev/repo",
+                "2026-12-22T01:01:05Z",
+                json!([{ "type": "text", "text": "The background reviewer hit rate limit." }]),
+                None,
+            ),
+            json!({
+                "type": "system",
+                "subtype": "compact_boundary",
+                "uuid": "cb1",
+                "parentUuid": "a2",
+                "sessionId": "sess-syn",
+                "cwd": "/Users/dev/repo",
+                "timestamp": "2026-12-22T01:02:00Z"
+            }),
+            json!({
+                "type": "user",
+                "uuid": "cs1",
+                "parentUuid": "cb1",
+                "sessionId": "sess-syn",
+                "cwd": "/Users/dev/repo",
+                "timestamp": "2026-12-22T01:02:01Z",
+                "isCompactSummary": true,
+                "message": {
+                    "role": "user",
+                    "content": "This session is being continued from a previous conversation..."
+                }
+            }),
+            user_text_record(
+                "u2",
+                Some("cs1"),
+                "sess-syn",
+                "/Users/dev/repo",
+                "2026-12-22T01:03:00Z",
+                "<command-name>/statusline</command-name>\n<command-message>statusline</command-message>\n<command-args></command-args>",
+            ),
+            json!({
+                "type": "user",
+                "uuid": "lc1",
+                "parentUuid": "u2",
+                "sessionId": "sess-syn",
+                "cwd": "/Users/dev/repo",
+                "timestamp": "2026-12-22T01:03:01Z",
+                "message": {
+                    "role": "user",
+                    "content": "<local-command-stdout>Statusline updated.</local-command-stdout>"
+                }
+            }),
+            assistant_record(
+                "a3",
+                "lc1",
+                "sess-syn",
+                "/Users/dev/repo",
+                "2026-12-22T01:03:02Z",
+                json!([{ "type": "text", "text": "Done." }]),
+                None,
+            ),
+        ];
+        write_jsonl(&file, &records);
+
+        let fast = parse_claude_summary_fast(&file).unwrap();
+        assert_eq!(fast.turn_count, 2);
+        assert_eq!(fast.title, "Run background review tasks");
+
+        let (summary, turns) = parse_claude_session(&file).unwrap();
+        assert_eq!(summary.turn_count, 2);
+        assert_eq!(turns.len(), 2);
+
+        // Turn 1 absorbed the task-notification as a collapsed step and kept the follow-up answer
+        assert_eq!(turns[0].user_text, "Run background review tasks");
+        assert!(turns[0].is_before_compaction);
+        assert_eq!(turns[0].tool_calls.len(), 1);
+        assert_eq!(turns[0].tool_calls[0].name, "task-notification");
+        assert!(turns[0].tool_calls[0].is_error);
+        assert!(turns[0].tool_calls[0].input_summary.contains("Review R06-2 Task 9"));
+        assert_eq!(
+            turns[0].assistant_markdown,
+            "The background reviewer hit rate limit."
+        );
+
+        // Turn 2 is the cleaned slash command (with local-command-stdout folded as a step)
+        assert_eq!(turns[1].user_text, "/statusline");
+        assert!(!turns[1].is_before_compaction);
+        assert_eq!(turns[1].tool_calls.len(), 1);
+        assert_eq!(turns[1].tool_calls[0].name, "local-command");
+        assert_eq!(turns[1].tool_calls[0].input_summary, "Statusline updated.");
     }
 }

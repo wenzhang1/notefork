@@ -227,9 +227,39 @@ pub(crate) fn is_codex_system_preamble(text: &str) -> bool {
         "<collaboration_mode>",
         "<turn_aborted>",
         "<subagent_notification>",
+        "<codex_internal_context",
         "<AGENTS.md",
     ];
     PREFIXES.iter().any(|p| trimmed.starts_with(p))
+}
+
+fn is_codex_continuation_notice(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with("<codex_internal_context")
+        || trimmed.starts_with("<subagent_notification>")
+        || trimmed.starts_with("<turn_aborted>")
+}
+
+fn format_codex_question_reply(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let open = "<send_user_message_question_reply>";
+    let close = "</send_user_message_question_reply>";
+    let start = trimmed.find(open)? + open.len();
+    let end = trimmed[start..].find(close)?;
+    let json_body = trimmed[start..start + end].trim();
+    let items = serde_json::from_str::<Vec<Value>>(json_body).ok()?;
+    let mut answers = Vec::new();
+    for item in items {
+        if let Some(ans) = item
+            .get("answer")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            answers.push(ans.to_string());
+        }
+    }
+    (!answers.is_empty()).then(|| answers.join("\n\n"))
 }
 
 fn format_subagent_title(nickname: Option<&str>, agent_path: Option<&str>) -> Option<String> {
@@ -545,6 +575,7 @@ fn extract_codex_user_text_and_images(
 
     let raw_text = extract_content_text(Some(content_val), allowed_types).unwrap_or_default();
     let (cleaned_text, tag_images) = strip_codex_image_tags(&raw_text);
+    let cleaned_text = format_codex_question_reply(&cleaned_text).unwrap_or(cleaned_text);
     for img in tag_images {
         if seen.insert(img.clone()) {
             images.push(img);
@@ -787,6 +818,17 @@ pub fn parse_codex_indexed_incremental(
                                     &["input_text", "text"],
                                 )
                             {
+                                if user_images.is_empty() && is_codex_system_preamble(&user_text) {
+                                    if is_codex_continuation_notice(&user_text) {
+                                        cursor.pending_preamble_start = None;
+                                        cursor.pending_turn_id = None;
+                                        if let Some(current) = cursor.turns.last_mut() {
+                                            current.byte_end = line_end;
+                                            current.native_anchor_id = anchor_id;
+                                        }
+                                    }
+                                    continue;
+                                }
                                 let candidate_id = cursor
                                     .pending_turn_id
                                     .take()
@@ -1349,18 +1391,18 @@ pub fn parse_codex_summary_fast(path: &Path) -> Result<SessionSummary> {
                             payload.get("content"),
                             &["input_text", "text", "output_text"],
                         ) {
-                            turn_count += 1;
-                            if title.is_none() && !user_text.is_empty() {
-                                if !is_codex_system_preamble(&user_text) {
+                            if !is_codex_system_preamble(&user_text) {
+                                turn_count += 1;
+                                if title.is_none() && !user_text.is_empty() {
                                     let derived = derive_title(&user_text);
                                     if !derived.is_empty() {
                                         title = Some(derived);
                                     }
-                                } else if fallback_preamble_title.is_none() {
-                                    let derived = derive_title(&user_text);
-                                    if !derived.is_empty() {
-                                        fallback_preamble_title = Some(derived);
-                                    }
+                                }
+                            } else if title.is_none() && fallback_preamble_title.is_none() {
+                                let derived = derive_title(&user_text);
+                                if !derived.is_empty() {
+                                    fallback_preamble_title = Some(derived);
                                 }
                             }
                         }
@@ -1866,6 +1908,18 @@ fn analyze_records(records: &[Value]) -> Analysis {
                                     &["input_text", "text"],
                                 )
                             {
+                                if user_images.is_empty() && is_codex_system_preamble(&user_text) {
+                                    if is_codex_continuation_notice(&user_text) {
+                                        if let Some(current) = turns.last_mut() {
+                                            for p_idx in pending_preamble.drain(..) {
+                                                record_turn_id[p_idx] = Some(current.id.clone());
+                                            }
+                                            pending_turn_id = None;
+                                            attach_turn_record(current, &mut record_turn_id, rec, idx);
+                                        }
+                                    }
+                                    continue;
+                                }
                                 let candidate_id = pending_turn_id
                                     .take()
                                     .or_else(|| {
@@ -3183,5 +3237,108 @@ mod tests {
         let (full_summary, full_turns) = parse_codex_session(&path).unwrap();
         assert_eq!(full_summary.id, "01a27e0a-1590-7b32-a37f-141eec12b84e");
         assert_eq!(full_turns[0].user_images, indexed.turns[0].user_images);
+    }
+
+    #[test]
+    fn filters_system_preambles_and_formats_question_replies() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("rollout-preamble-filter.jsonl");
+        write_jsonl(
+            &path,
+            &[
+                json!({
+                    "timestamp": "2026-12-22T01:00:00Z",
+                    "type": "session_meta",
+                    "payload": { "id": "codex-clean", "cwd": "/Users/dev/SportsClub" }
+                }),
+                json!({
+                    "timestamp": "2026-12-22T01:00:01Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{ "type": "input_text", "text": "# AGENTS.md instructions for /Users/dev/SportsClub" }]
+                    }
+                }),
+                json!({
+                    "timestamp": "2026-12-22T01:00:02Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{ "type": "input_text", "text": "<environment_context>\n<cwd>/Users/dev/SportsClub</cwd>\n</environment_context>" }]
+                    }
+                }),
+                json!({
+                    "timestamp": "2026-12-22T01:00:03Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{ "type": "input_text", "text": "检查分支状态" }]
+                    }
+                }),
+                json!({
+                    "timestamp": "2026-12-22T01:00:04Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": "Checking branch..." }]
+                    }
+                }),
+                json!({
+                    "timestamp": "2026-12-22T01:00:05Z",
+                    "type": "event_msg",
+                    "payload": { "type": "task_started", "turn_id": "daemon-rec" }
+                }),
+                json!({
+                    "timestamp": "2026-12-22T01:00:06Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{ "type": "input_text", "text": "<codex_internal_context source=\"daemon_recovery\">Continue work</codex_internal_context>" }]
+                    }
+                }),
+                json!({
+                    "timestamp": "2026-12-22T01:00:07Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": "Recovered and finished." }]
+                    }
+                }),
+                json!({
+                    "timestamp": "2026-12-22T01:00:08Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{
+                            "type": "input_text",
+                            "text": "<send_user_message_question_reply>\n[{\"answer\":\"只做本地验收\",\"question\":\"是否允许 CI?\"}]\n</send_user_message_question_reply>"
+                        }]
+                    }
+                }),
+            ],
+        );
+
+        let fast = parse_codex_summary_fast(&path).unwrap();
+        assert_eq!(fast.turn_count, 2);
+        assert_eq!(fast.title, "检查分支状态");
+
+        let indexed = parse_codex_indexed(&path).unwrap();
+        assert_eq!(indexed.turns.len(), 2);
+        assert_eq!(indexed.turns[0].user_text, "检查分支状态");
+        assert!(indexed.turns[0].assistant_markdown.contains("Recovered and finished."));
+        assert_eq!(indexed.turns[1].user_text, "只做本地验收");
+
+        let (_s, full_turns) = parse_codex_session(&path).unwrap();
+        assert_eq!(full_turns.len(), 2);
+        assert_eq!(full_turns[0].user_text, "检查分支状态");
+        assert!(full_turns[0].assistant_markdown.contains("Recovered and finished."));
+        assert_eq!(full_turns[1].user_text, "只做本地验收");
     }
 }
