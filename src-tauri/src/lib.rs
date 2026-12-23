@@ -578,22 +578,37 @@ fn toggle_overlay(app: &AppHandle) {
         cached
     };
 
-    let (summoned_app_out, summoned_session_id_out, summoned_session_out, session_match_exact_out) = {
+    let (
+        summoned_app_out,
+        summoned_session_id_out,
+        summoned_session_out,
+        session_match_exact_out,
+        needs_initial_position,
+    ) = {
         let mut overlay = match state.overlay.lock() {
             Ok(guard) => guard,
             Err(_) => return,
         };
-        resolve_summon_state(
+        let needs_pos = !overlay.has_positioned;
+        overlay.has_positioned = true;
+        overlay.last_shown_at = Some(std::time::Instant::now());
+        let (a, sid, s, exact) = resolve_summon_state(
             &mut overlay,
             frontmost,
             &cached_summaries,
             terminal_hint.as_ref(),
             window_hint.as_ref(),
             cursor_active_id.as_deref(),
-        )
+        );
+        (a, sid, s, exact, needs_pos)
     };
 
-    resize_and_center_overlay(&window);
+    if needs_initial_position {
+        resize_and_center_overlay(&window);
+    } else {
+        let _ = window.set_always_on_top(true);
+        let _ = window.set_visible_on_all_workspaces(true);
+    }
     let _ = window.show();
     let _ = window.set_focus();
 
@@ -665,6 +680,7 @@ pub fn run() {
             summoned_session: None,
             session_match_exact: false,
             current_hotkey: Some(prefs.hotkey.clone()),
+            ..OverlayState::default()
         })),
         sessions_cache: Arc::clone(&sessions_cache),
         summary_by_path,
@@ -698,6 +714,9 @@ pub fn run() {
 
             if let Some(window) = app.get_webview_window("main") {
                 resize_and_center_overlay(&window);
+                if let Ok(mut overlay) = app.state::<AppState>().overlay.lock() {
+                    overlay.has_positioned = true;
+                }
             }
 
             setup_tray(&handle)?;
@@ -833,9 +852,29 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if window.label() == "main" {
-                if let WindowEvent::CloseRequested { api, .. } = event {
-                    api.prevent_close();
-                    let _ = window.hide();
+                match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                    WindowEvent::Focused(false) => {
+                        let state = window.state::<AppState>();
+                        let within_grace = state
+                            .overlay
+                            .lock()
+                            .ok()
+                            .and_then(|o| o.last_shown_at)
+                            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(350));
+                        let hide_on_blur = state
+                            .store
+                            .get_preferences()
+                            .map(|p| p.hide_on_blur)
+                            .unwrap_or(true);
+                        if hide_on_blur && !within_grace && window.is_visible().unwrap_or(false) {
+                            let _ = window.hide();
+                        }
+                    }
+                    _ => {}
                 }
             }
         })
@@ -849,6 +888,11 @@ pub fn run() {
             commands::list_annotations,
             commands::save_annotation,
             commands::delete_annotation,
+            commands::list_bookmarks,
+            commands::save_bookmark,
+            commands::delete_bookmark,
+            commands::set_locked_session_cmd,
+            commands::start_window_drag_cmd,
             commands::dispatch_feedback_cmd,
             commands::branch_session_cmd,
             commands::return_to_branch_cmd,
@@ -918,6 +962,7 @@ mod tests {
             summoned_session: None,
             session_match_exact: false,
             current_hotkey: Some("Option+Space".to_string()),
+            ..OverlayState::default()
         };
 
         // Without window hint: mtime fallback does NOT falsely lock summoned_session_id

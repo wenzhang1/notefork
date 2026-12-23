@@ -16,6 +16,8 @@ export interface BranchTreeProps {
   onSelectSession: (session: SessionSummary) => void;
   onReturnToBranch: (session: SessionSummary) => void;
   onCopySessionId?: (sessionId: string) => void;
+  lockedSessionId?: string | null;
+  onToggleLockSession?: (sessionId: string, label: string) => void;
   onDeleteBranch?: (
     childSessionId: string,
     label: string,
@@ -39,6 +41,8 @@ export const BranchTree = memo(function BranchTree({
   onSelectSession,
   onReturnToBranch,
   onCopySessionId,
+  lockedSessionId = null,
+  onToggleLockSession,
   onDeleteBranch,
   returningSessionId = null,
   deletingBranchId = null,
@@ -132,6 +136,7 @@ export const BranchTree = memo(function BranchTree({
     isRoot: boolean,
   ) => {
     const isCurrent = selectedSession?.id === node.id;
+    const isLocked = Boolean(lockedSessionId && lockedSessionId === node.id);
     const label =
       node.edge?.label ||
       node.session?.branch_label ||
@@ -181,6 +186,11 @@ export const BranchTree = memo(function BranchTree({
                   {t("branchTree.currentBadge")}
                 </span>
               )}
+              {isLocked && (
+                <span className="shrink-0 rounded bg-amber-500/20 px-1 py-0.5 text-[9.5px] font-medium text-amber-800 dark:text-amber-300">
+                  {t("branchTree.lockedBadge")}
+                </span>
+              )}
               {hasWorktree && (
                 <span className="shrink-0 rounded bg-emerald-500/15 px-1 py-0.5 text-[9.5px] font-semibold text-emerald-700 dark:text-emerald-300">
                   {t("branchTree.worktreeBadge")}
@@ -193,6 +203,34 @@ export const BranchTree = memo(function BranchTree({
               </span>
             )}
           </button>
+          {onToggleLockSession && (
+            <button
+              type="button"
+              data-testid={`lock-branch-${node.id}`}
+              aria-pressed={isLocked}
+              aria-label={
+                isLocked
+                  ? t("branchTree.unlockBranch")
+                  : t("branchTree.lockBranch")
+              }
+              title={
+                isLocked
+                  ? t("branchTree.unlockBranch")
+                  : t("branchTree.lockBranch")
+              }
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleLockSession(node.id, node.session?.title || label);
+              }}
+              className={`mt-1 shrink-0 rounded px-1 py-0.5 text-[9.5px] leading-none transition-opacity ${
+                isLocked
+                  ? "bg-amber-500/15 text-amber-700 opacity-100 dark:text-amber-300"
+                  : "text-neutral-400 opacity-0 hover:bg-black/[0.06] hover:text-neutral-700 focus:opacity-100 group-hover/branch:opacity-100 dark:hover:bg-white/[0.08] dark:hover:text-neutral-200"
+              }`}
+            >
+              {isLocked ? "🔒" : "🔓"}
+            </button>
+          )}
           {onCopySessionId && (
             <button
               type="button"

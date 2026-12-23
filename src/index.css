@@ -260,6 +260,20 @@ mark.nf-highlight-sent.nf-highlight-active {
   box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.38);
 }
 
+mark.nf-highlight-bookmark {
+  background-color: rgba(59, 130, 246, 0.14);
+  border-bottom: 1.5px solid rgba(59, 130, 246, 0.65);
+}
+
+mark.nf-highlight-bookmark:hover {
+  background-color: rgba(59, 130, 246, 0.24);
+}
+
+mark.nf-highlight-bookmark.nf-highlight-active {
+  background-color: rgba(59, 130, 246, 0.3);
+  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.42);
+}
+
 sup.nf-highlight-badge {
   display: inline-flex;
   align-items: center;
@@ -288,6 +302,11 @@ sup.nf-highlight-badge:hover {
 sup.nf-highlight-badge-sent {
   background: var(--nf-badge-sent-bg);
   color: var(--nf-badge-sent-fg);
+}
+
+sup.nf-highlight-badge-bookmark {
+  background: rgba(59, 130, 246, 0.9);
+  color: #ffffff;
 }
 
 .nf-card-pulse {

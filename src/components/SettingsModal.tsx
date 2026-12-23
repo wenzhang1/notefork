@@ -28,6 +28,15 @@ export function SettingsModal({
   const [hideDockIcon, setHideDockIcon] = useState(
     Boolean(preferences.hide_dock_icon),
   );
+  const [autoExpandOnScroll, setAutoExpandOnScroll] = useState(
+    Boolean(preferences.auto_expand_on_scroll),
+  );
+  const [hideOnBlur, setHideOnBlur] = useState(
+    preferences.hide_on_blur !== false,
+  );
+  const [windowDraggable, setWindowDraggable] = useState(
+    preferences.window_draggable !== false,
+  );
   const [defaultTerminal, setDefaultTerminal] = useState<DefaultTerminal>(() =>
     normalizeDefaultTerminal(preferences.default_terminal),
   );
@@ -41,6 +50,9 @@ export function SettingsModal({
     setLanguage(normalizeLang(preferences.language));
     setAutoEnter(Boolean(preferences.auto_enter));
     setHideDockIcon(Boolean(preferences.hide_dock_icon));
+    setAutoExpandOnScroll(Boolean(preferences.auto_expand_on_scroll));
+    setHideOnBlur(preferences.hide_on_blur !== false);
+    setWindowDraggable(preferences.window_draggable !== false);
     setDefaultTerminal(normalizeDefaultTerminal(preferences.default_terminal));
     setTemplateEn(preferences.feedback_template_en);
     setTemplateZh(preferences.feedback_template_zh);
@@ -86,6 +98,9 @@ export function SettingsModal({
       auto_enter: autoEnter,
       hide_dock_icon: hideDockIcon,
       default_terminal: defaultTerminal,
+      auto_expand_on_scroll: autoExpandOnScroll,
+      hide_on_blur: hideOnBlur,
+      window_draggable: windowDraggable,
       feedback_template_en: templateEn,
       feedback_template_zh: templateZh,
     };
@@ -221,6 +236,42 @@ export function SettingsModal({
                 />
                 <span className="font-medium text-neutral-800 dark:text-neutral-100">
                   {t("settings.hideDockIcon")}
+                </span>
+              </label>
+
+              <label className="flex cursor-pointer items-center gap-2 select-none">
+                <input
+                  type="checkbox"
+                  checked={autoExpandOnScroll}
+                  onChange={(e) => setAutoExpandOnScroll(e.target.checked)}
+                  className="rounded border-neutral-300 text-blue-600"
+                />
+                <span className="font-medium text-neutral-800 dark:text-neutral-100">
+                  {t("settings.autoExpandOnScroll")}
+                </span>
+              </label>
+
+              <label className="flex cursor-pointer items-center gap-2 select-none">
+                <input
+                  type="checkbox"
+                  checked={hideOnBlur}
+                  onChange={(e) => setHideOnBlur(e.target.checked)}
+                  className="rounded border-neutral-300 text-blue-600"
+                />
+                <span className="font-medium text-neutral-800 dark:text-neutral-100">
+                  {t("settings.hideOnBlur")}
+                </span>
+              </label>
+
+              <label className="flex cursor-pointer items-center gap-2 select-none">
+                <input
+                  type="checkbox"
+                  checked={windowDraggable}
+                  onChange={(e) => setWindowDraggable(e.target.checked)}
+                  className="rounded border-neutral-300 text-blue-600"
+                />
+                <span className="font-medium text-neutral-800 dark:text-neutral-100">
+                  {t("settings.windowDraggable")}
                 </span>
               </label>
             </div>

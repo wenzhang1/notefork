@@ -15,7 +15,7 @@ use crate::macos::{
     self, DispatchRequest, PlatformDriver, TerminalApp, ANTIGRAVITY_BUNDLE_ID, CURSOR_BUNDLE_ID,
 };
 use crate::models::{
-    Annotation, AssistantBlock, BranchEdge, BranchKind, BranchLaunchResult, BranchRequest,
+    Annotation, AssistantBlock, Bookmark, BranchEdge, BranchKind, BranchLaunchResult, BranchRequest,
     DispatchResult, DispatchStatus, FrontmostApp, GitCommitInfo, HarnessKind, OverlayContext,
     PendingLink, ReturnBranchResult, SessionDetail, SessionPage, SessionSummary, SessionWindow,
     Turn, TurnOutlineItem, TurnStepsPayload, UserPreferences, WorktreeBase, WorktreeStatus,
@@ -360,6 +360,8 @@ pub struct OverlayState {
     pub summoned_session: Option<SessionSummary>,
     pub session_match_exact: bool,
     pub current_hotkey: Option<String>,
+    pub last_shown_at: Option<std::time::Instant>,
+    pub has_positioned: bool,
 }
 
 pub struct AppState {
@@ -1499,6 +1501,57 @@ pub fn save_annotation(ann: Annotation, state: State<'_, AppState>) -> Result<()
 #[tauri::command(rename_all = "snake_case")]
 pub fn delete_annotation(id: String, state: State<'_, AppState>) -> Result<(), String> {
     state.store.delete_annotation(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn list_bookmarks(
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<Bookmark>, String> {
+    state
+        .store
+        .list_bookmarks(&session_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn save_bookmark(bookmark: Bookmark, state: State<'_, AppState>) -> Result<(), String> {
+    state
+        .store
+        .upsert_bookmark(&bookmark)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn delete_bookmark(id: String, state: State<'_, AppState>) -> Result<(), String> {
+    state.store.delete_bookmark(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn set_locked_session_cmd(
+    session_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state
+        .store
+        .set_locked_session_id(session_id.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn start_window_drag_cmd(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let draggable = state
+        .store
+        .get_preferences()
+        .map(|p| p.window_draggable)
+        .unwrap_or(true);
+    if !draggable {
+        return Ok(());
+    }
+    window.start_dragging().map_err(|e| e.to_string())
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
@@ -3327,6 +3380,7 @@ mod tests {
             summoned_session: Some(child.clone()),
             session_match_exact: true,
             current_hotkey: None,
+            ..OverlayState::default()
         });
 
         execute_delete_branch_edge(

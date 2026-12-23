@@ -7,6 +7,7 @@ export interface CommentPopoverProps {
   initialBody?: string;
   position: { top: number; left: number } | null;
   onSave: (body: string) => void;
+  onSaveBookmark?: (note: string) => void;
   onCancel: () => void;
 }
 
@@ -16,6 +17,7 @@ export function CommentPopover({
   initialBody = "",
   position,
   onSave,
+  onSaveBookmark,
   onCancel,
 }: CommentPopoverProps) {
   const { t } = useI18n();
@@ -96,6 +98,16 @@ export function CommentPopover({
         className="w-full resize-none rounded-lg border nf-border bg-neutral-50 px-2.5 py-2 text-xs text-neutral-900 outline-none focus:border-blue-500/60 dark:bg-neutral-800 dark:text-neutral-100"
       />
       <div className="mt-2 flex items-center justify-end gap-2">
+        {mode === "add" && onSaveBookmark && (
+          <button
+            type="button"
+            data-testid="popover-save-bookmark"
+            onClick={() => onSaveBookmark(body.trim())}
+            className="mr-auto rounded-md border border-blue-500/35 bg-blue-500/10 px-2.5 py-1 text-xs font-medium text-blue-700 transition-colors hover:bg-blue-500/20 dark:text-blue-300"
+          >
+            {t("commentPopover.saveBookmark")}
+          </button>
+        )}
         <button
           type="button"
           onClick={onCancel}

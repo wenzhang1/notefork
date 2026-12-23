@@ -32,6 +32,7 @@ import { tauriApi } from "../lib/tauriApi";
 import { CommentPopover } from "./CommentPopover";
 import type {
   Annotation,
+  Bookmark,
   SessionSummary,
   ToolCallSummary,
   Turn,
@@ -47,16 +48,22 @@ export interface MarkdownReaderProps {
   isLoadingTurnWindow?: boolean;
   loadedStepsByTurn?: Record<string, TurnStepsPayload>;
   annotations: Annotation[];
+  bookmarks?: Bookmark[];
   activeTurnId?: string | null;
   activeAnnotationId: string | null;
+  activeBookmarkId?: string | null;
+  autoExpandOnScroll?: boolean;
   scrollRequestNonce?: number;
   isLoading?: boolean;
   onCreateAnnotation: (anchor: TextAnchor, body: string) => void;
+  onCreateBookmark?: (anchor: TextAnchor, note: string) => void;
   onSelectAnnotation: (annotationId: string) => void;
+  onSelectBookmark?: (bookmarkId: string) => void;
   onActiveTurnChange?: (turnId: string) => void;
   onOpenBranchModal: (turn: Turn) => void;
   onLoadEarlierTurns?: () => void;
   onLoadNewerTurns?: () => void;
+  onJumpToLatest?: () => void;
   onLoadTurnSteps?: (turnId: string) => Promise<void>;
   onPopoverOpenChange?: (open: boolean) => void;
   scrollContainerRef?: RefObject<HTMLDivElement | null>;
@@ -278,15 +285,17 @@ function collectTextSegments(container: HTMLElement): TextSegment[] {
   return segments;
 }
 
+type HighlightVariant = "draft" | "sent" | "bookmark";
+
 function applyHighlightRange(
   container: HTMLElement,
   rangeStart: number,
   rangeEnd: number,
-  annotationId: string,
+  itemId: string,
   displayNumber: number | null,
-  isSent: boolean,
+  variant: HighlightVariant,
   isActive: boolean,
-  onSelect: (annotationId: string) => void,
+  onSelect: (id: string) => void,
 ): HTMLElement | null {
   const segments = collectTextSegments(container);
   const overlapping = segments.filter(
@@ -317,15 +326,20 @@ function applyHighlightRange(
     }
 
     const mark = container.ownerDocument.createElement("mark");
-    mark.setAttribute("data-nf-mark", annotationId);
-    if (isSent) {
-      mark.setAttribute("data-nf-status", "sent");
+    mark.setAttribute("data-nf-mark", itemId);
+    if (variant !== "draft") {
+      mark.setAttribute("data-nf-status", variant);
     }
-    const baseClass = isSent ? "nf-highlight nf-highlight-sent" : "nf-highlight";
+    const baseClass =
+      variant === "sent"
+        ? "nf-highlight nf-highlight-sent"
+        : variant === "bookmark"
+          ? "nf-highlight nf-highlight-bookmark"
+          : "nf-highlight";
     mark.className = isActive ? `${baseClass} nf-highlight-active` : baseClass;
     mark.addEventListener("click", (e) => {
       e.stopPropagation();
-      onSelect(annotationId);
+      onSelect(itemId);
     });
 
     targetNode.parentNode?.insertBefore(mark, targetNode);
@@ -339,16 +353,22 @@ function applyHighlightRange(
 
   if (lastMark) {
     const badge = container.ownerDocument.createElement("sup");
-    badge.setAttribute("data-nf-badge", annotationId);
-    badge.className = isSent
-      ? "nf-highlight-badge nf-highlight-badge-sent"
-      : "nf-highlight-badge";
-    badge.textContent = isSent
-      ? "✓"
-      : toSubscriptNumber(displayNumber ?? 1);
+    badge.setAttribute("data-nf-badge", itemId);
+    badge.className =
+      variant === "sent"
+        ? "nf-highlight-badge nf-highlight-badge-sent"
+        : variant === "bookmark"
+          ? "nf-highlight-badge nf-highlight-badge-bookmark"
+          : "nf-highlight-badge";
+    badge.textContent =
+      variant === "sent"
+        ? "✓"
+        : variant === "bookmark"
+          ? "★"
+          : toSubscriptNumber(displayNumber ?? 1);
     badge.addEventListener("click", (e) => {
       e.stopPropagation();
-      onSelect(annotationId);
+      onSelect(itemId);
     });
     lastMark.parentNode?.insertBefore(badge, lastMark.nextSibling);
   }
@@ -361,10 +381,13 @@ interface HighlightableProseBlockProps {
   text: string;
   isIntermediate: boolean;
   annotations: Annotation[];
+  bookmarks: Bookmark[];
   annotationNumberById: Record<string, number>;
   activeAnnotationId: string | null;
+  activeBookmarkId: string | null;
   scrollRequestNonce: number;
   onSelectAnnotation: (annotationId: string) => void;
+  onSelectBookmark?: (bookmarkId: string) => void;
   onSelectionCapture: (container: HTMLElement, turnId: string) => void;
 }
 
@@ -373,10 +396,13 @@ const HighlightableProseBlock = memo(function HighlightableProseBlock({
   text,
   isIntermediate,
   annotations,
+  bookmarks,
   annotationNumberById,
   activeAnnotationId,
+  activeBookmarkId,
   scrollRequestNonce,
   onSelectAnnotation,
+  onSelectBookmark,
   onSelectionCapture,
 }: HighlightableProseBlockProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -390,33 +416,50 @@ const HighlightableProseBlock = memo(function HighlightableProseBlock({
     }
 
     const { turnText, blockBase, blockEnd } = getTurnProseLayout(el, turnId);
-    const sortedAsc = annotations
-      .map((ann) => {
-        const match = resolveAnchorRange(turnText, ann);
-        if (!match || match.start < blockBase || match.end > blockEnd) {
-          return null;
-        }
-        return {
-          ann,
-          start: match.start - blockBase,
-          end: match.end - blockBase,
-        };
-      })
-      .filter(
-        (entry): entry is { ann: Annotation; start: number; end: number } =>
-          entry !== null,
-      )
-      .sort(
-        (a, b) =>
-          (a.ann.status === "draft" ? 0 : 1) -
-            (b.ann.status === "draft" ? 0 : 1) ||
-          a.start - b.start ||
-          a.end - b.end,
-      );
+    type HighlightCandidate = {
+      id: string;
+      variant: HighlightVariant;
+      priority: number;
+      start: number;
+      end: number;
+    };
 
-    // Avoid overlapping DOM splits corrupting adjacent ranges; keep drafts first, then earlier-start ranges.
-    const accepted: Array<{ ann: Annotation; start: number; end: number }> = [];
-    for (const candidate of sortedAsc) {
+    const candidates: HighlightCandidate[] = [];
+    for (const ann of annotations) {
+      const match = resolveAnchorRange(turnText, ann);
+      if (!match || match.start < blockBase || match.end > blockEnd) {
+        continue;
+      }
+      const isSent = ann.status === "sent";
+      candidates.push({
+        id: ann.id,
+        variant: isSent ? "sent" : "draft",
+        priority: isSent ? 2 : 0,
+        start: match.start - blockBase,
+        end: match.end - blockBase,
+      });
+    }
+    for (const bm of bookmarks) {
+      const match = resolveAnchorRange(turnText, bm);
+      if (!match || match.start < blockBase || match.end > blockEnd) {
+        continue;
+      }
+      candidates.push({
+        id: bm.id,
+        variant: "bookmark",
+        priority: 1,
+        start: match.start - blockBase,
+        end: match.end - blockBase,
+      });
+    }
+
+    candidates.sort(
+      (a, b) => a.priority - b.priority || a.start - b.start || a.end - b.end,
+    );
+
+    // Avoid overlapping DOM splits corrupting adjacent ranges; keep drafts, then bookmarks, then sent.
+    const accepted: HighlightCandidate[] = [];
+    for (const candidate of candidates) {
       const overlaps = accepted.some(
         (item) => candidate.start < item.end && candidate.end > item.start,
       );
@@ -430,26 +473,36 @@ const HighlightableProseBlock = memo(function HighlightableProseBlock({
 
     let activeMark: HTMLElement | null = null;
     for (const item of accepted) {
-      const isSent = item.ann.status === "sent";
-      const displayNum = isSent ? null : (annotationNumberById[item.ann.id] ?? 1);
-      const isActive = item.ann.id === activeAnnotationId;
+      const displayNum =
+        item.variant === "draft" ? (annotationNumberById[item.id] ?? 1) : null;
+      const isActive =
+        item.variant === "bookmark"
+          ? item.id === activeBookmarkId
+          : item.id === activeAnnotationId;
       const firstMark = applyHighlightRange(
         el,
         item.start,
         item.end,
-        item.ann.id,
+        item.id,
         displayNum,
-        isSent,
+        item.variant,
         isActive,
-        onSelectAnnotation,
+        item.variant === "bookmark"
+          ? (id) => onSelectBookmark?.(id)
+          : onSelectAnnotation,
       );
       if (isActive && firstMark) {
         activeMark = firstMark;
       }
     }
 
-    const scrollKey = `${activeAnnotationId ?? ""}:${scrollRequestNonce}`;
-    if (activeMark && activeAnnotationId && scrollKey !== lastScrolledKeyRef.current) {
+    const activeTargetKey = activeBookmarkId
+      ? `bm:${activeBookmarkId}`
+      : activeAnnotationId
+        ? `ann:${activeAnnotationId}`
+        : "";
+    const scrollKey = `${activeTargetKey}:${scrollRequestNonce}`;
+    if (activeMark && activeTargetKey && scrollKey !== lastScrolledKeyRef.current) {
       lastScrolledKeyRef.current = scrollKey;
       activeMark.scrollIntoView?.({ behavior: "smooth", block: "center" });
     }
@@ -460,10 +513,13 @@ const HighlightableProseBlock = memo(function HighlightableProseBlock({
   }, [
     turnId,
     annotations,
+    bookmarks,
     annotationNumberById,
     activeAnnotationId,
+    activeBookmarkId,
     scrollRequestNonce,
     onSelectAnnotation,
+    onSelectBookmark,
     contentHash,
   ]);
 
@@ -750,11 +806,14 @@ interface TurnArticleProps {
   isExpanded: boolean;
   onToggleExpand: (turnId: string) => void;
   turnAnnotations: Annotation[];
+  turnBookmarks: Bookmark[];
   annotationNumberById: Record<string, number>;
   activeAnnotationId: string | null;
+  activeBookmarkId: string | null;
   scrollRequestNonce: number;
   loadedSteps?: TurnStepsPayload;
   onSelectAnnotation: (annotationId: string) => void;
+  onSelectBookmark?: (bookmarkId: string) => void;
   onSelectionCapture: (container: HTMLElement, turnId: string) => void;
   onOpenBranchModal: (turn: Turn) => void;
   onLoadTurnSteps?: (turnId: string) => Promise<void>;
@@ -766,11 +825,14 @@ const TurnArticle = memo(function TurnArticle({
   isExpanded,
   onToggleExpand,
   turnAnnotations,
+  turnBookmarks,
   annotationNumberById,
   activeAnnotationId,
+  activeBookmarkId,
   scrollRequestNonce,
   loadedSteps,
   onSelectAnnotation,
+  onSelectBookmark,
   onSelectionCapture,
   onOpenBranchModal,
   onLoadTurnSteps,
@@ -871,6 +933,11 @@ const TurnArticle = memo(function TurnArticle({
             {t("turnOutline.commentCount", { count: turnAnnotations.length })}
           </span>
         )}
+        {turnBookmarks.length > 0 && (
+          <span className="shrink-0 rounded-full bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-blue-700 dark:text-blue-300">
+            ★ {turnBookmarks.length}
+          </span>
+        )}
         {ctxBadge && (
           <span
             title={tooltip}
@@ -950,10 +1017,13 @@ const TurnArticle = memo(function TurnArticle({
                 text={group.text}
                 isIntermediate={group.isIntermediate}
                 annotations={turnAnnotations}
+                bookmarks={turnBookmarks}
                 annotationNumberById={annotationNumberById}
                 activeAnnotationId={activeAnnotationId}
+                activeBookmarkId={activeBookmarkId}
                 scrollRequestNonce={scrollRequestNonce}
                 onSelectAnnotation={onSelectAnnotation}
+                onSelectBookmark={onSelectBookmark}
                 onSelectionCapture={onSelectionCapture}
               />
             ),
@@ -966,6 +1036,7 @@ const TurnArticle = memo(function TurnArticle({
 });
 
 const EMPTY_ANNOTATIONS: Annotation[] = [];
+const EMPTY_BOOKMARKS: Bookmark[] = [];
 
 export const MarkdownReader = memo(function MarkdownReader({
   session,
@@ -976,16 +1047,22 @@ export const MarkdownReader = memo(function MarkdownReader({
   isLoadingTurnWindow = false,
   loadedStepsByTurn,
   annotations,
+  bookmarks = EMPTY_BOOKMARKS,
   activeTurnId = null,
   activeAnnotationId,
+  activeBookmarkId = null,
+  autoExpandOnScroll = false,
   scrollRequestNonce = 0,
   isLoading = false,
   onCreateAnnotation,
+  onCreateBookmark,
   onSelectAnnotation,
+  onSelectBookmark,
   onActiveTurnChange,
   onOpenBranchModal,
   onLoadEarlierTurns,
   onLoadNewerTurns,
+  onJumpToLatest,
   onLoadTurnSteps,
   onPopoverOpenChange,
   scrollContainerRef,
@@ -996,6 +1073,7 @@ export const MarkdownReader = memo(function MarkdownReader({
   );
   // By default only the latest turn is expanded; earlier turns stay collapsed until opened.
   const [turnOpenOverrides, setTurnOpenOverrides] = useState<Record<string, boolean>>({});
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [lightboxImage, setLightboxImage] = useState<{ src: string; name: string } | null>(
     null,
   );
@@ -1031,16 +1109,24 @@ export const MarkdownReader = memo(function MarkdownReader({
   useEffect(() => {
     setPendingSelection(null);
     setTurnOpenOverrides({});
+    setShowScrollToBottom(false);
     setLightboxImage(null);
     lastScrollSpyTurnRef.current = null;
   }, [session?.id]);
 
-  // Suppress scroll-spy briefly after explicit programmatic scroll requests (outline/locate clicks).
+  // Suppress scroll-spy briefly after explicit programmatic scroll requests (outline/locate clicks),
+  // and expand the explicitly targeted turn so the located passage/turn is visible.
   useEffect(() => {
     if (scrollRequestNonce !== prevScrollNonceRef.current) {
       prevScrollNonceRef.current = scrollRequestNonce;
       lastScrollSpyTurnRef.current = null;
       programmaticScrollUntilRef.current = Date.now() + 450;
+      if (activeTurnIdRef.current) {
+        const targetId = activeTurnIdRef.current;
+        setTurnOpenOverrides((prev) =>
+          prev[targetId] === true ? prev : { ...prev, [targetId]: true },
+        );
+      }
     }
   }, [scrollRequestNonce]);
 
@@ -1052,19 +1138,22 @@ export const MarkdownReader = memo(function MarkdownReader({
     };
   }, []);
 
-  // Auto-expand a turn when explicitly selected from TurnOutline or located from DraftCommentsSidebar
-  // (but do NOT auto-expand collapsed turns when passive scroll-spy passes over them).
+  // Optional auto-expand on scroll (default OFF): only expands turns passed by passive scroll
+  // when the user explicitly enables `autoExpandOnScroll` in Settings.
   useEffect(() => {
-    if (!activeTurnId) {
-      return;
-    }
-    if (lastScrollSpyTurnRef.current === activeTurnId) {
+    if (!autoExpandOnScroll || !activeTurnId) {
       return;
     }
     setTurnOpenOverrides((prev) =>
       prev[activeTurnId] === true ? prev : { ...prev, [activeTurnId]: true },
     );
-  }, [activeTurnId, scrollRequestNonce]);
+  }, [autoExpandOnScroll, activeTurnId]);
+
+  useEffect(() => {
+    if (hasLaterTurns) {
+      setShowScrollToBottom(true);
+    }
+  }, [hasLaterTurns]);
 
   const latestTurnId = turns.length > 0 ? turns[turns.length - 1].id : null;
 
@@ -1123,6 +1212,16 @@ export const MarkdownReader = memo(function MarkdownReader({
     return map;
   }, [annotations, draftAnnotations, turnIndexById]);
 
+  const bookmarksByTurn = useMemo(() => {
+    const map: Record<string, Bookmark[]> = {};
+    for (const bm of bookmarks) {
+      const list = map[bm.turn_id] ?? [];
+      list.push(bm);
+      map[bm.turn_id] = list;
+    }
+    return map;
+  }, [bookmarks]);
+
   const handleSelectionCapture = useCallback(
     (container: HTMLElement, turnId: string) => {
       const selection = window.getSelection();
@@ -1167,13 +1266,47 @@ export const MarkdownReader = memo(function MarkdownReader({
     [pendingSelection, onCreateAnnotation],
   );
 
+  const handleSaveBookmark = useCallback(
+    (note: string) => {
+      if (!pendingSelection || !onCreateBookmark) {
+        return;
+      }
+      onCreateBookmark(pendingSelection.anchor, note);
+      setPendingSelection(null);
+      window.getSelection()?.removeAllRanges();
+    },
+    [pendingSelection, onCreateBookmark],
+  );
+
   const handleCancelComment = useCallback(() => {
     setPendingSelection(null);
   }, []);
 
+  const handleScrollToBottom = useCallback(() => {
+    if (hasLaterTurns && onJumpToLatest) {
+      onJumpToLatest();
+      return;
+    }
+    const el = scrollContainerRef?.current;
+    if (el) {
+      programmaticScrollUntilRef.current = Date.now() + 450;
+      if (typeof el.scrollTo === "function") {
+        el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+      } else {
+        el.scrollTop = el.scrollHeight;
+      }
+    }
+    if (latestTurnId && onActiveTurnChange) {
+      onActiveTurnChange(latestTurnId);
+    }
+    setShowScrollToBottom(false);
+  }, [hasLaterTurns, onJumpToLatest, scrollContainerRef, latestTurnId, onActiveTurnChange]);
+
   const handleScroll = useCallback(
     (event: React.UIEvent<HTMLDivElement>) => {
       const el = event.currentTarget;
+      const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+      setShowScrollToBottom(hasLaterTurns || distanceFromBottom > 180);
 
       // Update activeTurnId to follow the turn currently near the upper viewport reading line.
       if (onActiveTurnChange && Date.now() >= programmaticScrollUntilRef.current) {
@@ -1287,6 +1420,7 @@ export const MarkdownReader = memo(function MarkdownReader({
 
             {turns.map((turn) => {
               const turnAnnotations = annotationsByTurn[turn.id] ?? EMPTY_ANNOTATIONS;
+              const turnBookmarks = bookmarksByTurn[turn.id] ?? EMPTY_BOOKMARKS;
               const isExpanded =
                 turnOpenOverrides[turn.id] ?? turn.id === latestTurnId;
 
@@ -1297,11 +1431,14 @@ export const MarkdownReader = memo(function MarkdownReader({
                   isExpanded={isExpanded}
                   onToggleExpand={handleToggleTurnExpand}
                   turnAnnotations={turnAnnotations}
+                  turnBookmarks={turnBookmarks}
                   annotationNumberById={annotationNumberById}
                   activeAnnotationId={activeAnnotationId}
+                  activeBookmarkId={activeBookmarkId}
                   scrollRequestNonce={scrollRequestNonce}
                   loadedSteps={loadedStepsByTurn?.[turn.id]}
                   onSelectAnnotation={onSelectAnnotation}
+                  onSelectBookmark={onSelectBookmark}
                   onSelectionCapture={handleSelectionCapture}
                   onOpenBranchModal={onOpenBranchModal}
                   onLoadTurnSteps={onLoadTurnSteps}
@@ -1336,12 +1473,26 @@ export const MarkdownReader = memo(function MarkdownReader({
         )}
       </div>
 
+      {session && turns.length > 0 && showScrollToBottom && (
+        <button
+          type="button"
+          data-testid="scroll-to-bottom-btn"
+          aria-label={t("reader.scrollToBottom")}
+          onClick={handleScrollToBottom}
+          className="absolute bottom-5 right-6 z-20 inline-flex items-center gap-1.5 rounded-full border nf-border bg-white/95 px-3 py-1.5 text-xs font-medium text-neutral-700 shadow-lg backdrop-blur-md transition-all hover:bg-white hover:text-neutral-950 dark:bg-neutral-800/95 dark:text-neutral-200 dark:hover:bg-neutral-800 dark:hover:text-white"
+        >
+          <span aria-hidden="true">↓</span>
+          <span>{t("reader.scrollToBottom")}</span>
+        </button>
+      )}
+
       {pendingSelection && (
         <CommentPopover
           mode="add"
           quote={pendingSelection.anchor.quote}
           position={pendingSelection.position}
           onSave={handleSaveComment}
+          onSaveBookmark={onCreateBookmark ? handleSaveBookmark : undefined}
           onCancel={handleCancelComment}
         />
       )}

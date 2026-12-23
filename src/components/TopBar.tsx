@@ -22,6 +22,10 @@ export interface TopBarProps {
   selectedSession: SessionSummary | null;
   onSelectSession: (session: SessionSummary) => void;
   onCopySessionId?: (sessionId: string) => void;
+  lockedSessionId?: string | null;
+  onToggleLockSession?: (session: SessionSummary) => void;
+  windowDraggable?: boolean;
+  onStartDrag?: () => void;
   overlayContext: OverlayContext | null;
   onToggleLang: () => void;
   onOpenWorktrees: () => void;
@@ -49,6 +53,10 @@ export const TopBar = memo(function TopBar({
   selectedSession,
   onSelectSession,
   onCopySessionId,
+  lockedSessionId = null,
+  onToggleLockSession,
+  windowDraggable = true,
+  onStartDrag,
   overlayContext,
   onToggleLang,
   onOpenWorktrees,
@@ -129,8 +137,32 @@ export const TopBar = memo(function TopBar({
     }
   };
 
+  const isCurrentLocked = Boolean(
+    selectedSession && lockedSessionId && selectedSession.id === lockedSessionId,
+  );
+
   return (
-    <header className="flex h-12 shrink-0 items-center gap-3 border-b nf-border px-3.5 select-none">
+    <header
+      data-testid="topbar-header"
+      data-draggable={windowDraggable ? "true" : "false"}
+      onMouseDown={(e) => {
+        if (!windowDraggable || !onStartDrag || e.button !== 0) {
+          return;
+        }
+        const target = e.target as HTMLElement | null;
+        if (
+          target?.closest(
+            'button, input, select, textarea, a, [role="button"], [data-no-drag="true"]',
+          )
+        ) {
+          return;
+        }
+        onStartDrag();
+      }}
+      className={`flex h-12 shrink-0 items-center gap-3 border-b nf-border px-3.5 select-none ${
+        windowDraggable ? "cursor-grab active:cursor-grabbing" : ""
+      }`}
+    >
       {/* Session picker / search (with harness filter switch inside dropdown) */}
       <div ref={pickerRef} className="relative flex min-w-0 flex-1 max-w-lg items-center gap-1.5">
         <button
@@ -166,6 +198,32 @@ export const TopBar = memo(function TopBar({
           )}
           <span className="ml-auto shrink-0 text-[10px] text-neutral-400">▾</span>
         </button>
+
+        {selectedSession && onToggleLockSession && (
+          <button
+            type="button"
+            data-testid="toggle-lock-session"
+            aria-pressed={isCurrentLocked}
+            aria-label={
+              isCurrentLocked
+                ? t("topBar.unlockSession")
+                : t("topBar.lockSession")
+            }
+            title={
+              isCurrentLocked
+                ? t("topBar.unlockSession")
+                : t("topBar.lockSession")
+            }
+            onClick={() => onToggleLockSession(selectedSession)}
+            className={`shrink-0 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
+              isCurrentLocked
+                ? "border-amber-400/70 bg-amber-500/15 text-amber-800 hover:bg-amber-500/25 dark:text-amber-300"
+                : "nf-border bg-white/70 text-neutral-500 hover:bg-white hover:text-neutral-900 dark:bg-neutral-800/60 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-neutral-100"
+            }`}
+          >
+            {isCurrentLocked ? "🔒" : "🔓"}
+          </button>
+        )}
 
         {selectedSession && onCopySessionId && (
           <button
@@ -287,6 +345,34 @@ export const TopBar = memo(function TopBar({
                             </div>
                           </div>
                         </button>
+                        {onToggleLockSession && (
+                          <button
+                            type="button"
+                            data-testid={`lock-session-${session.id}`}
+                            aria-pressed={lockedSessionId === session.id}
+                            aria-label={
+                              lockedSessionId === session.id
+                                ? t("topBar.unlockSession")
+                                : t("topBar.lockSession")
+                            }
+                            title={
+                              lockedSessionId === session.id
+                                ? t("topBar.unlockSession")
+                                : t("topBar.lockSession")
+                            }
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onToggleLockSession(session);
+                            }}
+                            className={`mt-2 shrink-0 rounded px-1 py-0.5 text-[10px] leading-none transition-opacity ${
+                              lockedSessionId === session.id
+                                ? "bg-amber-500/15 text-amber-700 opacity-100 dark:text-amber-300"
+                                : "text-neutral-400 opacity-0 hover:bg-black/[0.07] hover:text-neutral-800 focus:opacity-100 group-hover/item:opacity-100 dark:hover:bg-white/[0.1] dark:hover:text-neutral-100"
+                            }`}
+                          >
+                            {lockedSessionId === session.id ? "🔒" : "🔓"}
+                          </button>
+                        )}
                         {onCopySessionId && (
                           <button
                             type="button"

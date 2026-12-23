@@ -1727,4 +1727,163 @@ describe("Workbench UI", () => {
       expect(screen.getByText("Copied Session ID: sess-grpc")).toBeInTheDocument();
     });
   });
+
+  it("locks_session_or_branch_against_cross_harness_summon_and_supports_drag_and_scroll_to_bottom", async () => {
+    const user = userEvent.setup();
+    const codexOther: SessionSummary = {
+      ...sessionMain,
+      id: "codex-other",
+      harness: "codex",
+      title: "Other Codex Session",
+      file_path: "/tmp/codex-other.jsonl",
+      updated_at: "2026-12-23T06:00:00Z",
+    };
+    setupMockBackend({
+      sessions: [sessionMain, sessionChild, codexOther],
+      handlers: {
+        list_bookmarks: () => [],
+        set_locked_session_cmd: () => undefined,
+        start_window_drag_cmd: () => undefined,
+      },
+    });
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByTestId("toggle-lock-session")).toBeInTheDocument();
+      expect(screen.getByTestId("lock-branch-sess-grpc")).toBeInTheDocument();
+    });
+
+    // Dragging on empty header region triggers native window drag when window_draggable is on
+    fireEvent.mouseDown(screen.getByTestId("topbar-header"), { button: 0 });
+    expect(mockInvoke).toHaveBeenCalledWith("start_window_drag_cmd", undefined);
+
+    // Lock current session (sess-main)
+    await user.click(screen.getByTestId("toggle-lock-session"));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("set_locked_session_cmd", {
+        session_id: "sess-main",
+      });
+      expect(screen.getByTestId("toggle-lock-session")).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      );
+    });
+
+    // Summoning from Ghostty running codex-other must NOT switch away while locked
+    await act(async () => {
+      eventHandlers["overlay-summoned"]?.({
+        payload: {
+          summoned_app: {
+            bundle_id: "com.mitchellh.ghostty",
+            pid: 9999,
+            name: "Ghostty",
+          },
+          summoned_session_id: codexOther.id,
+          summoned_session: codexOther,
+          session_match_exact: true,
+          accessibility_trusted: true,
+        },
+      });
+    });
+
+    expect(
+      screen.getByRole("button", { name: /Auth Refactor/i }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /Other Codex Session/i }),
+    ).not.toBeInTheDocument();
+
+    // Unlock and re-summon -> now switches cleanly to codexOther
+    await user.click(screen.getByTestId("toggle-lock-session"));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("set_locked_session_cmd", {
+        session_id: null,
+      });
+    });
+    await act(async () => {
+      eventHandlers["overlay-summoned"]?.({
+        payload: {
+          summoned_app: {
+            bundle_id: "com.mitchellh.ghostty",
+            pid: 9999,
+            name: "Ghostty",
+          },
+          summoned_session_id: codexOther.id,
+          summoned_session: codexOther,
+          session_match_exact: true,
+          accessibility_trusted: true,
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /Other Codex Session/i }),
+      ).toBeInTheDocument();
+    });
+  });
+
+  it("saves_locates_and_deletes_bookmarks_and_shows_scroll_to_bottom_when_scrolled_up", async () => {
+    const user = userEvent.setup();
+    const initialBookmark = {
+      id: "bm-1",
+      session_id: "sess-main",
+      turn_id: "turn-1",
+      quote: "stateless JWT",
+      prefix: "Consider switching to ",
+      suffix: " tokens.",
+      start_offset: 22,
+      end_offset: 35,
+      note: "Important auth decision",
+      created_at: "2026-12-23T05:00:00Z",
+    };
+    let liveBookmarks = [initialBookmark];
+    setupMockBackend({
+      handlers: {
+        list_bookmarks: () => liveBookmarks,
+        save_bookmark: (args) => {
+          const bm = args?.bookmark as typeof initialBookmark;
+          liveBookmarks = [...liveBookmarks.filter((b) => b.id !== bm.id), bm];
+          return undefined;
+        },
+        delete_bookmark: (args) => {
+          const id = String(args?.id ?? "");
+          liveBookmarks = liveBookmarks.filter((b) => b.id !== id);
+          return undefined;
+        },
+      },
+    });
+
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByText(/Bookmarks \(1\)/)).toBeInTheDocument();
+      expect(screen.getByText("Important auth decision")).toBeInTheDocument();
+    });
+
+    // Clicking scroll container scrolled away from bottom surfaces the Scroll-to-Bottom button
+    const scrollEl = screen.getByTestId("reader-scroll-container");
+    Object.defineProperty(scrollEl, "scrollHeight", { value: 2000, configurable: true });
+    Object.defineProperty(scrollEl, "clientHeight", { value: 600, configurable: true });
+    Object.defineProperty(scrollEl, "scrollTop", { value: 100, writable: true, configurable: true });
+    fireEvent.scroll(scrollEl);
+
+    const scrollBottomBtn = await screen.findByTestId("scroll-to-bottom-btn");
+    expect(scrollBottomBtn).toBeInTheDocument();
+    await user.click(scrollBottomBtn);
+    await waitFor(() => {
+      expect(screen.queryByTestId("scroll-to-bottom-btn")).not.toBeInTheDocument();
+    });
+
+    // Delete bookmark removes it from sidebar
+    const bookmarkCard = screen.getByText("Important auth decision").closest("div");
+    expect(bookmarkCard).not.toBeNull();
+    const deleteBtn = within(bookmarkCard as HTMLElement).getByRole("button", {
+      name: "Delete",
+    });
+    await user.click(deleteBtn);
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("delete_bookmark", { id: "bm-1" });
+      expect(screen.queryByText("Important auth decision")).not.toBeInTheDocument();
+    });
+  });
 });

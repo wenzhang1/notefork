@@ -103,6 +103,19 @@ export interface Annotation {
   sent_at: string | null;
 }
 
+export interface Bookmark {
+  id: string;
+  session_id: string;
+  turn_id: string;
+  quote: string;
+  prefix: string;
+  suffix: string;
+  start_offset: number;
+  end_offset: number;
+  note: string;
+  created_at: string;
+}
+
 export type BranchKind = "native_fork" | "context_handoff";
 
 export interface BranchEdge {
@@ -171,6 +184,10 @@ export interface UserPreferences {
   feedback_template_zh: string;
   hide_dock_icon: boolean;
   default_terminal?: DefaultTerminal | string;
+  auto_expand_on_scroll?: boolean;
+  hide_on_blur?: boolean;
+  window_draggable?: boolean;
+  locked_session_id?: string | null;
 }
 
 export interface FrontmostApp {

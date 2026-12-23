@@ -2,6 +2,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   Annotation,
+  Bookmark,
   BranchEdge,
   BranchLaunchResult,
   BranchRequest,
@@ -124,6 +125,26 @@ export const tauriApi = {
 
   deleteAnnotation(id: string): Promise<void> {
     return invoke<void>("delete_annotation", { id });
+  },
+
+  listBookmarks(session_id: string): Promise<Bookmark[]> {
+    return invoke<Bookmark[]>("list_bookmarks", { session_id });
+  },
+
+  saveBookmark(bookmark: Bookmark): Promise<void> {
+    return invoke<void>("save_bookmark", { bookmark });
+  },
+
+  deleteBookmark(id: string): Promise<void> {
+    return invoke<void>("delete_bookmark", { id });
+  },
+
+  setLockedSession(session_id: string | null): Promise<void> {
+    return invoke<void>("set_locked_session_cmd", { session_id });
+  },
+
+  startWindowDrag(): Promise<void> {
+    return invoke<void>("start_window_drag_cmd", undefined);
   },
 
   dispatchFeedback(

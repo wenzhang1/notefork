@@ -1,11 +1,17 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import { resolveDispatchTarget } from "../lib/formatters";
-import type { Annotation, OverlayContext, SessionSummary } from "../types/domain";
+import type {
+  Annotation,
+  Bookmark,
+  OverlayContext,
+  SessionSummary,
+} from "../types/domain";
 
 export interface DraftCommentsSidebarProps {
   annotations: Annotation[];
   sentAnnotations?: Annotation[];
+  bookmarks?: Bookmark[];
   sentCount: number;
   commentScope?: "turn" | "all";
   onCommentScopeChange?: (scope: "turn" | "all") => void;
@@ -14,6 +20,7 @@ export interface DraftCommentsSidebarProps {
   totalSentCount?: number;
   turnIndexById: Record<string, number>;
   activeAnnotationId: string | null;
+  activeBookmarkId?: string | null;
   clearNoteNonce?: number;
   autoEnter: boolean;
   onAutoEnterChange: (next: boolean) => void;
@@ -24,8 +31,11 @@ export interface DraftCommentsSidebarProps {
   accessibilityMissing: boolean;
   isSending: boolean;
   onLocate: (annotation: Annotation) => void;
+  onLocateBookmark?: (bookmark: Bookmark) => void;
   onUpdateAnnotation: (annotation: Annotation, newBody: string) => void;
+  onUpdateBookmark?: (bookmark: Bookmark, newNote: string) => void;
   onDeleteAnnotation: (annotationId: string) => void;
+  onDeleteBookmark?: (bookmarkId: string) => void;
   onRequeueAnnotation?: (annotation: Annotation) => void;
   onSend: (extraNote: string) => void;
   onCopyOnly: (extraNote: string) => void;
@@ -38,6 +48,7 @@ export interface DraftCommentsSidebarProps {
 export const DraftCommentsSidebar = memo(function DraftCommentsSidebar({
   annotations,
   sentAnnotations = [],
+  bookmarks = [],
   sentCount,
   commentScope = "all",
   onCommentScopeChange,
@@ -46,6 +57,7 @@ export const DraftCommentsSidebar = memo(function DraftCommentsSidebar({
   totalSentCount,
   turnIndexById,
   activeAnnotationId,
+  activeBookmarkId = null,
   clearNoteNonce = 0,
   autoEnter,
   onAutoEnterChange,
@@ -56,8 +68,11 @@ export const DraftCommentsSidebar = memo(function DraftCommentsSidebar({
   accessibilityMissing,
   isSending,
   onLocate,
+  onLocateBookmark,
   onUpdateAnnotation,
+  onUpdateBookmark,
   onDeleteAnnotation,
+  onDeleteBookmark,
   onRequeueAnnotation,
   onSend,
   onCopyOnly,
@@ -70,7 +85,10 @@ export const DraftCommentsSidebar = memo(function DraftCommentsSidebar({
   const [extraNote, setExtraNote] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingBody, setEditingBody] = useState("");
+  const [editingBookmarkId, setEditingBookmarkId] = useState<string | null>(null);
+  const [editingBookmarkNote, setEditingBookmarkNote] = useState("");
   const [sentSectionOverride, setSentSectionOverride] = useState<boolean | null>(null);
+  const [bookmarksSectionOpen, setBookmarksSectionOpen] = useState(true);
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   // Clear local note whenever switching sessions or after a successful send.
@@ -100,6 +118,15 @@ export const DraftCommentsSidebar = memo(function DraftCommentsSidebar({
     const card = cardRefs.current[activeAnnotationId];
     card?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
   }, [activeAnnotationId, sentAnnotations]);
+
+  useEffect(() => {
+    if (!activeBookmarkId) {
+      return;
+    }
+    setBookmarksSectionOpen(true);
+    const card = cardRefs.current[`bm-${activeBookmarkId}`];
+    card?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+  }, [activeBookmarkId]);
 
   const { targetAppName } = resolveDispatchTarget(
     selectedSession,
@@ -138,27 +165,39 @@ export const DraftCommentsSidebar = memo(function DraftCommentsSidebar({
       }}
     >
       {/* Header */}
-      <div className="flex h-10 shrink-0 items-center justify-between border-b nf-border px-3">
-        <h2 className="text-[11.5px] font-semibold uppercase tracking-wide text-neutral-500 dark:text-neutral-400">
+      <div className="flex h-10 shrink-0 items-center justify-between gap-1.5 border-b nf-border px-3">
+        <h2 className="truncate text-[11.5px] font-semibold uppercase tracking-wide text-neutral-500 dark:text-neutral-400">
           {t("draft.title", { count: annotations.length })}
         </h2>
-        {effectiveTotalSent > 0 && (
-          <button
-            type="button"
-            onClick={() => {
-              if (commentScope === "turn" && onCommentScopeChange) {
-                onCommentScopeChange("all");
-                setSentSectionOverride(true);
-              } else {
-                setSentSectionOverride(!isSentExpanded);
-              }
-            }}
-            aria-expanded={commentScope === "all" && isSentExpanded}
-            className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-700 transition-colors hover:bg-emerald-500/20 dark:text-emerald-300"
-          >
-            {t("draft.sentCount", { count: effectiveTotalSent })}
-          </button>
-        )}
+        <div className="flex shrink-0 items-center gap-1">
+          {bookmarks.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setBookmarksSectionOpen((prev) => !prev)}
+              aria-expanded={bookmarksSectionOpen}
+              className="rounded-full bg-blue-500/12 px-2 py-0.5 text-[10px] font-medium text-blue-700 transition-colors hover:bg-blue-500/20 dark:text-blue-300"
+            >
+              {t("draft.bookmarksBadge", { count: bookmarks.length })}
+            </button>
+          )}
+          {effectiveTotalSent > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                if (commentScope === "turn" && onCommentScopeChange) {
+                  onCommentScopeChange("all");
+                  setSentSectionOverride(true);
+                } else {
+                  setSentSectionOverride(!isSentExpanded);
+                }
+              }}
+              aria-expanded={commentScope === "all" && isSentExpanded}
+              className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-700 transition-colors hover:bg-emerald-500/20 dark:text-emerald-300"
+            >
+              {t("draft.sentCount", { count: effectiveTotalSent })}
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Turn vs All Turns scope switcher */}
@@ -381,6 +420,149 @@ export const DraftCommentsSidebar = memo(function DraftCommentsSidebar({
               </div>
             );
           })
+        )}
+
+        {/* Bookmarks list */}
+        {bookmarks.length > 0 && (
+          <div className="pt-1">
+            <button
+              type="button"
+              onClick={() => setBookmarksSectionOpen((prev) => !prev)}
+              aria-expanded={bookmarksSectionOpen}
+              className="mb-2 flex w-full items-center justify-between rounded-md px-1.5 py-1 text-left text-[11px] font-semibold uppercase tracking-wide text-blue-700/90 transition-colors hover:bg-blue-500/10 dark:text-blue-300/90"
+            >
+              <span>{t("draft.bookmarksTitle", { count: bookmarks.length })}</span>
+              <span aria-hidden="true" className="text-[10px]">
+                {bookmarksSectionOpen ? "▾" : "▸"}
+              </span>
+            </button>
+            {bookmarksSectionOpen && (
+              <div className="space-y-2">
+                {bookmarks.map((bm) => {
+                  const isActive = activeBookmarkId === bm.id;
+                  const isEditingBm = editingBookmarkId === bm.id;
+                  const turnNum = turnIndexById[bm.turn_id];
+                  return (
+                    <div
+                      key={bm.id}
+                      ref={(el) => {
+                        cardRefs.current[`bm-${bm.id}`] = el;
+                      }}
+                      onClick={() => !isEditingBm && onLocateBookmark?.(bm)}
+                      className={`cursor-pointer rounded-xl border p-2.5 text-xs transition-all ${
+                        isActive
+                          ? "border-blue-400 bg-blue-500/[0.09] shadow-sm dark:border-blue-400/70"
+                          : "nf-border bg-white/65 hover:border-blue-400/50 dark:bg-neutral-900/50 dark:hover:border-blue-500/40"
+                      }`}
+                    >
+                      <div className="mb-1.5 flex items-center gap-1.5">
+                        <span className="inline-flex h-4 min-w-[18px] items-center justify-center rounded-full bg-blue-500/20 px-1 text-[10px] font-semibold text-blue-700 dark:text-blue-300">
+                          ★
+                        </span>
+                        <span className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400">
+                          {turnNum !== undefined
+                            ? t("draft.turnTag", { index: turnNum })
+                            : bm.turn_id}
+                        </span>
+                      </div>
+
+                      <blockquote className="mb-1.5 line-clamp-2 border-l-2 border-blue-400/80 pl-2 text-[11px] italic text-neutral-600 dark:text-neutral-300">
+                        “{bm.quote}”
+                      </blockquote>
+
+                      {isEditingBm ? (
+                        <div
+                          className="space-y-1.5"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <input
+                            type="text"
+                            autoFocus
+                            value={editingBookmarkNote}
+                            onChange={(e) => setEditingBookmarkNote(e.target.value)}
+                            placeholder={t("draft.bookmarkNotePlaceholder")}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                onUpdateBookmark?.(bm, editingBookmarkNote.trim());
+                                setEditingBookmarkId(null);
+                              } else if (e.key === "Escape") {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                setEditingBookmarkId(null);
+                              }
+                            }}
+                            className="w-full rounded-md border nf-border bg-white px-2 py-1 text-xs text-neutral-900 outline-none focus:border-blue-500/60 dark:bg-neutral-800 dark:text-neutral-100"
+                          />
+                          <div className="flex justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setEditingBookmarkId(null)}
+                              className="rounded px-2 py-0.5 text-[11px] text-neutral-500 hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
+                            >
+                              {t("common.cancel")}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onUpdateBookmark?.(bm, editingBookmarkNote.trim());
+                                setEditingBookmarkId(null);
+                              }}
+                              className="rounded bg-blue-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-blue-700"
+                            >
+                              {t("common.save")}
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        bm.note && (
+                          <p className="whitespace-pre-wrap text-[12px] leading-relaxed text-neutral-700 dark:text-neutral-200">
+                            {bm.note}
+                          </p>
+                        )
+                      )}
+
+                      {!isEditingBm && (
+                        <div
+                          className="mt-2 flex items-center gap-1 border-t nf-border pt-1.5"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => onLocateBookmark?.(bm)}
+                            className="rounded px-1.5 py-0.5 text-[10.5px] font-medium text-neutral-500 hover:bg-black/[0.05] hover:text-neutral-800 dark:text-neutral-400 dark:hover:bg-white/[0.08] dark:hover:text-neutral-100"
+                          >
+                            {t("draft.locate")}
+                          </button>
+                          {onUpdateBookmark && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingBookmarkId(bm.id);
+                                setEditingBookmarkNote(bm.note);
+                              }}
+                              className="rounded px-1.5 py-0.5 text-[10.5px] font-medium text-neutral-500 hover:bg-black/[0.05] hover:text-neutral-800 dark:text-neutral-400 dark:hover:bg-white/[0.08] dark:hover:text-neutral-100"
+                            >
+                              {t("draft.edit")}
+                            </button>
+                          )}
+                          {onDeleteBookmark && (
+                            <button
+                              type="button"
+                              onClick={() => onDeleteBookmark(bm.id)}
+                              className="ml-auto rounded px-1.5 py-0.5 text-[10.5px] font-medium text-neutral-400 hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400"
+                            >
+                              {t("draft.delete")}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         )}
 
         {/* Sent comments history (persisted across sends) */}

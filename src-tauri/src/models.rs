@@ -159,6 +159,20 @@ pub struct Annotation {
     pub sent_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Bookmark {
+    pub id: String,
+    pub session_id: String,
+    pub turn_id: String,
+    pub quote: String,
+    pub prefix: String,
+    pub suffix: String,
+    pub start_offset: usize,
+    pub end_offset: usize,
+    pub note: String,
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum BranchKind {
@@ -262,6 +276,10 @@ fn default_terminal_pref() -> String {
     "ghostty".to_string()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UserPreferences {
     pub language: String,
@@ -272,6 +290,14 @@ pub struct UserPreferences {
     pub hide_dock_icon: bool,
     #[serde(default = "default_terminal_pref")]
     pub default_terminal: String,
+    #[serde(default)]
+    pub auto_expand_on_scroll: bool,
+    #[serde(default = "default_true")]
+    pub hide_on_blur: bool,
+    #[serde(default = "default_true")]
+    pub window_draggable: bool,
+    #[serde(default)]
+    pub locked_session_id: Option<String>,
 }
 
 impl Default for UserPreferences {
@@ -284,6 +310,10 @@ impl Default for UserPreferences {
             feedback_template_zh: DEFAULT_FEEDBACK_TEMPLATE_ZH.to_string(),
             hide_dock_icon: true,
             default_terminal: default_terminal_pref(),
+            auto_expand_on_scroll: false,
+            hide_on_blur: true,
+            window_draggable: true,
+            locked_session_id: None,
         }
     }
 }

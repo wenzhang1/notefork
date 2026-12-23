@@ -1145,11 +1145,25 @@ describe("BranchModal, PendingLinkBanner, WorktreeManager & SettingsModal", () =
       expect(screen.getByRole("button", { name: /Send to Codex/i })).toBeInTheDocument();
     });
 
-    // Open Settings and change default terminal to iTerm2
+    // Open Settings and change default terminal + new behavior toggles
     await user.click(screen.getByRole("button", { name: "Settings" }));
     const settingsDialog = await screen.findByRole("dialog", { name: "Settings" });
     const terminalSelect = within(settingsDialog).getByLabelText(/Default terminal/i);
     await user.selectOptions(terminalSelect, "iterm2");
+    const autoExpandBox = within(settingsDialog).getByRole("checkbox", {
+      name: /Auto-expand collapsed turns when scrolling/i,
+    });
+    const hideOnBlurBox = within(settingsDialog).getByRole("checkbox", {
+      name: /Auto-hide overlay when clicking outside/i,
+    });
+    const draggableBox = within(settingsDialog).getByRole("checkbox", {
+      name: /Allow dragging the overlay window/i,
+    });
+    expect(autoExpandBox).not.toBeChecked();
+    expect(hideOnBlurBox).toBeChecked();
+    expect(draggableBox).toBeChecked();
+    await user.click(autoExpandBox);
+    await user.click(hideOnBlurBox);
     await user.click(within(settingsDialog).getByRole("button", { name: /Save Settings/i }));
 
     await waitFor(() => {
@@ -1158,6 +1172,9 @@ describe("BranchModal, PendingLinkBanner, WorktreeManager & SettingsModal", () =
         expect.objectContaining({
           prefs: expect.objectContaining({
             default_terminal: "iterm2",
+            auto_expand_on_scroll: true,
+            hide_on_blur: false,
+            window_draggable: true,
           }),
         }),
       );
