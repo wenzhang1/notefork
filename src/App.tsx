@@ -8,7 +8,7 @@ import {
 } from "react";
 import { useI18n, normalizeLang } from "./i18n";
 import { BranchModal } from "./components/BranchModal";
-import { BranchTree } from "./components/BranchTree";
+import { BranchTree, type DeleteBranchOptions } from "./components/BranchTree";
 import { DraftCommentsSidebar } from "./components/DraftCommentsSidebar";
 import { MarkdownReader } from "./components/MarkdownReader";
 import { PendingLinkBanner } from "./components/PendingLinkBanner";
@@ -1557,7 +1557,11 @@ export function App({
   );
 
   const handleDeleteBranch = useCallback(
-    async (childSessionId: string, label: string) => {
+    async (
+      childSessionId: string,
+      label: string,
+      options?: DeleteBranchOptions,
+    ) => {
       setDeletingBranchId(childSessionId);
       try {
         const deletedEdge = branchEdges.find(
@@ -1574,7 +1578,12 @@ export function App({
             ) ?? null
           : null;
 
-        await tauriApi.deleteBranchEdge(childSessionId);
+        await tauriApi.deleteBranchEdge(
+          childSessionId,
+          Boolean(options?.deleteLocalFile),
+          options?.filePath,
+          options?.harness,
+        );
         const limit = Math.max(SESSION_PAGE_SIZE, sessionsCountRef.current);
         const [freshPage, freshEdges] = await Promise.all([
           fetchSessionPage(
@@ -1643,8 +1652,12 @@ export function App({
   );
 
   const handleDeleteBranchStable = useCallback(
-    (childSessionId: string, label: string) => {
-      void handleDeleteBranch(childSessionId, label);
+    (
+      childSessionId: string,
+      label: string,
+      options?: DeleteBranchOptions,
+    ) => {
+      void handleDeleteBranch(childSessionId, label, options);
     },
     [handleDeleteBranch],
   );

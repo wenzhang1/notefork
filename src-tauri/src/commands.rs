@@ -1445,12 +1445,84 @@ pub fn update_branch_meta_cmd(
         .map_err(|e| e.to_string())
 }
 
+pub(crate) fn remove_local_session_file_if_allowed(
+    watch_roots: &WatchRoots,
+    harness: HarnessKind,
+    file_path: &Path,
+) -> Result<bool, String> {
+    let allowed_root = match harness {
+        HarnessKind::Codex => &watch_roots.codex_sessions,
+        HarnessKind::Claude => &watch_roots.claude_projects,
+        HarnessKind::Antigravity | HarnessKind::Cursor => return Ok(false),
+    };
+
+    if !file_path.exists() {
+        return Ok(false);
+    }
+
+    let canonical_root = std::fs::canonicalize(allowed_root)
+        .map_err(|e| format!("Failed to resolve session root: {e}"))?;
+    let canonical_file = std::fs::canonicalize(file_path)
+        .map_err(|e| format!("Failed to resolve session file: {e}"))?;
+
+    let is_jsonl = canonical_file
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"));
+
+    if !canonical_file.starts_with(&canonical_root) || !canonical_file.is_file() || !is_jsonl {
+        return Err("Refusing to delete file outside Claude/Codex session directories.".to_string());
+    }
+
+    match std::fs::remove_file(&canonical_file) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!("Failed to delete local session file: {err}")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_delete_branch_edge(
     store: &Store,
+    watch_roots: &WatchRoots,
     sessions_cache: &Mutex<Vec<SessionSummary>>,
+    summary_by_path: Option<&Mutex<HashMap<PathBuf, (SystemTime, SessionSummary)>>>,
+    detail_cache: Option<&Mutex<SessionDetailCache>>,
     overlay: &Mutex<OverlayState>,
     child_session_id: &str,
+    delete_local_file: bool,
+    file_path_hint: Option<&str>,
+    harness_hint: Option<HarnessKind>,
 ) -> Result<(), String> {
+    let cached_target = sessions_cache.lock().ok().and_then(|guard| {
+        guard
+            .iter()
+            .find(|s| s.id == child_session_id)
+            .map(|s| (s.harness, s.file_path.clone()))
+    });
+
+    if delete_local_file {
+        let target_harness = harness_hint.or_else(|| cached_target.as_ref().map(|(h, _)| *h));
+        let target_path = file_path_hint
+            .filter(|p| !p.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| cached_target.as_ref().map(|(_, p)| PathBuf::from(p)));
+
+        if let (Some(harness), Some(path)) = (target_harness, target_path) {
+            remove_local_session_file_if_allowed(watch_roots, harness, &path)?;
+            if let Some(path_cache) = summary_by_path {
+                if let Ok(mut guard) = path_cache.lock() {
+                    guard.remove(&path);
+                }
+            }
+            if let Some(details) = detail_cache {
+                if let Ok(mut guard) = details.lock() {
+                    guard.entries.remove(&path);
+                }
+            }
+        }
+    }
+
     store
         .delete_branch_edge(child_session_id)
         .map_err(|e| e.to_string())?;
@@ -1477,13 +1549,22 @@ pub(crate) fn execute_delete_branch_edge(
 #[tauri::command(rename_all = "snake_case")]
 pub fn delete_branch_edge_cmd(
     child_session_id: String,
+    delete_local_file: Option<bool>,
+    file_path: Option<String>,
+    harness: Option<HarnessKind>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     execute_delete_branch_edge(
         &state.store,
+        &state.watch_roots,
         &state.sessions_cache,
+        Some(&state.summary_by_path),
+        Some(&state.detail_cache),
         &state.overlay,
         &child_session_id,
+        delete_local_file.unwrap_or(false),
+        file_path.as_deref(),
+        harness,
     )
 }
 
@@ -3004,7 +3085,19 @@ mod tests {
             current_hotkey: None,
         });
 
-        execute_delete_branch_edge(&store, &sessions_cache, &overlay, &child.id).unwrap();
+        execute_delete_branch_edge(
+            &store,
+            &WatchRoots::default(),
+            &sessions_cache,
+            None,
+            None,
+            &overlay,
+            &child.id,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
 
         let visible = list_sessions_from_cache(
             &store,
@@ -3019,5 +3112,96 @@ mod tests {
         assert!(ov.summoned_session_id.is_none());
         assert!(ov.summoned_session.is_none());
         assert!(!ov.session_match_exact);
+    }
+
+    #[test]
+    fn delete_branch_optionally_removes_codex_jsonl_and_blocks_outside_or_external_files() {
+        let dir = tempdir().unwrap();
+        let codex_dir = dir.path().join(".codex/sessions/2026/12/23");
+        let agy_dir = dir.path().join(".gemini/antigravity/brain/conv-1");
+        fs::create_dir_all(&codex_dir).unwrap();
+        fs::create_dir_all(&agy_dir).unwrap();
+
+        let keep_file = codex_dir.join("rollout-2026-12-23T01-00-00-keep.jsonl");
+        let remove_file = codex_dir.join("rollout-2026-12-23T02-00-00-remove.jsonl");
+        let outside_file = dir.path().join("outside.jsonl");
+        let agy_file = agy_dir.join("transcript.jsonl");
+        fs::write(&keep_file, "{}\n").unwrap();
+        fs::write(&remove_file, "{}\n").unwrap();
+        fs::write(&outside_file, "{}\n").unwrap();
+        fs::write(&agy_file, "{}\n").unwrap();
+
+        let roots = WatchRoots {
+            codex_sessions: dir.path().join(".codex/sessions"),
+            antigravity_brain: dir.path().join(".gemini/antigravity/brain"),
+            ..WatchRoots::default()
+        };
+        let store = Store::open_in_memory().unwrap();
+        let sessions_cache = Mutex::new(Vec::new());
+        let overlay = Mutex::new(OverlayState::default());
+
+        // delete_local_file = false keeps the Codex file intact
+        execute_delete_branch_edge(
+            &store,
+            &roots,
+            &sessions_cache,
+            None,
+            None,
+            &overlay,
+            "keep-id",
+            false,
+            Some(keep_file.to_str().unwrap()),
+            Some(HarnessKind::Codex),
+        )
+        .unwrap();
+        assert!(keep_file.exists());
+
+        // delete_local_file = true removes a Codex JSONL inside codex_sessions
+        execute_delete_branch_edge(
+            &store,
+            &roots,
+            &sessions_cache,
+            None,
+            None,
+            &overlay,
+            "remove-id",
+            true,
+            Some(remove_file.to_str().unwrap()),
+            Some(HarnessKind::Codex),
+        )
+        .unwrap();
+        assert!(!remove_file.exists());
+
+        // Antigravity/Cursor files are never deleted even if delete_local_file = true
+        execute_delete_branch_edge(
+            &store,
+            &roots,
+            &sessions_cache,
+            None,
+            None,
+            &overlay,
+            "conv-1",
+            true,
+            Some(agy_file.to_str().unwrap()),
+            Some(HarnessKind::Antigravity),
+        )
+        .unwrap();
+        assert!(agy_file.exists());
+
+        // Refuses to delete files outside the allowed Codex/Claude watch root
+        let err = execute_delete_branch_edge(
+            &store,
+            &roots,
+            &sessions_cache,
+            None,
+            None,
+            &overlay,
+            "evil-id",
+            true,
+            Some(outside_file.to_str().unwrap()),
+            Some(HarnessKind::Codex),
+        );
+        assert!(err.is_err());
+        assert!(outside_file.exists());
     }
 }

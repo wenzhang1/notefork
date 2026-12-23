@@ -27,7 +27,10 @@ export const en = {
   "branchTree.returnToBranch": "Return to Branch",
   "branchTree.editMeta": "Edit branch info",
   "branchTree.deleteBranch": "Delete branch",
-  "branchTree.confirmDelete": "Remove branch from tree?",
+  "branchTree.confirmDelete": "Remove branch from NoteFork?",
+  "branchTree.deleteLocalFile": "Also delete {harness} local session file",
+  "branchTree.cannotDeleteExternalSession":
+    "Only removes NoteFork's record; delete or archive the chat inside {app} directly.",
   "branchTree.confirmDeleteAction": "Delete",
   "branchTree.kind.native_fork": "Native Fork",
   "branchTree.kind.context_handoff": "Context Handoff",

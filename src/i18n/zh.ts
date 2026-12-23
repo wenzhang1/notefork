@@ -29,7 +29,10 @@ export const zh = {
   "branchTree.returnToBranch": "回到此分支",
   "branchTree.editMeta": "编辑分支信息",
   "branchTree.deleteBranch": "删除分支",
-  "branchTree.confirmDelete": "从分支树中移除此分支？",
+  "branchTree.confirmDelete": "从 NoteFork 移除此分支？",
+  "branchTree.deleteLocalFile": "同时删除 {harness} 本地会话文件",
+  "branchTree.cannotDeleteExternalSession":
+    "仅移除 NoteFork 记录；请在 {app} 客户端中删除或归档原会话。",
   "branchTree.confirmDeleteAction": "删除",
   "branchTree.kind.native_fork": "原生分叉",
   "branchTree.kind.context_handoff": "上下文交接",

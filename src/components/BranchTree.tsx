@@ -1,7 +1,13 @@
 import { memo, useMemo, useState } from "react";
 import { useI18n } from "../i18n";
 import { harnessDotClass } from "../lib/formatters";
-import type { BranchEdge, SessionSummary } from "../types/domain";
+import type { BranchEdge, HarnessKind, SessionSummary } from "../types/domain";
+
+export interface DeleteBranchOptions {
+  deleteLocalFile: boolean;
+  filePath?: string;
+  harness?: HarnessKind;
+}
 
 export interface BranchTreeProps {
   sessions: SessionSummary[];
@@ -9,7 +15,11 @@ export interface BranchTreeProps {
   selectedSession: SessionSummary | null;
   onSelectSession: (session: SessionSummary) => void;
   onReturnToBranch: (session: SessionSummary) => void;
-  onDeleteBranch?: (childSessionId: string, label: string) => void;
+  onDeleteBranch?: (
+    childSessionId: string,
+    label: string,
+    options?: DeleteBranchOptions,
+  ) => void;
   returningSessionId?: string | null;
   deletingBranchId?: string | null;
 }
@@ -33,6 +43,7 @@ export const BranchTree = memo(function BranchTree({
 }: BranchTreeProps) {
   const { t } = useI18n();
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deleteLocalFile, setDeleteLocalFile] = useState(false);
 
   const rootNode = useMemo<TreeNode | null>(() => {
     if (!selectedSession) {
@@ -189,6 +200,7 @@ export const BranchTree = memo(function BranchTree({
               title={t("branchTree.deleteBranch")}
               onClick={(e) => {
                 e.stopPropagation();
+                setDeleteLocalFile(false);
                 setConfirmDeleteId((prev) => (prev === node.id ? null : node.id));
               }}
               className="mt-1 shrink-0 rounded px-1 py-0.5 text-[11px] leading-none text-neutral-400 opacity-0 transition-opacity hover:bg-red-500/12 hover:text-red-600 focus:opacity-100 group-hover/branch:opacity-100 disabled:opacity-40 dark:hover:text-red-400"
@@ -200,18 +212,46 @@ export const BranchTree = memo(function BranchTree({
         {isConfirmingDelete && canDelete && (
           <div
             style={{ paddingLeft: `${Math.max(0, depth) * 12 + 8}px` }}
-            className="mt-1 mb-1 flex items-center justify-between gap-1.5 rounded-md border border-red-400/40 bg-red-500/[0.07] px-2 py-1 text-[10.5px]"
+            className="mt-1 mb-1 flex flex-col gap-1.5 rounded-md border border-red-400/40 bg-red-500/[0.07] px-2 py-1.5 text-[10.5px]"
           >
-            <span className="truncate text-red-700 dark:text-red-300">
+            <span className="font-medium text-red-700 dark:text-red-300">
               {t("branchTree.confirmDelete")}
             </span>
-            <div className="flex shrink-0 items-center gap-1">
+            {harness === "codex" || harness === "claude" ? (
+              <label className="flex cursor-pointer items-start gap-1.5 text-[10px] leading-snug text-neutral-700 dark:text-neutral-300">
+                <input
+                  type="checkbox"
+                  checked={deleteLocalFile}
+                  onChange={(e) => setDeleteLocalFile(e.target.checked)}
+                  className="mt-0.5 h-3 w-3 shrink-0 rounded border-neutral-400 accent-red-600"
+                />
+                <span>
+                  {t("branchTree.deleteLocalFile", {
+                    harness: harness === "codex" ? "Codex" : "Claude Code",
+                  })}
+                </span>
+              </label>
+            ) : (
+              <span className="text-[10px] leading-snug text-neutral-500 dark:text-neutral-400">
+                {t("branchTree.cannotDeleteExternalSession", {
+                  app: harness === "cursor" ? "Cursor" : "Antigravity",
+                })}
+              </span>
+            )}
+            <div className="flex items-center justify-end gap-1">
               <button
                 type="button"
                 disabled={isDeleting}
                 onClick={() => {
+                  const shouldDeleteFile =
+                    deleteLocalFile && (harness === "codex" || harness === "claude");
                   setConfirmDeleteId(null);
-                  onDeleteBranch?.(node.id, label);
+                  setDeleteLocalFile(false);
+                  onDeleteBranch?.(node.id, label, {
+                    deleteLocalFile: shouldDeleteFile,
+                    filePath: node.session?.file_path,
+                    harness,
+                  });
                 }}
                 className="rounded bg-red-600 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-red-700 disabled:opacity-50"
               >
@@ -220,7 +260,10 @@ export const BranchTree = memo(function BranchTree({
               <button
                 type="button"
                 disabled={isDeleting}
-                onClick={() => setConfirmDeleteId(null)}
+                onClick={() => {
+                  setConfirmDeleteId(null);
+                  setDeleteLocalFile(false);
+                }}
                 className="rounded px-1.5 py-0.5 text-[10px] font-medium text-neutral-600 hover:bg-black/[0.06] dark:text-neutral-300 dark:hover:bg-white/[0.08]"
               >
                 {t("common.cancel")}

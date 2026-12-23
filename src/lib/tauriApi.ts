@@ -178,10 +178,23 @@ export const tauriApi = {
     });
   },
 
-  deleteBranchEdge(child_session_id: string): Promise<void> {
-    return invoke<void>("delete_branch_edge_cmd", {
-      child_session_id,
-    });
+  deleteBranchEdge(
+    child_session_id: string,
+    delete_local_file = false,
+    file_path?: string,
+    harness?: HarnessKind,
+  ): Promise<void> {
+    const payload: Record<string, unknown> = { child_session_id };
+    if (delete_local_file) {
+      payload.delete_local_file = true;
+      if (file_path) {
+        payload.file_path = file_path;
+      }
+      if (harness) {
+        payload.harness = harness;
+      }
+    }
+    return invoke<void>("delete_branch_edge_cmd", payload);
   },
 
   listPendingLinks(): Promise<PendingLink[]> {

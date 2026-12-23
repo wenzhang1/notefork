@@ -1453,8 +1453,15 @@ describe("Workbench UI", () => {
     });
 
     await user.click(screen.getByTestId("delete-branch-sess-grpc"));
-    const confirmPrompt = screen.getByText("Remove branch from tree?");
+    const confirmPrompt = screen.getByText("Remove branch from NoteFork?");
     expect(confirmPrompt).toBeInTheDocument();
+
+    const deleteFileCheckbox = screen.getByRole("checkbox", {
+      name: /Also delete Claude Code local session file/i,
+    });
+    expect(deleteFileCheckbox).not.toBeChecked();
+    await user.click(deleteFileCheckbox);
+    expect(deleteFileCheckbox).toBeChecked();
 
     await user.click(
       within(confirmPrompt.parentElement as HTMLElement).getByRole("button", {
@@ -1465,6 +1472,9 @@ describe("Workbench UI", () => {
     await waitFor(() => {
       expect(mockInvoke).toHaveBeenCalledWith("delete_branch_edge_cmd", {
         child_session_id: "sess-grpc",
+        delete_local_file: true,
+        file_path: sessionChild.file_path,
+        harness: "claude",
       });
       expect(screen.queryByTestId("delete-branch-sess-grpc")).not.toBeInTheDocument();
       // Active session switches back to parent (sessionMain) and deleted child disappears
