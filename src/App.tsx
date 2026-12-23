@@ -1560,6 +1560,20 @@ export function App({
     async (childSessionId: string, label: string) => {
       setDeletingBranchId(childSessionId);
       try {
+        const deletedEdge = branchEdges.find(
+          (edge) => edge.child_session_id === childSessionId,
+        );
+        const fallbackParentId =
+          deletedEdge?.parent_session_id ??
+          (selectedSessionRef.current?.id === childSessionId
+            ? selectedSessionRef.current.branch_parent_id
+            : null);
+        const cachedParent = fallbackParentId
+          ? sessions.find(
+              (s) => s.id === fallbackParentId && s.id !== childSessionId,
+            ) ?? null
+          : null;
+
         await tauriApi.deleteBranchEdge(childSessionId);
         const limit = Math.max(SESSION_PAGE_SIZE, sessionsCountRef.current);
         const [freshPage, freshEdges] = await Promise.all([
@@ -1571,22 +1585,33 @@ export function App({
           ),
           tauriApi.listBranchEdges(),
         ]);
-        setSessions(freshPage.sessions);
+        const filteredFresh = freshPage.sessions.filter(
+          (s) => s.id !== childSessionId,
+        );
+        setSessions(filteredFresh);
         setTotalSessions(freshPage.total);
         setHasMoreSessions(freshPage.has_more);
         setBranchEdges(freshEdges);
         setSelectedSession((prev) => {
           if (!prev) {
-            return prev;
-          }
-          const refreshed = freshPage.sessions.find((s) => s.id === prev.id);
-          if (refreshed) {
-            return refreshed;
+            return filteredFresh[0] ?? null;
           }
           if (prev.id === childSessionId) {
-            return { ...prev, branch_parent_id: null, branch_label: null };
+            if (fallbackParentId) {
+              const parentInPage = filteredFresh.find(
+                (s) => s.id === fallbackParentId,
+              );
+              if (parentInPage) {
+                return parentInPage;
+              }
+              if (cachedParent) {
+                return cachedParent;
+              }
+            }
+            return filteredFresh[0] ?? null;
           }
-          return prev;
+          const refreshed = filteredFresh.find((s) => s.id === prev.id);
+          return refreshed ?? prev;
         });
         showToast(t("toast.branchDeleted", { label }));
       } catch (err) {
@@ -1595,7 +1620,7 @@ export function App({
         setDeletingBranchId(null);
       }
     },
-    [fetchSessionPage, showToast, t],
+    [branchEdges, fetchSessionPage, sessions, showToast, t],
   );
 
   const handlePendingLinkDismissed = useCallback(async () => {

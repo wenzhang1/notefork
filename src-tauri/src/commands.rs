@@ -1014,10 +1014,14 @@ pub(crate) fn list_sessions_from_cache(
     initial_scan_done: &Mutex<bool>,
 ) -> Vec<SessionSummary> {
     ensure_initial_scan(watch_roots, sessions_cache, initial_scan_done);
+    let dismissed_ids = store.list_dismissed_branch_ids().unwrap_or_default();
     let mut summaries = sessions_cache
         .lock()
         .map(|guard| guard.clone())
         .unwrap_or_default();
+    if !dismissed_ids.is_empty() {
+        summaries.retain(|s| !dismissed_ids.contains(&s.id));
+    }
     enrich_summaries_with_roots(
         store,
         &mut summaries,
@@ -1067,15 +1071,17 @@ pub async fn list_sessions_page(
     let sessions_cache = Arc::clone(&state.sessions_cache);
     let summary_by_path = Arc::clone(&state.summary_by_path);
     tauri::async_runtime::spawn_blocking(move || {
+        let dismissed_ids = store.list_dismissed_branch_ids().unwrap_or_default();
         let mut path_cache = summary_by_path
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut page = SessionIndexer::scan_page(
+        let mut page = SessionIndexer::scan_page_excluding(
             &watch_roots,
             harness,
             offset,
             limit,
             search.as_deref(),
+            &dismissed_ids,
             &mut path_cache,
         );
         drop(path_cache);
@@ -1439,15 +1445,46 @@ pub fn update_branch_meta_cmd(
         .map_err(|e| e.to_string())
 }
 
+pub(crate) fn execute_delete_branch_edge(
+    store: &Store,
+    sessions_cache: &Mutex<Vec<SessionSummary>>,
+    overlay: &Mutex<OverlayState>,
+    child_session_id: &str,
+) -> Result<(), String> {
+    store
+        .delete_branch_edge(child_session_id)
+        .map_err(|e| e.to_string())?;
+    if let Ok(mut guard) = sessions_cache.lock() {
+        guard.retain(|s| s.id != child_session_id);
+    }
+    if let Ok(mut ov) = overlay.lock() {
+        if ov.summoned_session_id.as_deref() == Some(child_session_id) {
+            ov.summoned_session_id = None;
+            ov.session_match_exact = false;
+        }
+        if ov
+            .summoned_session
+            .as_ref()
+            .is_some_and(|s| s.id == child_session_id)
+        {
+            ov.summoned_session = None;
+            ov.session_match_exact = false;
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub fn delete_branch_edge_cmd(
     child_session_id: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    state
-        .store
-        .delete_branch_edge(&child_session_id)
-        .map_err(|e| e.to_string())
+    execute_delete_branch_edge(
+        &state.store,
+        &state.sessions_cache,
+        &state.overlay,
+        &child_session_id,
+    )
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -2906,5 +2943,81 @@ mod tests {
         enrich_summaries_with_roots(&store, &mut summaries, None, None, None);
         assert!(summaries[0].branch_parent_id.is_none());
         assert!(summaries[0].branch_label.is_none());
+    }
+
+    #[test]
+    fn deleting_codex_branch_hides_it_from_cache_list_and_overlay() {
+        let store = Store::open_in_memory().unwrap();
+        let parent = SessionSummary {
+            id: "019d0000-2222-7000-8000-000000000001".into(),
+            harness: HarnessKind::Codex,
+            title: "Parent Codex".into(),
+            cwd: "/Users/dev/repo".into(),
+            file_path: "/tmp/rollout-2026-12-23T01-00-00-019d0000-2222-7000-8000-000000000001.jsonl"
+                .into(),
+            updated_at: "2026-12-23T01:00:00Z".into(),
+            turn_count: 2,
+            last_context_tokens: None,
+            last_cache_read_tokens: None,
+            branch_parent_id: None,
+            branch_label: None,
+            worktree_path: None,
+        };
+        let child = SessionSummary {
+            id: "019d0000-2222-7000-8000-000000000002".into(),
+            harness: HarnessKind::Codex,
+            title: "Deleted Fork".into(),
+            cwd: "/Users/dev/repo".into(),
+            file_path: "/tmp/rollout-2026-12-23T02-00-00-019d0000-2222-7000-8000-000000000002.jsonl"
+                .into(),
+            updated_at: "2026-12-23T02:00:00Z".into(),
+            turn_count: 2,
+            last_context_tokens: None,
+            last_cache_read_tokens: None,
+            branch_parent_id: Some(parent.id.clone()),
+            branch_label: Some("fork-1".into()),
+            worktree_path: None,
+        };
+        store
+            .insert_branch_edge(&BranchEdge {
+                child_session_id: child.id.clone(),
+                parent_session_id: parent.id.clone(),
+                parent_turn_id: "turn-2".into(),
+                parent_turn_index: 2,
+                harness: HarnessKind::Codex,
+                branch_kind: BranchKind::NativeFork,
+                label: "fork-1".into(),
+                notes: "".into(),
+                worktree_path: None,
+                git_base_ref: None,
+                created_at: "2026-12-23T02:00:00Z".into(),
+            })
+            .unwrap();
+
+        let sessions_cache = Mutex::new(vec![child.clone(), parent.clone()]);
+        let initial_scan_done = Mutex::new(true);
+        let overlay = Mutex::new(OverlayState {
+            summoned_app: None,
+            summoned_session_id: Some(child.id.clone()),
+            summoned_session: Some(child.clone()),
+            session_match_exact: true,
+            current_hotkey: None,
+        });
+
+        execute_delete_branch_edge(&store, &sessions_cache, &overlay, &child.id).unwrap();
+
+        let visible = list_sessions_from_cache(
+            &store,
+            &WatchRoots::default(),
+            &sessions_cache,
+            &initial_scan_done,
+        );
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, parent.id);
+
+        let ov = overlay.lock().unwrap();
+        assert!(ov.summoned_session_id.is_none());
+        assert!(ov.summoned_session.is_none());
+        assert!(!ov.session_match_exact);
     }
 }

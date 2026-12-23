@@ -190,6 +190,15 @@ impl SessionIndexer {
         roots: &WatchRoots,
         harness_filter: Option<HarnessKind>,
     ) -> Vec<CatalogEntry> {
+        let empty = HashSet::new();
+        Self::discover_catalog_excluding(roots, harness_filter, &empty)
+    }
+
+    pub fn discover_catalog_excluding(
+        roots: &WatchRoots,
+        harness_filter: Option<HarnessKind>,
+        excluded_ids: &HashSet<String>,
+    ) -> Vec<CatalogEntry> {
         let mut entries = Vec::new();
         let include = |h: HarnessKind| harness_filter.is_none() || harness_filter == Some(h);
 
@@ -197,6 +206,14 @@ impl SessionIndexer {
             let mut claude_files = Vec::new();
             collect_jsonl_files(&roots.claude_projects, true, &mut claude_files);
             for path in claude_files {
+                if !excluded_ids.is_empty()
+                    && path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|id| excluded_ids.contains(id))
+                {
+                    continue;
+                }
                 let mtime = fs::metadata(&path)
                     .and_then(|m| m.modified())
                     .unwrap_or(SystemTime::UNIX_EPOCH);
@@ -213,9 +230,9 @@ impl SessionIndexer {
             collect_jsonl_files(&roots.codex_sessions, false, &mut codex_files);
             let codex_subagent_ids = codex::load_codex_subagent_ids(&roots.codex_sessions);
             for path in codex_files {
-                if codex::extract_codex_uuid_from_path(&path)
-                    .is_some_and(|uid| codex_subagent_ids.contains(uid))
-                {
+                if codex::extract_codex_uuid_from_path(&path).is_some_and(|uid| {
+                    codex_subagent_ids.contains(uid) || excluded_ids.contains(uid)
+                }) {
                     continue;
                 }
                 let mtime = fs::metadata(&path)
@@ -232,7 +249,9 @@ impl SessionIndexer {
         if include(HarnessKind::Antigravity) {
             let agy_meta = antigravity::load_antigravity_metadata(&roots.antigravity_brain);
             for (conv_id, path) in discover_antigravity_transcripts(&roots.antigravity_brain) {
-                if agy_meta.get(&conv_id).is_some_and(|m| m.is_subagent) {
+                if agy_meta.get(&conv_id).is_some_and(|m| m.is_subagent)
+                    || excluded_ids.contains(&conv_id)
+                {
                     continue;
                 }
                 let mtime = fs::metadata(&path)
@@ -253,6 +272,7 @@ impl SessionIndexer {
             for (composer_id, path) in discover_cursor_transcripts(&roots.cursor_projects) {
                 if cursor_meta.get(&composer_id).is_some_and(|m| m.is_subagent)
                     || cursor_archived.contains(&composer_id)
+                    || excluded_ids.contains(&composer_id)
                 {
                     continue;
                 }
@@ -269,7 +289,10 @@ impl SessionIndexer {
             for (session_id, molten_path, mtime) in
                 cursor::discover_molten_sessions(&roots.cursor_user_dir)
             {
-                if !cursor_archived.contains(&session_id) && seen_cursor_ids.insert(session_id) {
+                if !cursor_archived.contains(&session_id)
+                    && !excluded_ids.contains(&session_id)
+                    && seen_cursor_ids.insert(session_id)
+                {
                     entries.push(CatalogEntry {
                         mtime,
                         harness: HarnessKind::Cursor,
@@ -293,7 +316,28 @@ impl SessionIndexer {
         search: Option<&str>,
         summary_cache: &mut HashMap<PathBuf, (SystemTime, SessionSummary)>,
     ) -> SessionPage {
-        let catalog = Self::discover_catalog(roots, harness_filter);
+        let empty = HashSet::new();
+        Self::scan_page_excluding(
+            roots,
+            harness_filter,
+            offset,
+            limit,
+            search,
+            &empty,
+            summary_cache,
+        )
+    }
+
+    pub fn scan_page_excluding(
+        roots: &WatchRoots,
+        harness_filter: Option<HarnessKind>,
+        offset: usize,
+        limit: usize,
+        search: Option<&str>,
+        excluded_ids: &HashSet<String>,
+        summary_cache: &mut HashMap<PathBuf, (SystemTime, SessionSummary)>,
+    ) -> SessionPage {
+        let catalog = Self::discover_catalog_excluding(roots, harness_filter, excluded_ids);
         let limit = limit.max(1);
         let query = search
             .map(str::trim)
@@ -313,6 +357,9 @@ impl SessionIndexer {
                 let Some(summary) = get_or_parse_cached(entry, summary_cache) else {
                     continue;
                 };
+                if excluded_ids.contains(&summary.id) {
+                    continue;
+                }
                 let effective_title = match summary.harness {
                     HarnessKind::Codex => codex_titles
                         .get(&summary.id)
@@ -374,8 +421,9 @@ impl SessionIndexer {
             };
         }
 
-        let total = catalog.len();
-        if offset >= total {
+        let catalog_len = catalog.len();
+        let mut total = catalog_len;
+        if offset >= catalog_len {
             return SessionPage {
                 sessions: Vec::new(),
                 total,
@@ -385,15 +433,21 @@ impl SessionIndexer {
 
         let mut sessions = Vec::with_capacity(limit);
         let mut cursor = offset;
-        while cursor < total && sessions.len() < limit {
+        while cursor < catalog_len && sessions.len() < limit {
             let entry = &catalog[cursor];
             cursor += 1;
-            if let Some(summary) = get_or_parse_cached(entry, summary_cache) {
-                sessions.push(summary);
+            let Some(summary) = get_or_parse_cached(entry, summary_cache) else {
+                total = total.saturating_sub(1);
+                continue;
+            };
+            if excluded_ids.contains(&summary.id) {
+                total = total.saturating_sub(1);
+                continue;
             }
+            sessions.push(summary);
         }
 
-        let has_more = cursor < total;
+        let has_more = cursor < catalog_len;
         SessionPage {
             sessions,
             total,
@@ -1788,5 +1842,88 @@ mod tests {
         assert_eq!(page.sessions.len(), 1);
         assert_eq!(page.sessions[0].id, "cur-main");
         assert_eq!(page.sessions[0].harness, HarnessKind::Cursor);
+    }
+
+    #[test]
+    fn scan_page_excluding_hides_dismissed_codex_branch() {
+        let dir = tempdir().unwrap();
+        let codex_sessions = dir.path().join(".codex/sessions/2026/12/23");
+        let parent_id = "019d0000-1111-7000-8000-000000000001";
+        let child_id = "019d0000-1111-7000-8000-000000000002";
+
+        write_jsonl(
+            &codex_sessions.join(format!("rollout-2026-12-23T01-00-00-{parent_id}.jsonl")),
+            &[
+                json!({
+                    "timestamp": "2026-12-23T01:00:00Z",
+                    "type": "session_meta",
+                    "payload": { "id": parent_id, "cwd": "/Users/dev/repo" }
+                }),
+                json!({
+                    "timestamp": "2026-12-23T01:00:01Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{ "type": "input_text", "text": "Parent Codex prompt" }]
+                    }
+                }),
+            ],
+        );
+        write_jsonl(
+            &codex_sessions.join(format!("rollout-2026-12-23T02-00-00-{child_id}.jsonl")),
+            &[
+                json!({
+                    "timestamp": "2026-12-23T02:00:00Z",
+                    "type": "session_meta",
+                    "payload": { "id": child_id, "cwd": "/Users/dev/repo" }
+                }),
+                json!({
+                    "timestamp": "2026-12-23T02:00:01Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{ "type": "input_text", "text": "Forked Codex branch" }]
+                    }
+                }),
+            ],
+        );
+
+        let roots = WatchRoots {
+            codex_sessions: dir.path().join(".codex/sessions"),
+            ..WatchRoots::default()
+        };
+        let mut cache = HashMap::new();
+        let mut excluded = HashSet::new();
+        excluded.insert(child_id.to_string());
+
+        let page = SessionIndexer::scan_page_excluding(
+            &roots,
+            Some(HarnessKind::Codex),
+            0,
+            10,
+            None,
+            &excluded,
+            &mut cache,
+        );
+        assert_eq!(page.total, 1);
+        assert_eq!(page.sessions.len(), 1);
+        assert_eq!(page.sessions[0].id, parent_id);
+        assert!(!page.has_more);
+
+        // Search path must also exclude dismissed branch IDs
+        let search_page = SessionIndexer::scan_page_excluding(
+            &roots,
+            Some(HarnessKind::Codex),
+            0,
+            10,
+            Some("Codex"),
+            &excluded,
+            &mut cache,
+        );
+        assert_eq!(search_page.total, 1);
+        assert_eq!(search_page.sessions.len(), 1);
+        assert_eq!(search_page.sessions[0].id, parent_id);
     }
 }

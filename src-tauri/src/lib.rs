@@ -472,6 +472,8 @@ fn toggle_overlay(app: &AppHandle) {
         None
     };
 
+    let dismissed_ids = state.store.list_dismissed_branch_ids().unwrap_or_default();
+
     let mut fresh_candidates = {
         let mut path_cache = state
             .summary_by_path
@@ -480,22 +482,25 @@ fn toggle_overlay(app: &AppHandle) {
         let search_id = terminal_hint
             .as_ref()
             .and_then(|h| h.session_id.as_deref())
-            .or(cursor_active_id.as_deref());
-        let mut page = SessionIndexer::scan_page(
+            .or(cursor_active_id.as_deref())
+            .filter(|id| !dismissed_ids.contains(*id));
+        let mut page = SessionIndexer::scan_page_excluding(
             &state.watch_roots,
             target_harness,
             0,
             25,
             search_id,
+            &dismissed_ids,
             &mut path_cache,
         );
         if page.sessions.is_empty() && search_id.is_some() {
-            page = SessionIndexer::scan_page(
+            page = SessionIndexer::scan_page_excluding(
                 &state.watch_roots,
                 target_harness,
                 0,
                 25,
                 None,
+                &dismissed_ids,
                 &mut path_cache,
             );
         }
@@ -515,11 +520,15 @@ fn toggle_overlay(app: &AppHandle) {
     let cached_summaries = if !fresh_candidates.is_empty() {
         fresh_candidates
     } else {
-        state
+        let mut cached = state
             .sessions_cache
             .lock()
             .map(|guard| guard.clone())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if !dismissed_ids.is_empty() {
+            cached.retain(|s| !dismissed_ids.contains(&s.id));
+        }
+        cached
     };
 
     let (summoned_app_out, summoned_session_id_out, summoned_session_out, session_match_exact_out) = {
@@ -590,7 +599,7 @@ pub fn run() {
     let worktrees_root = default_worktrees_root(&home);
     let db_path = default_db_path(&home);
 
-    let store = Store::open(&db_path).expect("failed to open NoteFork SQLite store");
+    let store = Arc::new(Store::open(&db_path).expect("failed to open NoteFork SQLite store"));
     let prefs = store.get_preferences().unwrap_or_default();
     let driver: Arc<dyn crate::macos::PlatformDriver> = Arc::new(MacOsDriver);
 
@@ -599,7 +608,7 @@ pub fn run() {
     let detail_cache = Arc::new(Mutex::new(SessionDetailCache::default()));
     let initial_scan_done = Arc::new(Mutex::new(false));
     let app_state = AppState {
-        store: Arc::new(store),
+        store: Arc::clone(&store),
         watch_roots: watch_roots.clone(),
         worktrees_root,
         driver,
@@ -668,6 +677,7 @@ pub fn run() {
 
             let watcher_handle = handle.clone();
             let watcher_cache = Arc::clone(&sessions_cache);
+            let watcher_store = Arc::clone(&store);
             let watcher_roots = watch_roots.clone();
             let watcher = SessionWatcher::start(watch_roots.clone(), move |event| match event {
                 WatcherEvent::SessionUpdated {
@@ -675,6 +685,13 @@ pub fn run() {
                     session_id,
                     path,
                 } => {
+                    if watcher_store
+                        .list_dismissed_branch_ids()
+                        .unwrap_or_default()
+                        .contains(&session_id)
+                    {
+                        return;
+                    }
                     let is_subagent = match harness {
                         HarnessKind::Codex => {
                             crate::adapters::codex::load_codex_subagent_ids(

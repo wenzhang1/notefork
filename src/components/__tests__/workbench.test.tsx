@@ -1416,8 +1416,15 @@ describe("Workbench UI", () => {
   it("deletes_created_branch_from_branch_tree_with_inline_confirmation", async () => {
     const user = userEvent.setup();
     let liveEdges = [...branchEdges];
-    let liveSessions = [sessionMain, sessionChild];
+    let liveSessions = [sessionChild, sessionMain];
     setupMockBackend({
+      sessions: liveSessions,
+      edges: liveEdges,
+      overlayContext: {
+        ...defaultOverlayContext,
+        summoned_session_id: "sess-grpc",
+        summoned_session: sessionChild,
+      },
       handlers: {
         list_branch_edges: () => liveEdges,
         list_sessions: () => liveSessions,
@@ -1429,9 +1436,7 @@ describe("Workbench UI", () => {
         delete_branch_edge_cmd: (args) => {
           const cid = String(args?.child_session_id ?? "");
           liveEdges = liveEdges.filter((e) => e.child_session_id !== cid);
-          liveSessions = liveSessions.map((s) =>
-            s.id === cid ? { ...s, branch_parent_id: null, branch_label: null } : s,
-          );
+          liveSessions = liveSessions.filter((s) => s.id !== cid);
           return undefined;
         },
       },
@@ -1439,8 +1444,12 @@ describe("Workbench UI", () => {
 
     renderWorkbench();
 
+    // Initially viewing the newest child branch (sessionChild)
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /try-grpc/i })).toBeInTheDocument();
+      expect(screen.getByTestId("delete-branch-sess-grpc")).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: /Try gRPC/i }),
+      ).toBeInTheDocument();
     });
 
     await user.click(screen.getByTestId("delete-branch-sess-grpc"));
@@ -1458,6 +1467,13 @@ describe("Workbench UI", () => {
         child_session_id: "sess-grpc",
       });
       expect(screen.queryByTestId("delete-branch-sess-grpc")).not.toBeInTheDocument();
+      // Active session switches back to parent (sessionMain) and deleted child disappears
+      expect(
+        screen.getByRole("button", { name: /Auth Refactor/i }),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: /Try gRPC/i }),
+      ).not.toBeInTheDocument();
     });
   });
 
