@@ -1,7 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -13,6 +16,200 @@ use crate::models::{AssistantBlock, HarnessKind, SessionSummary, ToolCallSummary
 
 const SUMMARY_MAX_CHARS: usize = 240;
 const TITLE_MAX_CHARS: usize = 80;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AntigravityConversationMeta {
+    pub title: Option<String>,
+    pub cwd: Option<String>,
+    pub is_subagent: bool,
+}
+
+#[derive(Default)]
+struct CachedAntigravityMeta {
+    agy_home: PathBuf,
+    db_stamp: Option<(u64, Option<SystemTime>)>,
+    meta: HashMap<String, AntigravityConversationMeta>,
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, Option<SystemTime>)> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
+fn decode_file_uri(uri: &str) -> Option<String> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_scheme = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+    if without_scheme.is_empty() {
+        return None;
+    }
+    Some(without_scheme.replace("%20", " "))
+}
+
+/// Reads Antigravity conversation titles, workspace paths, and subagent flags from
+/// `~/.gemini/antigravity/conversation_summaries.db` (strictly read-only, cached by `(len, mtime)`).
+pub fn load_antigravity_metadata(
+    antigravity_brain_root: &Path,
+) -> HashMap<String, AntigravityConversationMeta> {
+    let Some(agy_home) = antigravity_brain_root.parent() else {
+        return HashMap::new();
+    };
+    let db_path = agy_home.join("conversation_summaries.db");
+    let db_stamp = file_stamp(&db_path);
+    if db_stamp.is_none() {
+        return HashMap::new();
+    }
+
+    static CACHE: OnceLock<Mutex<CachedAntigravityMeta>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(CachedAntigravityMeta::default()));
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.agy_home == agy_home && guard.db_stamp == db_stamp {
+            return guard.meta.clone();
+        }
+    }
+
+    let mut meta: HashMap<String, AntigravityConversationMeta> = HashMap::new();
+    if let Ok(conn) = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) {
+        let _ = conn.busy_timeout(std::time::Duration::from_millis(50));
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT conversation_id, COALESCE(title, ''), COALESCE(preview, ''), COALESCE(workspace_uris, ''), COALESCE(parent_conversation_id, ''), COALESCE(nesting_depth, 0) FROM conversation_summaries",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            }) {
+                for row in rows.flatten() {
+                    let (conv_id, title_raw, preview_raw, uris_raw, parent_id, nesting_depth) = row;
+                    let title = [title_raw.as_str(), preview_raw.as_str()]
+                        .into_iter()
+                        .map(derive_title)
+                        .find(|s| !s.is_empty());
+                    let cwd = serde_json::from_str::<Vec<String>>(&uris_raw)
+                        .ok()
+                        .and_then(|arr| arr.into_iter().find_map(|u| decode_file_uri(&u)));
+                    let is_subagent = nesting_depth > 0 || !parent_id.trim().is_empty();
+                    meta.insert(
+                        conv_id,
+                        AntigravityConversationMeta {
+                            title,
+                            cwd,
+                            is_subagent,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.agy_home = agy_home.to_path_buf();
+    guard.db_stamp = db_stamp;
+    guard.meta = meta.clone();
+    meta
+}
+
+fn is_supported_image_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let ext = Path::new(trimmed)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    matches!(
+        ext.as_deref(),
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg")
+    )
+}
+
+fn strip_xml_block(input: &str, open_tag: &str, close_tag: &str) -> String {
+    let mut out = input.to_string();
+    while let Some(start) = out.find(open_tag) {
+        if let Some(rel_end) = out[start + open_tag.len()..].find(close_tag) {
+            let end = start + open_tag.len() + rel_end + close_tag.len();
+            out.replace_range(start..end, "");
+        } else {
+            out.truncate(start);
+            break;
+        }
+    }
+    out
+}
+
+/// Cleans Antigravity's `<USER_REQUEST>` / `<ADDITIONAL_METADATA>` / `<CONTEXT_SUMMARY>`
+/// wrapper tags from user messages and extracts uploaded image paths.
+pub(crate) fn clean_antigravity_user_text_and_images(raw: &str) -> (String, Vec<String>) {
+    let mut images = Vec::new();
+    let mut seen = HashSet::new();
+
+    // Extract uploaded image paths listed inside <ADDITIONAL_METADATA>...</ADDITIONAL_METADATA>
+    // (or anywhere `- /path/to/image.ext` appears under the uploaded images notice).
+    let mut scan_start = 0;
+    while let Some(rel) = raw[scan_start..].find("<ADDITIONAL_METADATA>") {
+        let block_start = scan_start + rel + "<ADDITIONAL_METADATA>".len();
+        let block_end = raw[block_start..]
+            .find("</ADDITIONAL_METADATA>")
+            .map(|e| block_start + e)
+            .unwrap_or(raw.len());
+        let block = &raw[block_start..block_end];
+        for line in block.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("- ") {
+                let candidate = rest.trim();
+                if (candidate.starts_with('/') || candidate.starts_with("file://"))
+                    && is_supported_image_path(candidate)
+                    && seen.insert(candidate.to_string())
+                {
+                    images.push(candidate.to_string());
+                }
+            }
+        }
+        scan_start = block_end;
+        if block_end == raw.len() {
+            break;
+        }
+    }
+
+    // Prefer the inner body of <USER_REQUEST>...</USER_REQUEST> when present.
+    let cleaned = if let Some(start) = raw.find("<USER_REQUEST>") {
+        let inner_start = start + "<USER_REQUEST>".len();
+        if let Some(rel_end) = raw[inner_start..].find("</USER_REQUEST>") {
+            raw[inner_start..inner_start + rel_end].trim().to_string()
+        } else {
+            let without_meta = strip_xml_block(
+                &raw[inner_start..],
+                "<ADDITIONAL_METADATA>",
+                "</ADDITIONAL_METADATA>",
+            );
+            without_meta.trim().to_string()
+        }
+    } else {
+        let without_meta =
+            strip_xml_block(raw, "<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>");
+        let without_ctx =
+            strip_xml_block(&without_meta, "<CONTEXT_SUMMARY>", "</CONTEXT_SUMMARY>");
+        without_ctx.trim().to_string()
+    };
+
+    (cleaned, images)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HandoffPayload {
@@ -64,7 +261,9 @@ pub fn parse_antigravity_session(transcript_path: &Path) -> Result<(SessionSumma
                 }
                 let (content_opt, content_truncated) =
                     resolve_text_field(rec, line_idx, step_index, "content", &full_index);
-                let user_text = content_opt.unwrap_or_default();
+                let raw_user_text = content_opt.unwrap_or_default();
+                let (user_text, user_images) =
+                    clean_antigravity_user_text_and_images(&raw_user_text);
                 let id = step_index
                     .map(|si| format!("step-{si}"))
                     .unwrap_or_else(|| format!("turn-{}", turns.len() + 1));
@@ -72,6 +271,7 @@ pub fn parse_antigravity_session(transcript_path: &Path) -> Result<(SessionSumma
                     id: id.clone(),
                     index: turns.len() + 1,
                     user_text,
+                    user_images,
                     assistant_blocks: Vec::new(),
                     thinking_parts: Vec::new(),
                     tool_calls: Vec::new(),
@@ -222,7 +422,8 @@ pub fn parse_antigravity_summary_fast(transcript_path: &Path) -> Result<SessionS
                 turn_count += 1;
                 if title.is_none() {
                     if let Some(content) = rec.get("content").and_then(Value::as_str) {
-                        let derived = derive_title(content);
+                        let (cleaned, _images) = clean_antigravity_user_text_and_images(content);
+                        let derived = derive_title(&cleaned);
                         if !derived.is_empty() {
                             title = Some(derived);
                         }
@@ -489,6 +690,7 @@ struct WorkingTurn {
     id: String,
     index: usize,
     user_text: String,
+    user_images: Vec<String>,
     assistant_blocks: Vec<AssistantBlock>,
     thinking_parts: Vec<String>,
     tool_calls: Vec<ToolCallSummary>,
@@ -565,6 +767,7 @@ impl WorkingTurn {
             id: self.id,
             index: self.index,
             user_text: self.user_text,
+            user_images: self.user_images,
             assistant_blocks: self.assistant_blocks,
             assistant_markdown,
             headings,
@@ -871,5 +1074,114 @@ mod tests {
             "Full hydrated answer by step_index."
         );
         assert!(!turns[0].is_truncated);
+    }
+
+    #[test]
+    fn cleans_user_request_metadata_tags_and_extracts_uploaded_images() {
+        let dir = tempdir().unwrap();
+        let transcript = dir
+            .path()
+            .join("conv-clean/.system_generated/logs/transcript.jsonl");
+        let raw_content = "\
+<USER_REQUEST>
+ok，我觉得现在效果还不错，还有几个问题：
+1. 图片可以展示吗？
+</USER_REQUEST>
+<ADDITIONAL_METADATA>
+The current local time is: 2026-12-22T17:16:18-08:00.
+
+The user has uploaded 2 image(s):
+- /Users/dev/.gemini/antigravity/brain/conv-clean/.user_uploaded/media_1.jpg
+- /Users/dev/.gemini/antigravity/brain/conv-clean/.user_uploaded/media_2.png
+You can embed these images in an artifact if you need the USER to review them.
+</ADDITIONAL_METADATA>";
+
+        write_jsonl(
+            &transcript,
+            &[
+                json!({
+                    "step_index": 1,
+                    "type": "USER_INPUT",
+                    "created_at": "2026-12-22T01:00:01Z",
+                    "content": raw_content
+                }),
+                json!({
+                    "step_index": 2,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-22T01:00:02Z",
+                    "content": "Sure, I can render them."
+                }),
+            ],
+        );
+
+        let (summary, turns) = parse_antigravity_session(&transcript).unwrap();
+        assert_eq!(summary.title, "ok，我觉得现在效果还不错，还有几个问题：");
+        assert_eq!(turns.len(), 1);
+        assert_eq!(
+            turns[0].user_text,
+            "ok，我觉得现在效果还不错，还有几个问题：\n1. 图片可以展示吗？"
+        );
+        assert_eq!(
+            turns[0].user_images,
+            vec![
+                "/Users/dev/.gemini/antigravity/brain/conv-clean/.user_uploaded/media_1.jpg",
+                "/Users/dev/.gemini/antigravity/brain/conv-clean/.user_uploaded/media_2.png",
+            ]
+        );
+
+        let fast = parse_antigravity_summary_fast(&transcript).unwrap();
+        assert_eq!(fast.title, "ok，我觉得现在效果还不错，还有几个问题：");
+    }
+
+    #[test]
+    fn loads_antigravity_conversation_summaries_db_metadata_and_subagent_flag() {
+        let dir = tempdir().unwrap();
+        let agy_home = dir.path().join(".gemini/antigravity");
+        let brain = agy_home.join("brain");
+        fs::create_dir_all(&brain).unwrap();
+
+        let conn = Connection::open(agy_home.join("conversation_summaries.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                preview TEXT NOT NULL DEFAULT '',
+                workspace_uris TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                nesting_depth INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO conversation_summaries VALUES (
+                'conv-main',
+                'AI Coding Tools Feature Discussion',
+                'AI Coding Tools Feature Discussion',
+                '[\"file:///Users/dev/workspace/Sports%20Club\"]',
+                '',
+                0
+            );
+            INSERT INTO conversation_summaries VALUES (
+                'conv-sub',
+                '',
+                '',
+                '[]',
+                'conv-main',
+                1
+            );",
+        )
+        .unwrap();
+
+        let meta = load_antigravity_metadata(&brain);
+        let main_meta = meta.get("conv-main").unwrap();
+        assert_eq!(
+            main_meta.title.as_deref(),
+            Some("AI Coding Tools Feature Discussion")
+        );
+        assert_eq!(
+            main_meta.cwd.as_deref(),
+            Some("/Users/dev/workspace/Sports Club")
+        );
+        assert!(!main_meta.is_subagent);
+
+        let sub_meta = meta.get("conv-sub").unwrap();
+        assert!(sub_meta.is_subagent);
     }
 }

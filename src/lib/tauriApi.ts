@@ -104,6 +104,10 @@ export const tauriApi = {
     });
   },
 
+  readLocalImage(path: string): Promise<string | null> {
+    return invoke<string | null>("read_local_image", { path });
+  },
+
   listAnnotations(
     session_id: string,
     include_sent: boolean,

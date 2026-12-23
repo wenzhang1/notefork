@@ -17,7 +17,7 @@ use tauri::{AppHandle, Emitter, LogicalSize, Manager, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 use crate::commands::{
-    enrich_summaries_with_codex_root, ensure_initial_scan, parse_session_summary,
+    enrich_summaries_with_roots, ensure_initial_scan, parse_session_summary,
     upsert_session_cache_entry, AppState, OverlayState, SessionDetailCache,
 };
 use crate::macos::{ActiveTerminalHint, MacOsDriver, NOTEFORK_BUNDLE_ID};
@@ -248,10 +248,11 @@ fn toggle_overlay(app: &AppHandle) {
         }
         page.sessions
     };
-    enrich_summaries_with_codex_root(
+    enrich_summaries_with_roots(
         &state.store,
         &mut fresh_candidates,
         Some(&state.watch_roots.codex_sessions),
+        Some(&state.watch_roots.antigravity_brain),
     );
     if !fresh_candidates.is_empty() {
         crate::commands::merge_sessions_cache(&state.sessions_cache, fresh_candidates.clone());
@@ -409,12 +410,32 @@ pub fn run() {
 
             let watcher_handle = handle.clone();
             let watcher_cache = Arc::clone(&sessions_cache);
+            let watcher_roots = watch_roots.clone();
             let watcher = SessionWatcher::start(watch_roots.clone(), move |event| match event {
                 WatcherEvent::SessionUpdated {
                     harness,
                     session_id,
                     path,
                 } => {
+                    let is_subagent = match harness {
+                        HarnessKind::Codex => {
+                            crate::adapters::codex::load_codex_subagent_ids(
+                                &watcher_roots.codex_sessions,
+                            )
+                            .contains(&session_id)
+                        }
+                        HarnessKind::Antigravity => {
+                            crate::adapters::antigravity::load_antigravity_metadata(
+                                &watcher_roots.antigravity_brain,
+                            )
+                            .get(&session_id)
+                            .is_some_and(|m| m.is_subagent)
+                        }
+                        HarnessKind::Claude => false,
+                    };
+                    if is_subagent {
+                        return;
+                    }
                     if let Some(summary) = parse_session_summary(harness, &path) {
                         upsert_session_cache_entry(&watcher_cache, summary);
                     }
@@ -428,6 +449,14 @@ pub fn run() {
                     );
                 }
                 WatcherEvent::NewAntigravitySession { session_id, path } => {
+                    if crate::adapters::antigravity::load_antigravity_metadata(
+                        &watcher_roots.antigravity_brain,
+                    )
+                    .get(&session_id)
+                    .is_some_and(|m| m.is_subagent)
+                    {
+                        return;
+                    }
                     if let Some(summary) = parse_session_summary(HarnessKind::Antigravity, &path) {
                         upsert_session_cache_entry(&watcher_cache, summary);
                     }
@@ -467,6 +496,7 @@ pub fn run() {
             commands::get_session_detail,
             commands::get_session_window,
             commands::get_turn_steps,
+            commands::read_local_image,
             commands::list_annotations,
             commands::save_annotation,
             commands::delete_annotation,

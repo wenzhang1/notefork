@@ -83,6 +83,8 @@ pub struct Turn {
     pub id: String,
     pub index: usize,
     pub user_text: String,
+    #[serde(default)]
+    pub user_images: Vec<String>,
     pub assistant_blocks: Vec<AssistantBlock>,
     pub assistant_markdown: String,
     pub headings: Vec<String>,

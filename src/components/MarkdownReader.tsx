@@ -28,6 +28,7 @@ import {
   summarizeTurnPrompt,
   toSubscriptNumber,
 } from "../lib/formatters";
+import { tauriApi } from "../lib/tauriApi";
 import { CommentPopover } from "./CommentPopover";
 import type {
   Annotation,
@@ -596,6 +597,138 @@ const CollapsedStepsPill = memo(function CollapsedStepsPill({
   );
 });
 
+const imageDataUrlCache = new Map<string, string | null>();
+
+function imageBasename(pathOrDataUrl: string): string {
+  if (pathOrDataUrl.startsWith("data:image/")) {
+    return "image";
+  }
+  const normalized = pathOrDataUrl.replace(/\\/g, "/");
+  const idx = normalized.lastIndexOf("/");
+  return idx >= 0 ? normalized.slice(idx + 1) : normalized;
+}
+
+interface TurnUserImagesProps {
+  images: string[];
+  onOpenPreview: (src: string, name: string) => void;
+}
+
+const TurnUserImages = memo(function TurnUserImages({
+  images,
+  onOpenPreview,
+}: TurnUserImagesProps) {
+  const { t } = useI18n();
+  const [resolved, setResolved] = useState<Record<string, string | null>>(() => {
+    const initial: Record<string, string | null> = {};
+    for (const src of images) {
+      if (src.startsWith("data:image/")) {
+        initial[src] = src;
+      } else if (imageDataUrlCache.has(src)) {
+        initial[src] = imageDataUrlCache.get(src) ?? null;
+      }
+    }
+    return initial;
+  });
+
+  useEffect(() => {
+    let cancelled = false;
+    const pending = images.filter(
+      (src) => !src.startsWith("data:image/") && !imageDataUrlCache.has(src),
+    );
+
+    if (pending.length === 0) {
+      const synced: Record<string, string | null> = {};
+      for (const src of images) {
+        synced[src] = src.startsWith("data:image/")
+          ? src
+          : (imageDataUrlCache.get(src) ?? null);
+      }
+      setResolved(synced);
+      return;
+    }
+
+    for (const src of pending) {
+      void tauriApi
+        .readLocalImage(src)
+        .then((dataUrl) => {
+          imageDataUrlCache.set(src, dataUrl);
+          if (!cancelled) {
+            setResolved((prev) => ({ ...prev, [src]: dataUrl }));
+          }
+        })
+        .catch(() => {
+          imageDataUrlCache.set(src, null);
+          if (!cancelled) {
+            setResolved((prev) => ({ ...prev, [src]: null }));
+          }
+        });
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [images]);
+
+  if (images.length === 0) {
+    return null;
+  }
+
+  return (
+    <div
+      data-nf-ignore-anchor="true"
+      data-testid="turn-user-images"
+      className="mt-2.5 flex flex-wrap gap-2"
+    >
+      {images.map((rawSrc, idx) => {
+        const name = imageBasename(rawSrc);
+        const hasLoaded = Object.prototype.hasOwnProperty.call(resolved, rawSrc);
+        const dataUrl = resolved[rawSrc];
+
+        if (!hasLoaded) {
+          return (
+            <div
+              key={`${rawSrc}-${idx}`}
+              className="h-20 w-28 animate-pulse rounded-lg border nf-border bg-black/[0.06] dark:bg-white/[0.08]"
+            />
+          );
+        }
+
+        if (!dataUrl) {
+          return (
+            <span
+              key={`${rawSrc}-${idx}`}
+              title={rawSrc}
+              className="inline-flex items-center gap-1 rounded-md border nf-border bg-black/[0.03] px-2 py-1 text-[11px] text-neutral-500 dark:bg-white/[0.05] dark:text-neutral-400"
+            >
+              <span>🖼</span>
+              <span className="max-w-[220px] truncate">
+                {t("reader.imageUnavailable", { name })}
+              </span>
+            </span>
+          );
+        }
+
+        return (
+          <button
+            key={`${rawSrc}-${idx}`}
+            type="button"
+            onClick={() => onOpenPreview(dataUrl, name)}
+            title={name}
+            className="group relative overflow-hidden rounded-lg border nf-border bg-black/[0.04] transition-transform hover:scale-[1.01] focus:outline-none focus:ring-2 focus:ring-blue-500/40 dark:bg-white/[0.05]"
+          >
+            <img
+              src={dataUrl}
+              alt={t("reader.imagePreviewAlt", { index: idx + 1 })}
+              className="block max-h-44 max-w-[260px] object-contain"
+              loading="lazy"
+            />
+          </button>
+        );
+      })}
+    </div>
+  );
+});
+
 interface TurnArticleProps {
   turn: Turn;
   isExpanded: boolean;
@@ -609,6 +742,7 @@ interface TurnArticleProps {
   onSelectionCapture: (container: HTMLElement, turnId: string) => void;
   onOpenBranchModal: (turn: Turn) => void;
   onLoadTurnSteps?: (turnId: string) => Promise<void>;
+  onOpenImagePreview: (src: string, name: string) => void;
 }
 
 const TurnArticle = memo(function TurnArticle({
@@ -624,6 +758,7 @@ const TurnArticle = memo(function TurnArticle({
   onSelectionCapture,
   onOpenBranchModal,
   onLoadTurnSteps,
+  onOpenImagePreview,
 }: TurnArticleProps) {
   const { t } = useI18n();
   const groups = useMemo(
@@ -748,14 +883,23 @@ const TurnArticle = memo(function TurnArticle({
       {/* Lazily mount turn body & Markdown only when expanded */}
       {isExpanded && (
         <>
-          {turn.user_text.trim().length > 0 && (
+          {(turn.user_text.trim().length > 0 ||
+            (turn.user_images && turn.user_images.length > 0)) && (
             <div className="mb-4 rounded-xl bg-black/[0.03] px-4 py-2.5 dark:bg-white/[0.045]">
               <div className="mb-0.5 text-[10.5px] font-semibold uppercase tracking-wide text-neutral-500 dark:text-neutral-400">
                 {t("reader.userLabel")}
               </div>
-              <p className="whitespace-pre-wrap text-[13.5px] leading-relaxed text-neutral-800 dark:text-neutral-200">
-                {turn.user_text}
-              </p>
+              {turn.user_text.trim().length > 0 && (
+                <p className="whitespace-pre-wrap text-[13.5px] leading-relaxed text-neutral-800 dark:text-neutral-200">
+                  {turn.user_text}
+                </p>
+              )}
+              {turn.user_images && turn.user_images.length > 0 && (
+                <TurnUserImages
+                  images={turn.user_images}
+                  onOpenPreview={onOpenImagePreview}
+                />
+              )}
             </div>
           )}
 
@@ -835,6 +979,27 @@ export const MarkdownReader = memo(function MarkdownReader({
   );
   // By default only the latest turn is expanded; earlier turns stay collapsed until opened.
   const [turnOpenOverrides, setTurnOpenOverrides] = useState<Record<string, boolean>>({});
+  const [lightboxImage, setLightboxImage] = useState<{ src: string; name: string } | null>(
+    null,
+  );
+
+  const handleOpenImagePreview = useCallback((src: string, name: string) => {
+    setLightboxImage({ src, name });
+  }, []);
+
+  useEffect(() => {
+    if (!lightboxImage) {
+      return;
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        setLightboxImage(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [lightboxImage]);
 
   useEffect(() => {
     onPopoverOpenChange?.(pendingSelection !== null);
@@ -843,6 +1008,7 @@ export const MarkdownReader = memo(function MarkdownReader({
   useEffect(() => {
     setPendingSelection(null);
     setTurnOpenOverrides({});
+    setLightboxImage(null);
   }, [session?.id]);
 
   // Auto-expand a turn when selected from TurnOutline or located from DraftCommentsSidebar.
@@ -1045,6 +1211,7 @@ export const MarkdownReader = memo(function MarkdownReader({
                   onSelectionCapture={handleSelectionCapture}
                   onOpenBranchModal={onOpenBranchModal}
                   onLoadTurnSteps={onLoadTurnSteps}
+                  onOpenImagePreview={handleOpenImagePreview}
                 />
               );
             })}
@@ -1083,6 +1250,40 @@ export const MarkdownReader = memo(function MarkdownReader({
           onSave={handleSaveComment}
           onCancel={handleCancelComment}
         />
+      )}
+
+      {lightboxImage && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          data-testid="image-lightbox"
+          onClick={() => setLightboxImage(null)}
+          className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/80 p-6 backdrop-blur-xs"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="relative flex max-h-[90vh] max-w-[92vw] flex-col items-center gap-2"
+          >
+            <button
+              type="button"
+              onClick={() => setLightboxImage(null)}
+              aria-label={t("reader.imageLightboxClose")}
+              className="self-end rounded-md bg-white/15 px-2.5 py-1 text-xs font-medium text-white transition-colors hover:bg-white/25"
+            >
+              {t("reader.imageLightboxClose")}
+            </button>
+            <img
+              src={lightboxImage.src}
+              alt={lightboxImage.name}
+              className="max-h-[82vh] max-w-[90vw] rounded-lg object-contain shadow-2xl"
+            />
+            {lightboxImage.name && (
+              <div className="max-w-[80vw] truncate text-xs text-white/80">
+                {lightboxImage.name}
+              </div>
+            )}
+          </div>
+        </div>
       )}
     </main>
   );

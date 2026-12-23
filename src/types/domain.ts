@@ -32,6 +32,7 @@ export interface Turn {
   id: string;
   index: number;
   user_text: string;
+  user_images?: string[];
   assistant_blocks: AssistantBlock[];
   assistant_markdown: string;
   headings: string[];

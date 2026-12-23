@@ -66,6 +66,9 @@ export const zh = {
   "reader.truncatedWarning": "该轮次完整记录不可用，当前显示截断预览。",
   "reader.copyCode": "复制",
   "reader.copied": "已复制",
+  "reader.imageUnavailable": "图片不可用：{name}",
+  "reader.imagePreviewAlt": "上传的图片 {index}",
+  "reader.imageLightboxClose": "关闭预览",
 
   // Comment Popover
   "commentPopover.addTitle": "添加批注",

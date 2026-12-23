@@ -1246,4 +1246,80 @@ describe("Workbench UI", () => {
       ).toBeInTheDocument();
     });
   });
+
+  it("renders_user_images_with_lightbox_and_missing_fallback", async () => {
+    const user = userEvent.setup();
+    const detailWithImages: SessionDetail = {
+      ...mainDetail,
+      turns: [
+        {
+          ...mainDetail.turns[0],
+          user_images: [
+            "/tmp/uploaded-screenshot.png",
+            "/var/folders/tmp/expired-shot.png",
+          ],
+        },
+      ],
+    };
+    setupMockBackend({
+      handlers: {
+        get_session_window: () => ({
+          summary: detailWithImages.summary,
+          total_turns: 1,
+          window_start: 0,
+          window_end: 1,
+          has_earlier: false,
+          has_later: false,
+          outline: [
+            {
+              id: detailWithImages.turns[0].id,
+              index: 1,
+              user_text: detailWithImages.turns[0].user_text,
+              headings: detailWithImages.turns[0].headings,
+              timestamp: detailWithImages.turns[0].timestamp,
+              last_context_tokens: detailWithImages.turns[0].last_context_tokens,
+              last_cache_read_tokens: detailWithImages.turns[0].last_cache_read_tokens,
+              total_output_tokens: detailWithImages.turns[0].total_output_tokens,
+              is_before_compaction: false,
+              is_truncated: false,
+              native_anchor_id: "uuid-1",
+            },
+          ],
+          turns: detailWithImages.turns,
+          is_git_repo: true,
+          git_repo_root: "/Users/dev/project",
+        }),
+        read_local_image: (args) => {
+          const p = String(args?.path ?? "");
+          if (p.endsWith("uploaded-screenshot.png")) {
+            return "data:image/png;base64,iVBORw0KGgo=";
+          }
+          return null;
+        },
+      },
+    });
+
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByTestId("turn-user-images")).toBeInTheDocument();
+      expect(screen.getByAltText("Uploaded image 1")).toHaveAttribute(
+        "src",
+        "data:image/png;base64,iVBORw0KGgo=",
+      );
+      expect(
+        screen.getByText(/Image unavailable: expired-shot\.png/i),
+      ).toBeInTheDocument();
+    });
+
+    // Click thumbnail -> opens lightbox; Escape closes it
+    await user.click(screen.getByAltText("Uploaded image 1"));
+    await waitFor(() => {
+      expect(screen.getByTestId("image-lightbox")).toBeInTheDocument();
+    });
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByTestId("image-lightbox")).not.toBeInTheDocument();
+    });
+  });
 });

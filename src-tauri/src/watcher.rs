@@ -10,7 +10,7 @@ use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::adapters::{parse_complete_lines, parse_summary_fast};
+use crate::adapters::{antigravity, codex, parse_complete_lines, parse_summary_fast};
 use crate::models::{HarnessKind, SessionPage, SessionSummary};
 
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(150);
@@ -118,14 +118,21 @@ impl SessionIndexer {
 
         let mut codex_files = Vec::new();
         collect_jsonl_files(&roots.codex_sessions, false, &mut codex_files);
+        let codex_subagent_ids = codex::load_codex_subagent_ids(&roots.codex_sessions);
+        codex_files.retain(|path| {
+            codex::extract_codex_uuid_from_path(path)
+                .is_none_or(|uid| !codex_subagent_ids.contains(uid))
+        });
         for path in newest_by_mtime(codex_files, max_per_harness) {
             if let Ok(summary) = parse_summary_fast(HarnessKind::Codex, &path) {
                 summaries.push(summary);
             }
         }
 
+        let agy_meta = antigravity::load_antigravity_metadata(&roots.antigravity_brain);
         let agy_files: Vec<PathBuf> = discover_antigravity_transcripts(&roots.antigravity_brain)
             .into_iter()
+            .filter(|(id, _path)| !agy_meta.get(id).is_some_and(|m| m.is_subagent))
             .map(|(_id, path)| path)
             .collect();
         for path in newest_by_mtime(agy_files, max_per_harness) {
@@ -170,7 +177,13 @@ impl SessionIndexer {
         if include(HarnessKind::Codex) {
             let mut codex_files = Vec::new();
             collect_jsonl_files(&roots.codex_sessions, false, &mut codex_files);
+            let codex_subagent_ids = codex::load_codex_subagent_ids(&roots.codex_sessions);
             for path in codex_files {
+                if codex::extract_codex_uuid_from_path(&path)
+                    .is_some_and(|uid| codex_subagent_ids.contains(uid))
+                {
+                    continue;
+                }
                 let mtime = fs::metadata(&path)
                     .and_then(|m| m.modified())
                     .unwrap_or(SystemTime::UNIX_EPOCH);
@@ -183,7 +196,11 @@ impl SessionIndexer {
         }
 
         if include(HarnessKind::Antigravity) {
-            for (_id, path) in discover_antigravity_transcripts(&roots.antigravity_brain) {
+            let agy_meta = antigravity::load_antigravity_metadata(&roots.antigravity_brain);
+            for (conv_id, path) in discover_antigravity_transcripts(&roots.antigravity_brain) {
+                if agy_meta.get(&conv_id).is_some_and(|m| m.is_subagent) {
+                    continue;
+                }
                 let mtime = fs::metadata(&path)
                     .and_then(|m| m.modified())
                     .unwrap_or(SystemTime::UNIX_EPOCH);
@@ -217,6 +234,8 @@ impl SessionIndexer {
             .map(str::to_ascii_lowercase);
 
         if let Some(q) = query {
+            let codex_titles = codex::load_codex_metadata_titles(&roots.codex_sessions);
+            let agy_meta = antigravity::load_antigravity_metadata(&roots.antigravity_brain);
             let mut matched = Vec::new();
             let mut skipped = 0usize;
             let mut has_more = false;
@@ -226,8 +245,29 @@ impl SessionIndexer {
                 let Some(summary) = get_or_parse_cached(entry, summary_cache) else {
                     continue;
                 };
-                let matches = summary.title.to_ascii_lowercase().contains(&q)
-                    || summary.cwd.to_ascii_lowercase().contains(&q)
+                let effective_title = match summary.harness {
+                    HarnessKind::Codex => codex_titles
+                        .get(&summary.id)
+                        .map(String::as_str)
+                        .unwrap_or(summary.title.as_str()),
+                    HarnessKind::Antigravity => agy_meta
+                        .get(&summary.id)
+                        .and_then(|m| m.title.as_deref())
+                        .unwrap_or(summary.title.as_str()),
+                    HarnessKind::Claude => summary.title.as_str(),
+                };
+                let effective_cwd = if summary.harness == HarnessKind::Antigravity
+                    && summary.cwd.is_empty()
+                {
+                    agy_meta
+                        .get(&summary.id)
+                        .and_then(|m| m.cwd.as_deref())
+                        .unwrap_or("")
+                } else {
+                    summary.cwd.as_str()
+                };
+                let matches = effective_title.to_ascii_lowercase().contains(&q)
+                    || effective_cwd.to_ascii_lowercase().contains(&q)
                     || summary.id.to_ascii_lowercase().contains(&q)
                     || summary
                         .branch_label
@@ -604,6 +644,13 @@ fn is_valid_claude_rel(rel: &Path) -> bool {
     if !is_valid_jsonl_rel(rel) {
         return false;
     }
+    if rel
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| name.starts_with("agent-"))
+    {
+        return false;
+    }
     !rel.components()
         .any(|c| matches!(c, Component::Normal(p) if p.to_str() == Some("subagents")))
 }
@@ -646,6 +693,9 @@ fn collect_jsonl_files(dir: &Path, skip_subagents: bool, out: &mut Vec<PathBuf>)
             }
             collect_jsonl_files(&path, skip_subagents, out);
         } else if file_type.is_file() && is_valid_jsonl_file_name(name_str) {
+            if skip_subagents && name_str.starts_with("agent-") {
+                continue;
+            }
             out.push(path);
         }
     }
@@ -1318,5 +1368,103 @@ mod tests {
         assert_eq!(page2.sessions[0].id, "cx-05");
         assert_eq!(page2.sessions[4].id, "cx-01");
         assert_eq!(cache.len(), 15);
+    }
+
+    #[test]
+    fn filters_out_subagent_sessions_across_claude_codex_and_antigravity() {
+        let dir = tempdir().unwrap();
+        let claude_root = dir.path().join(".claude/projects");
+        let codex_home = dir.path().join(".codex");
+        let codex_sessions = codex_home.join("sessions");
+        let agy_home = dir.path().join(".gemini/antigravity");
+        let agy_brain = agy_home.join("brain");
+
+        // Claude: 1 main session + 1 agent-*.jsonl subagent + 1 subagents/*.jsonl
+        write_jsonl(
+            &claude_root.join("-tmp-repo/main-claude.jsonl"),
+            &[json!({
+                "type": "user",
+                "uuid": "u1",
+                "sessionId": "main-claude",
+                "cwd": "/tmp/repo",
+                "timestamp": "2026-12-22T01:00:00Z",
+                "message": { "role": "user", "content": "Real Claude chat" }
+            })],
+        );
+        write_jsonl(
+            &claude_root.join("-tmp-repo/agent-sub123.jsonl"),
+            &[json!({
+                "type": "user",
+                "uuid": "u2",
+                "sessionId": "agent-sub123",
+                "cwd": "/tmp/repo",
+                "timestamp": "2026-12-22T01:01:00Z",
+                "message": { "role": "user", "content": "Claude subagent" }
+            })],
+        );
+
+        // Codex: 1 main thread + 1 subagent thread in state_5.sqlite
+        let main_codex_id = "01a278eb-95d3-7ee2-af0a-805ac2ad95b1";
+        let sub_codex_id = "01a27e0a-1590-7b32-a37f-141eec12b84e";
+        fs::create_dir_all(&codex_home).unwrap();
+        {
+            let conn = rusqlite::Connection::open(codex_home.join("state_5.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, name TEXT, title TEXT, first_user_message TEXT, agent_nickname TEXT, agent_path TEXT, source TEXT);
+                 INSERT INTO threads VALUES ('01a278eb-95d3-7ee2-af0a-805ac2ad95b1', '', '检查分支', '检查分支', NULL, NULL, 'vscode');
+                 INSERT INTO threads VALUES ('01a27e0a-1590-7b32-a37f-141eec12b84e', '', '', '', 'Pasteur', '/root/review', '{\"subagent\":{\"thread_spawn\":{}}}');",
+            )
+            .unwrap();
+        }
+        write_jsonl(
+            &codex_sessions.join(format!("2026/12/22/rollout-2026-12-22T00-00-00-{main_codex_id}.jsonl")),
+            &[
+                json!({"timestamp": "2026-12-22T01:00:00Z", "type": "session_meta", "payload": {"id": main_codex_id, "cwd": "/tmp/repo"}}),
+                json!({"timestamp": "2026-12-22T01:00:01Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "检查分支"}]}}),
+            ],
+        );
+        write_jsonl(
+            &codex_sessions.join(format!("2026/12/22/rollout-2026-12-22T00-01-00-{sub_codex_id}.jsonl")),
+            &[
+                json!({"timestamp": "2026-12-22T01:01:00Z", "type": "session_meta", "payload": {"id": sub_codex_id, "session_id": main_codex_id, "cwd": "/tmp/repo"}}),
+                json!({"timestamp": "2026-12-22T01:01:01Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "# AGENTS.md instructions"}]}}),
+            ],
+        );
+
+        // Antigravity: 1 root conversation + 1 subagent in conversation_summaries.db
+        fs::create_dir_all(&agy_home).unwrap();
+        {
+            let conn = rusqlite::Connection::open(agy_home.join("conversation_summaries.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, workspace_uris TEXT, parent_conversation_id TEXT, nesting_depth INTEGER);
+                 INSERT INTO conversation_summaries VALUES ('agy-root', 'AGY Feature Chat', 'AGY Feature Chat', '[\"file:///tmp/repo\"]', '', 0);
+                 INSERT INTO conversation_summaries VALUES ('agy-sub', '', '', '[]', 'agy-root', 1);",
+            )
+            .unwrap();
+        }
+        write_jsonl(
+            &agy_brain.join("agy-root/.system_generated/logs/transcript.jsonl"),
+            &[json!({"step_index": 1, "type": "USER_INPUT", "created_at": "2026-12-22T01:00:00Z", "content": "<USER_REQUEST>\nHello\n</USER_REQUEST>"})],
+        );
+        write_jsonl(
+            &agy_brain.join("agy-sub/.system_generated/logs/transcript.jsonl"),
+            &[json!({"step_index": 0, "type": "SYSTEM_MESSAGE", "created_at": "2026-12-22T01:01:00Z", "content": "Subagent run"})],
+        );
+
+        let roots = WatchRoots {
+            claude_projects: claude_root,
+            codex_sessions,
+            antigravity_brain: agy_brain,
+        };
+        let mut cache = HashMap::new();
+        let page = SessionIndexer::scan_page(&roots, None, 0, 20, None, &mut cache);
+        let ids: HashSet<&str> = page.sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids.len(), 3);
+        assert!(ids.contains("main-claude"));
+        assert!(ids.contains(main_codex_id));
+        assert!(ids.contains("agy-root"));
+        assert!(!ids.contains("agent-sub123"));
+        assert!(!ids.contains(sub_codex_id));
+        assert!(!ids.contains("agy-sub"));
     }
 }

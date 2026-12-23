@@ -65,6 +65,9 @@ export const en = {
     "Full transcript content was unavailable for this turn; displaying truncated preview.",
   "reader.copyCode": "Copy",
   "reader.copied": "Copied",
+  "reader.imageUnavailable": "Image unavailable: {name}",
+  "reader.imagePreviewAlt": "Uploaded image {index}",
+  "reader.imageLightboxClose": "Close preview",
 
   // Comment Popover
   "commentPopover.addTitle": "Add Comment",

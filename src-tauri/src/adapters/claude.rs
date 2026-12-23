@@ -39,10 +39,14 @@ pub fn parse_claude_session(path: &Path) -> Result<(SessionSummary, Vec<Turn>)> 
         .unwrap_or_default();
     let cwd = latest_field_str(&records, &active_indices, "cwd").unwrap_or_default();
     let updated_at = latest_field_str(&records, &active_indices, "timestamp").unwrap_or_default();
-    let title = turns
-        .first()
-        .map(|t| derive_title(&t.user_text))
-        .filter(|t| !t.is_empty())
+    let meta_title = extract_claude_metadata_title(&records);
+    let title = meta_title
+        .or_else(|| {
+            turns
+                .first()
+                .map(|t| derive_title(&t.user_text))
+                .filter(|t| !t.is_empty())
+        })
         .unwrap_or_else(|| id.clone());
 
     let (last_context_tokens, last_cache_read_tokens) = turns
@@ -80,6 +84,9 @@ pub fn parse_claude_summary_fast(path: &Path) -> Result<SessionSummary> {
     let mut valid_records = 0usize;
     let mut id: Option<String> = None;
     let mut cwd: Option<String> = None;
+    let mut custom_title: Option<String> = None;
+    let mut ai_title: Option<String> = None;
+    let mut summary_title: Option<String> = None;
     let mut title: Option<String> = None;
     let mut updated_at: Option<String> = None;
     let mut turn_count = 0usize;
@@ -91,6 +98,40 @@ pub fn parse_claude_summary_fast(path: &Path) -> Result<SessionSummary> {
             continue;
         };
         valid_records += 1;
+
+        match rec_type(&rec) {
+            Some("custom-title") => {
+                if let Some(t) = rec
+                    .get("customTitle")
+                    .and_then(Value::as_str)
+                    .map(derive_title)
+                    .filter(|s| !s.is_empty())
+                {
+                    custom_title = Some(t);
+                }
+            }
+            Some("ai-title") => {
+                if let Some(t) = rec
+                    .get("aiTitle")
+                    .and_then(Value::as_str)
+                    .map(derive_title)
+                    .filter(|s| !s.is_empty())
+                {
+                    ai_title = Some(t);
+                }
+            }
+            Some("summary") => {
+                if let Some(t) = rec
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .map(derive_title)
+                    .filter(|s| !s.is_empty())
+                {
+                    summary_title = Some(t);
+                }
+            }
+            _ => {}
+        }
 
         if let Some(sid) = rec
             .get("sessionId")
@@ -158,7 +199,11 @@ pub fn parse_claude_summary_fast(path: &Path) -> Result<SessionSummary> {
                 .map(str::to_string)
         })
         .unwrap_or_default();
-    let title = title.unwrap_or_else(|| id.clone());
+    let title = custom_title
+        .or(ai_title)
+        .or(summary_title)
+        .or(title)
+        .unwrap_or_else(|| id.clone());
     let updated_at = updated_at
         .or_else(|| file_mtime_rfc3339(path))
         .unwrap_or_default();
@@ -432,6 +477,75 @@ fn is_compact_boundary(rec: &Value) -> bool {
         && rec.get("subtype").and_then(Value::as_str) == Some("compact_boundary")
 }
 
+fn extract_claude_metadata_title(records: &[Value]) -> Option<String> {
+    let mut custom_title: Option<String> = None;
+    let mut ai_title: Option<String> = None;
+    let mut summary_title: Option<String> = None;
+    for rec in records {
+        match rec_type(rec) {
+            Some("custom-title") => {
+                if let Some(t) = rec
+                    .get("customTitle")
+                    .and_then(Value::as_str)
+                    .map(derive_title)
+                    .filter(|s| !s.is_empty())
+                {
+                    custom_title = Some(t);
+                }
+            }
+            Some("ai-title") => {
+                if let Some(t) = rec
+                    .get("aiTitle")
+                    .and_then(Value::as_str)
+                    .map(derive_title)
+                    .filter(|s| !s.is_empty())
+                {
+                    ai_title = Some(t);
+                }
+            }
+            Some("summary") => {
+                if let Some(t) = rec
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .map(derive_title)
+                    .filter(|s| !s.is_empty())
+                {
+                    summary_title = Some(t);
+                }
+            }
+            _ => {}
+        }
+    }
+    custom_title.or(ai_title).or(summary_title)
+}
+
+fn extract_human_user_images(rec: &Value) -> Vec<String> {
+    if rec_type(rec) != Some("user") || is_sidechain(rec) || is_meta(rec) {
+        return Vec::new();
+    }
+    let Some(Value::Array(items)) = rec.get("message").and_then(|m| m.get("content")) else {
+        return Vec::new();
+    };
+    let mut images = Vec::new();
+    for item in items {
+        if item.get("type").and_then(Value::as_str) == Some("image") {
+            if let Some(source) = item.get("source") {
+                if source.get("type").and_then(Value::as_str) == Some("base64") {
+                    if let (Some(media_type), Some(data)) = (
+                        source.get("media_type").and_then(Value::as_str),
+                        source.get("data").and_then(Value::as_str),
+                    ) {
+                        if !media_type.is_empty() && !data.is_empty() {
+                            images.push(format!("data:{media_type};base64,{data}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    images
+}
+
 fn extract_human_user_text(rec: &Value) -> Option<String> {
     if rec_type(rec) != Some("user") || is_sidechain(rec) || is_meta(rec) {
         return None;
@@ -515,6 +629,7 @@ struct WorkingTurn {
     id: String,
     index: usize,
     user_text: String,
+    user_images: Vec<String>,
     assistant_blocks: Vec<AssistantBlock>,
     thinking_parts: Vec<String>,
     tool_calls: Vec<ToolCallSummary>,
@@ -592,6 +707,7 @@ impl WorkingTurn {
             id: self.id,
             index: self.index,
             user_text: self.user_text,
+            user_images: self.user_images,
             assistant_blocks: self.assistant_blocks,
             assistant_markdown,
             headings,
@@ -628,6 +744,7 @@ fn build_turns(records: &[Value], active_indices: &[usize]) -> Vec<Turn> {
         }
 
         if let Some(user_text) = extract_human_user_text(rec) {
+            let user_images = extract_human_user_images(rec);
             let id = rec_uuid(rec)
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("turn-{idx}"));
@@ -640,6 +757,7 @@ fn build_turns(records: &[Value], active_indices: &[usize]) -> Vec<Turn> {
                 id: id.clone(),
                 index: turns.len() + 1,
                 user_text,
+                user_images,
                 assistant_blocks: Vec::new(),
                 thinking_parts: Vec::new(),
                 tool_calls: Vec::new(),
@@ -1428,5 +1546,77 @@ Regular text #not-a-heading
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["out.jsonl"]);
+    }
+
+    #[test]
+    fn prefers_custom_and_ai_title_and_extracts_inline_user_images() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("claude-titled.jsonl");
+        let records = vec![
+            json!({
+                "type": "user",
+                "uuid": "u1",
+                "parentUuid": null,
+                "sessionId": "sess-titled",
+                "cwd": "/Users/dev/SportsClub",
+                "timestamp": "2026-12-22T01:00:00Z",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": "Read .agent-handoff/latest.md and continue" },
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/png",
+                                "data": "iVBORw0KGgo="
+                            }
+                        }
+                    ]
+                }
+            }),
+            assistant_record(
+                "a1",
+                "u1",
+                "sess-titled",
+                "/Users/dev/SportsClub",
+                "2026-12-22T01:00:05Z",
+                json!([{ "type": "text", "text": "Done reading." }]),
+                None,
+            ),
+            json!({
+                "type": "ai-title",
+                "aiTitle": "PR #138 handoff progress",
+                "sessionId": "sess-titled"
+            }),
+        ];
+        write_jsonl(&file, &records);
+
+        let fast = parse_claude_summary_fast(&file).unwrap();
+        assert_eq!(fast.title, "PR #138 handoff progress");
+
+        let (summary, turns) = parse_claude_session(&file).unwrap();
+        assert_eq!(summary.title, "PR #138 handoff progress");
+        assert_eq!(
+            turns[0].user_images,
+            vec!["data:image/png;base64,iVBORw0KGgo="]
+        );
+
+        // custom-title takes precedence over ai-title
+        let mut with_custom = records;
+        with_custom.push(json!({
+            "type": "custom-title",
+            "customTitle": "My Renamed Session",
+            "sessionId": "sess-titled"
+        }));
+        write_jsonl(&file, &with_custom);
+        assert_eq!(
+            parse_claude_summary_fast(&file).unwrap().title,
+            "My Renamed Session"
+        );
+        assert_eq!(
+            parse_claude_session(&file).unwrap().0.title,
+            "My Renamed Session"
+        );
     }
 }

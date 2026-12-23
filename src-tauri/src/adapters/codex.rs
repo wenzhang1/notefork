@@ -75,6 +75,7 @@ struct StreamWorkingTurn {
     id: String,
     index: usize,
     user_text: String,
+    user_images: Vec<String>,
     assistant_blocks: Vec<AssistantBlock>,
     thinking_parts: Vec<String>,
     tool_calls: Vec<ToolCallSummary>,
@@ -155,6 +156,7 @@ impl StreamWorkingTurn {
             id: self.id.clone(),
             index: self.index,
             user_text: self.user_text.clone(),
+            user_images: self.user_images.clone(),
             assistant_blocks,
             assistant_markdown,
             headings,
@@ -276,11 +278,12 @@ fn derive_codex_title(turns: &[Turn], subagent_title: Option<&str>, fallback_id:
 }
 
 #[derive(Default)]
-struct CachedCodexTitles {
+struct CachedCodexMeta {
     codex_home: std::path::PathBuf,
     sqlite_stamp: Option<(u64, Option<SystemTime>)>,
     index_stamp: Option<(u64, Option<SystemTime>)>,
     titles: HashMap<String, String>,
+    subagent_ids: HashSet<String>,
 }
 
 fn file_stamp(path: &Path) -> Option<(u64, Option<SystemTime>)> {
@@ -288,22 +291,22 @@ fn file_stamp(path: &Path) -> Option<(u64, Option<SystemTime>)> {
     Some((meta.len(), meta.modified().ok()))
 }
 
-/// Reads human-readable Codex session titles from `~/.codex/state_5.sqlite` (read-only) and
-/// `~/.codex/session_index.jsonl`, cached by file `(len, mtime)` so repeated calls cost ~0ms.
-pub fn load_codex_metadata_titles(codex_sessions_root: &Path) -> HashMap<String, String> {
+fn load_codex_metadata_cached(
+    codex_sessions_root: &Path,
+) -> (HashMap<String, String>, HashSet<String>) {
     let Some(codex_home) = codex_sessions_root.parent() else {
-        return HashMap::new();
+        return (HashMap::new(), HashSet::new());
     };
     let sqlite_path = codex_home.join("state_5.sqlite");
     let index_path = codex_home.join("session_index.jsonl");
     let sqlite_stamp = file_stamp(&sqlite_path);
     let index_stamp = file_stamp(&index_path);
     if sqlite_stamp.is_none() && index_stamp.is_none() {
-        return HashMap::new();
+        return (HashMap::new(), HashSet::new());
     }
 
-    static CACHE: OnceLock<Mutex<CachedCodexTitles>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(CachedCodexTitles::default()));
+    static CACHE: OnceLock<Mutex<CachedCodexMeta>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(CachedCodexMeta::default()));
     {
         let guard = cache
             .lock()
@@ -312,11 +315,12 @@ pub fn load_codex_metadata_titles(codex_sessions_root: &Path) -> HashMap<String,
             && guard.sqlite_stamp == sqlite_stamp
             && guard.index_stamp == index_stamp
         {
-            return guard.titles.clone();
+            return (guard.titles.clone(), guard.subagent_ids.clone());
         }
     }
 
     let mut titles: HashMap<String, String> = HashMap::new();
+    let mut subagent_ids: HashSet<String> = HashSet::new();
 
     if sqlite_path.is_file() {
         if let Ok(conn) = Connection::open_with_flags(
@@ -325,7 +329,7 @@ pub fn load_codex_metadata_titles(codex_sessions_root: &Path) -> HashMap<String,
         ) {
             let _ = conn.busy_timeout(std::time::Duration::from_millis(50));
             if let Ok(mut stmt) = conn.prepare(
-                "SELECT id, COALESCE(name, ''), COALESCE(title, ''), COALESCE(first_user_message, ''), agent_nickname, agent_path FROM threads",
+                "SELECT id, COALESCE(name, ''), COALESCE(title, ''), COALESCE(first_user_message, ''), agent_nickname, agent_path, COALESCE(source, '') FROM threads",
             ) {
                 if let Ok(rows) = stmt.query_map([], |row| {
                     Ok((
@@ -335,10 +339,18 @@ pub fn load_codex_metadata_titles(codex_sessions_root: &Path) -> HashMap<String,
                         row.get::<_, String>(3)?,
                         row.get::<_, Option<String>>(4)?,
                         row.get::<_, Option<String>>(5)?,
+                        row.get::<_, String>(6)?,
                     ))
                 }) {
                     for row in rows.flatten() {
-                        let (id, name, title, first_msg, nick, agent_path) = row;
+                        let (id, name, title, first_msg, nick, agent_path, source) = row;
+                        let is_subagent = source.contains("\"subagent\"")
+                            || nick
+                                .as_deref()
+                                .is_some_and(|s| !s.trim().is_empty());
+                        if is_subagent {
+                            subagent_ids.insert(id.clone());
+                        }
                         let candidate = [name.as_str(), title.as_str(), first_msg.as_str()]
                             .into_iter()
                             .find(|s| !s.trim().is_empty() && !is_codex_system_preamble(s))
@@ -382,7 +394,168 @@ pub fn load_codex_metadata_titles(codex_sessions_root: &Path) -> HashMap<String,
     guard.sqlite_stamp = sqlite_stamp;
     guard.index_stamp = index_stamp;
     guard.titles = titles.clone();
-    titles
+    guard.subagent_ids = subagent_ids.clone();
+    (titles, subagent_ids)
+}
+
+/// Reads human-readable Codex session titles from `~/.codex/state_5.sqlite` (read-only) and
+/// `~/.codex/session_index.jsonl`, cached by file `(len, mtime)` so repeated calls cost ~0ms.
+pub fn load_codex_metadata_titles(codex_sessions_root: &Path) -> HashMap<String, String> {
+    load_codex_metadata_cached(codex_sessions_root).0
+}
+
+/// Returns known Codex subagent thread UUIDs from `~/.codex/state_5.sqlite` (cached, ~0ms).
+pub fn load_codex_subagent_ids(codex_sessions_root: &Path) -> HashSet<String> {
+    load_codex_metadata_cached(codex_sessions_root).1
+}
+
+/// Extracts the trailing 36-char UUID from a Codex rollout filename (`rollout-...-<uuid>.jsonl`).
+pub fn extract_codex_uuid_from_path(path: &Path) -> Option<&str> {
+    let stem = path.file_stem()?.to_str()?;
+    if stem.len() < 36 {
+        return None;
+    }
+    let tail = &stem[stem.len() - 36..];
+    if tail.len() == 36
+        && tail.as_bytes()[8] == b'-'
+        && tail.as_bytes()[13] == b'-'
+        && tail.as_bytes()[18] == b'-'
+        && tail.as_bytes()[23] == b'-'
+        && tail
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b'-')
+    {
+        Some(tail)
+    } else {
+        None
+    }
+}
+
+/// Strips inline `<image ...>...</image>` XML wrappers from Codex user messages and extracts
+/// their `path="..."` targets into a deduplicated image list.
+pub(crate) fn strip_codex_image_tags(raw: &str) -> (String, Vec<String>) {
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut images = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cursor = 0usize;
+
+    while let Some(rel_start) = raw[cursor..].find("<image") {
+        let tag_start = cursor + rel_start;
+        // Ensure `<image` is followed by whitespace, `>`, or `/` (not `<images`).
+        let after_name = tag_start + "<image".len();
+        let next_byte = raw.as_bytes().get(after_name).copied();
+        if !matches!(next_byte, Some(b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/')) {
+            cleaned.push_str(&raw[cursor..after_name]);
+            cursor = after_name;
+            continue;
+        }
+
+        let Some(rel_open_end) = raw[after_name..].find('>') else {
+            break;
+        };
+        let open_end = after_name + rel_open_end;
+        let attrs = &raw[after_name..open_end];
+        let is_self_closing = attrs.trim_end().ends_with('/');
+
+        if let Some(path) = extract_xml_attr(attrs, "path") {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                images.push(trimmed.to_string());
+            }
+        }
+
+        cleaned.push_str(&raw[cursor..tag_start]);
+
+        if is_self_closing {
+            cursor = open_end + 1;
+        } else if let Some(rel_close) = raw[open_end + 1..].find("</image>") {
+            cursor = open_end + 1 + rel_close + "</image>".len();
+        } else {
+            cursor = open_end + 1;
+        }
+    }
+
+    cleaned.push_str(&raw[cursor..]);
+
+    // Collapse runs of 3+ newlines left behind after stripping image blocks.
+    let mut normalized = String::with_capacity(cleaned.len());
+    let mut consecutive_newlines = 0usize;
+    for ch in cleaned.trim().chars() {
+        if ch == '\n' {
+            consecutive_newlines += 1;
+            if consecutive_newlines <= 2 {
+                normalized.push(ch);
+            }
+        } else {
+            consecutive_newlines = 0;
+            normalized.push(ch);
+        }
+    }
+
+    (normalized, images)
+}
+
+fn extract_xml_attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
+    let double_pat = format!("{key}=\"");
+    if let Some(pos) = attrs.find(&double_pat) {
+        let start = pos + double_pat.len();
+        if let Some(end) = attrs[start..].find('"') {
+            return Some(&attrs[start..start + end]);
+        }
+    }
+    let single_pat = format!("{key}='");
+    if let Some(pos) = attrs.find(&single_pat) {
+        let start = pos + single_pat.len();
+        if let Some(end) = attrs[start..].find('\'') {
+            return Some(&attrs[start..start + end]);
+        }
+    }
+    None
+}
+
+fn extract_codex_user_text_and_images(
+    content: Option<&Value>,
+    allowed_types: &[&str],
+) -> Option<(String, Vec<String>)> {
+    let content_val = content?;
+    let mut images = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Value::Array(items) = content_val {
+        for item in items {
+            let item_type = item.get("type").and_then(Value::as_str);
+            if matches!(item_type, Some("input_image" | "image" | "image_url")) {
+                let candidate = item
+                    .get("image_url")
+                    .and_then(|v| {
+                        v.as_str()
+                            .or_else(|| v.get("url").and_then(Value::as_str))
+                    })
+                    .or_else(|| item.get("path").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(src) = candidate {
+                    if seen.insert(src.to_string()) {
+                        images.push(src.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let raw_text = extract_content_text(Some(content_val), allowed_types).unwrap_or_default();
+    let (cleaned_text, tag_images) = strip_codex_image_tags(&raw_text);
+    for img in tag_images {
+        if seen.insert(img.clone()) {
+            images.push(img);
+        }
+    }
+
+    if cleaned_text.is_empty() && images.is_empty() {
+        None
+    } else {
+        Some((cleaned_text, images))
+    }
 }
 
 /// Streaming SIMD-prefiltered Codex parser supporting incremental tail appends and lazy steps.
@@ -564,9 +737,9 @@ pub fn parse_codex_indexed_incremental(
                 if let Some(payload) = env.payload.as_ref() {
                     if cursor.session_id.is_none() {
                         cursor.session_id = payload
-                            .session_id
+                            .id
                             .as_deref()
-                            .or(payload.id.as_deref())
+                            .or(payload.session_id.as_deref())
                             .filter(|s| !s.is_empty())
                             .map(str::to_string);
                     }
@@ -608,10 +781,12 @@ pub fn parse_codex_indexed_incremental(
                 match payload.payload_type.as_deref() {
                     Some("message") => match payload.role.as_deref() {
                         Some("user") => {
-                            if let Some(user_text) = extract_content_text(
-                                payload.content.as_ref(),
-                                &["input_text", "text"],
-                            ) {
+                            if let Some((user_text, user_images)) =
+                                extract_codex_user_text_and_images(
+                                    payload.content.as_ref(),
+                                    &["input_text", "text"],
+                                )
+                            {
                                 let candidate_id = cursor
                                     .pending_turn_id
                                     .take()
@@ -635,6 +810,7 @@ pub fn parse_codex_indexed_incremental(
                                     id: candidate_id,
                                     index: cursor.turns.len() + 1,
                                     user_text,
+                                    user_images,
                                     assistant_blocks: Vec::new(),
                                     thinking_parts: Vec::new(),
                                     tool_calls: Vec::new(),
@@ -1145,8 +1321,8 @@ pub fn parse_codex_summary_fast(path: &Path) -> Result<SessionSummary> {
             Some("session_meta") => {
                 if let Some(payload) = rec.get("payload") {
                     if let Some(sid) = payload
-                        .get("session_id")
-                        .or_else(|| payload.get("id"))
+                        .get("id")
+                        .or_else(|| payload.get("session_id"))
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                     {
@@ -1169,12 +1345,12 @@ pub fn parse_codex_summary_fast(path: &Path) -> Result<SessionSummary> {
                     if payload.get("type").and_then(Value::as_str) == Some("message")
                         && payload.get("role").and_then(Value::as_str) == Some("user")
                     {
-                        if let Some(user_text) = extract_content_text(
+                        if let Some((user_text, _images)) = extract_codex_user_text_and_images(
                             payload.get("content"),
                             &["input_text", "text", "output_text"],
                         ) {
                             turn_count += 1;
-                            if title.is_none() {
+                            if title.is_none() && !user_text.is_empty() {
                                 if !is_codex_system_preamble(&user_text) {
                                     let derived = derive_title(&user_text);
                                     if !derived.is_empty() {
@@ -1515,6 +1691,7 @@ struct WorkingTurn {
     id: String,
     index: usize,
     user_text: String,
+    user_images: Vec<String>,
     assistant_blocks: Vec<AssistantBlock>,
     thinking_parts: Vec<String>,
     tool_calls: Vec<ToolCallSummary>,
@@ -1592,6 +1769,7 @@ impl WorkingTurn {
             id: self.id,
             index: self.index,
             user_text: self.user_text,
+            user_images: self.user_images,
             assistant_blocks: self.assistant_blocks,
             assistant_markdown,
             headings,
@@ -1638,8 +1816,8 @@ fn analyze_records(records: &[Value]) -> Analysis {
                 if let Some(payload) = rec.get("payload") {
                     if session_id.is_none() {
                         session_id = payload
-                            .get("session_id")
-                            .or_else(|| payload.get("id"))
+                            .get("id")
+                            .or_else(|| payload.get("session_id"))
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty())
                             .map(str::to_string);
@@ -1682,10 +1860,12 @@ fn analyze_records(records: &[Value]) -> Analysis {
                     Some("message") => {
                         let role = payload.get("role").and_then(Value::as_str);
                         if role == Some("user") {
-                            if let Some(user_text) = extract_content_text(
-                                payload.get("content"),
-                                &["input_text", "text"],
-                            ) {
+                            if let Some((user_text, user_images)) =
+                                extract_codex_user_text_and_images(
+                                    payload.get("content"),
+                                    &["input_text", "text"],
+                                )
+                            {
                                 let candidate_id = pending_turn_id
                                     .take()
                                     .or_else(|| {
@@ -1711,6 +1891,7 @@ fn analyze_records(records: &[Value]) -> Analysis {
                                     id: candidate_id,
                                     index: turns.len() + 1,
                                     user_text,
+                                    user_images,
                                     assistant_blocks: Vec::new(),
                                     thinking_parts: Vec::new(),
                                     tool_calls: Vec::new(),
@@ -2943,5 +3124,64 @@ mod tests {
         );
         let sub_summary = parse_codex_summary_fast(&sub_path).unwrap();
         assert_eq!(sub_summary.title, "[Subagent · Pasteur] language_world_review");
+    }
+
+    #[test]
+    fn subagent_uses_own_id_not_parent_session_id_and_extracts_image_tags() {
+        let dir = tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("rollout-2026-12-22T00-00-00-01a27e0a-1590-7b32-a37f-141eec12b84e.jsonl");
+        write_jsonl(
+            &path,
+            &[
+                json!({
+                    "timestamp": "2026-12-22T01:00:00Z",
+                    "type": "session_meta",
+                    "payload": {
+                        "id": "01a27e0a-1590-7b32-a37f-141eec12b84e",
+                        "session_id": "01a278eb-95d3-7ee2-af0a-805ac2ad95b1",
+                        "cwd": "/Users/dev/SportsClub"
+                    }
+                }),
+                json!({
+                    "timestamp": "2026-12-22T01:00:01Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{
+                            "type": "input_text",
+                            "text": "<image name=[Image #1] path=\"/var/folders/tmp/shot-1.png\">\n</image>\n\n<image name=[Image #2] path=\"/var/folders/tmp/shot-2.jpg\"></image>\n\n还是有几个问题，[Image #1] 为什么不一样？"
+                        }]
+                    }
+                }),
+            ],
+        );
+
+        assert_eq!(
+            extract_codex_uuid_from_path(&path),
+            Some("01a27e0a-1590-7b32-a37f-141eec12b84e")
+        );
+
+        let fast = parse_codex_summary_fast(&path).unwrap();
+        assert_eq!(fast.id, "01a27e0a-1590-7b32-a37f-141eec12b84e");
+        assert_eq!(fast.title, "还是有几个问题，[Image #1] 为什么不一样？");
+
+        let indexed = parse_codex_indexed(&path).unwrap();
+        assert_eq!(indexed.summary.id, "01a27e0a-1590-7b32-a37f-141eec12b84e");
+        assert_eq!(indexed.turns.len(), 1);
+        assert_eq!(
+            indexed.turns[0].user_text,
+            "还是有几个问题，[Image #1] 为什么不一样？"
+        );
+        assert_eq!(
+            indexed.turns[0].user_images,
+            vec!["/var/folders/tmp/shot-1.png", "/var/folders/tmp/shot-2.jpg"]
+        );
+
+        let (full_summary, full_turns) = parse_codex_session(&path).unwrap();
+        assert_eq!(full_summary.id, "01a27e0a-1590-7b32-a37f-141eec12b84e");
+        assert_eq!(full_turns[0].user_images, indexed.turns[0].user_images);
     }
 }

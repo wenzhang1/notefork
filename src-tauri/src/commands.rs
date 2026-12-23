@@ -437,17 +437,29 @@ pub(crate) fn normalize_shortcut(hotkey: &str) -> Result<Shortcut, String> {
 }
 
 fn enrich_summaries(store: &Store, summaries: &mut [SessionSummary]) {
-    enrich_summaries_with_codex_root(store, summaries, None);
+    enrich_summaries_with_roots(store, summaries, None, None);
 }
 
-pub(crate) fn enrich_summaries_with_codex_root(
+pub(crate) fn enrich_summaries_with_roots(
     store: &Store,
     summaries: &mut [SessionSummary],
     codex_sessions_root: Option<&Path>,
+    antigravity_brain_root: Option<&Path>,
 ) {
     let codex_titles = if summaries.iter().any(|s| s.harness == HarnessKind::Codex) {
         codex_sessions_root
             .map(codex::load_codex_metadata_titles)
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
+    let agy_meta = if summaries
+        .iter()
+        .any(|s| s.harness == HarnessKind::Antigravity)
+    {
+        antigravity_brain_root
+            .map(antigravity::load_antigravity_metadata)
             .unwrap_or_default()
     } else {
         HashMap::new()
@@ -472,6 +484,19 @@ pub(crate) fn enrich_summaries_with_codex_root(
             if let Some(meta_title) = codex_titles.get(&summary.id) {
                 if !meta_title.is_empty() {
                     summary.title = meta_title.clone();
+                }
+            }
+        } else if summary.harness == HarnessKind::Antigravity {
+            if let Some(meta) = agy_meta.get(&summary.id) {
+                if let Some(ref title) = meta.title {
+                    if !title.is_empty() {
+                        summary.title = title.clone();
+                    }
+                }
+                if summary.cwd.is_empty() {
+                    if let Some(ref cwd) = meta.cwd {
+                        summary.cwd = cwd.clone();
+                    }
                 }
             }
         }
@@ -887,10 +912,11 @@ pub(crate) fn list_sessions_from_cache(
         .lock()
         .map(|guard| guard.clone())
         .unwrap_or_default();
-    enrich_summaries_with_codex_root(
+    enrich_summaries_with_roots(
         store,
         &mut summaries,
         Some(&watch_roots.codex_sessions),
+        Some(&watch_roots.antigravity_brain),
     );
     summaries
 }
@@ -946,10 +972,11 @@ pub async fn list_sessions_page(
             &mut path_cache,
         );
         drop(path_cache);
-        enrich_summaries_with_codex_root(
+        enrich_summaries_with_roots(
             &store,
             &mut page.sessions,
             Some(&watch_roots.codex_sessions),
+            Some(&watch_roots.antigravity_brain),
         );
         if !page.sessions.is_empty() {
             merge_sessions_cache(&sessions_cache, page.sessions.clone());
@@ -969,6 +996,7 @@ pub async fn get_session_detail(
     let store = Arc::clone(&state.store);
     let detail_cache = Arc::clone(&state.detail_cache);
     let watch_roots_codex = state.watch_roots.codex_sessions.clone();
+    let watch_roots_agy = state.watch_roots.antigravity_brain.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let path = Path::new(&file_path);
         let mut cache = detail_cache
@@ -978,14 +1006,14 @@ pub async fn get_session_detail(
             let entry = cache.load_or_refresh(harness, path)?;
             (entry.summary.clone(), entry.turns.clone())
         };
-        let git_repo_root = cache.cached_git_root(&summary.cwd);
-        drop(cache);
-
-        enrich_summaries_with_codex_root(
+        enrich_summaries_with_roots(
             &store,
             std::slice::from_mut(&mut summary),
             Some(&watch_roots_codex),
+            Some(&watch_roots_agy),
         );
+        let git_repo_root = cache.cached_git_root(&summary.cwd);
+        drop(cache);
 
         Ok(SessionDetail {
             summary,
@@ -1010,6 +1038,7 @@ pub async fn get_session_window(
     let store = Arc::clone(&state.store);
     let detail_cache = Arc::clone(&state.detail_cache);
     let watch_roots_codex = state.watch_roots.codex_sessions.clone();
+    let watch_roots_agy = state.watch_roots.antigravity_brain.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let path = Path::new(&file_path);
         let mut cache = detail_cache
@@ -1024,11 +1053,16 @@ pub async fn get_session_window(
             limit,
             focus_turn_index,
         )?;
-        enrich_summaries_with_codex_root(
+        enrich_summaries_with_roots(
             &store,
             std::slice::from_mut(&mut win.summary),
             Some(&watch_roots_codex),
+            Some(&watch_roots_agy),
         );
+        if win.git_repo_root.is_none() && !win.summary.cwd.is_empty() {
+            win.git_repo_root = cache.cached_git_root(&win.summary.cwd);
+            win.is_git_repo = win.git_repo_root.is_some();
+        }
         Ok(win)
     })
     .await
@@ -1052,6 +1086,80 @@ pub async fn get_turn_steps(
     })
     .await
     .map_err(|e| format!("get_turn_steps task failed: {e}"))?
+}
+
+const MAX_LOCAL_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub(crate) fn read_local_image_sync(raw_path: &str) -> Result<Option<String>, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.starts_with("data:image/") {
+        return Ok(Some(trimmed.to_string()));
+    }
+    let clean_path = trimmed
+        .strip_prefix("file://")
+        .unwrap_or(trimmed)
+        .replace("%20", " ");
+    let path = Path::new(&clean_path);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let mime = match ext.as_deref() {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("bmp") => "image/bmp",
+        Some("svg") => "image/svg+xml",
+        _ => return Err("Unsupported image file type.".to_string()),
+    };
+
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    if meta.len() > MAX_LOCAL_IMAGE_BYTES {
+        return Err("Image exceeds 10 MiB limit.".to_string());
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("Failed to read image: {e}"))?;
+    let encoded = encode_base64(&bytes);
+    Ok(Some(format!("data:{mime};base64,{encoded}")))
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub async fn read_local_image(path: String) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || read_local_image_sync(&path))
+        .await
+        .map_err(|e| format!("read_local_image task failed: {e}"))?
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -2507,5 +2615,32 @@ mod tests {
             ipc_bytes as f64 / 1024.0
         );
         assert_eq!(win1.total_turns, win2.total_turns);
+    }
+
+    #[test]
+    fn read_local_image_encodes_png_handles_missing_and_rejects_non_images() {
+        let dir = tempdir().unwrap();
+        let png_path = dir.path().join("sample.png");
+        fs::write(&png_path, b"\x89PNG\r\n\x1a\nhello").unwrap();
+
+        let encoded = read_local_image_sync(png_path.to_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(encoded.starts_with("data:image/png;base64,"));
+
+        // Data URL passthrough
+        let passthrough = read_local_image_sync("data:image/jpeg;base64,AAAA")
+            .unwrap()
+            .unwrap();
+        assert_eq!(passthrough, "data:image/jpeg;base64,AAAA");
+
+        // Missing image file gracefully returns None (e.g. expired macOS temp screenshot)
+        let missing = dir.path().join("expired.png");
+        assert_eq!(read_local_image_sync(missing.to_str().unwrap()).unwrap(), None);
+
+        // Non-image files are rejected
+        let secret = dir.path().join("notes.txt");
+        fs::write(&secret, b"secret").unwrap();
+        assert!(read_local_image_sync(secret.to_str().unwrap()).is_err());
     }
 }
