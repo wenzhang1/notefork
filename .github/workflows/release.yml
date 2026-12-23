@@ -51,15 +51,24 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Build Tauri app bundle (${{ matrix.target }})
+        shell: bash
         env:
-          # Optional Apple Developer ID signing & notarization secrets (no-op when unset)
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: pnpm tauri build --target ${{ matrix.target }}
+          _APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          _APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          _APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          _APPLE_ID: ${{ secrets.APPLE_ID }}
+          _APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          _APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "$_APPLE_CERTIFICATE" ]; then
+            export APPLE_CERTIFICATE="$_APPLE_CERTIFICATE"
+            export APPLE_CERTIFICATE_PASSWORD="$_APPLE_CERTIFICATE_PASSWORD"
+            export APPLE_SIGNING_IDENTITY="$_APPLE_SIGNING_IDENTITY"
+            export APPLE_ID="$_APPLE_ID"
+            export APPLE_PASSWORD="$_APPLE_PASSWORD"
+            export APPLE_TEAM_ID="$_APPLE_TEAM_ID"
+          fi
+          pnpm tauri build --target ${{ matrix.target }}
 
       - name: Stage release artifacts
         shell: bash
