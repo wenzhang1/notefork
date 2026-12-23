@@ -23,9 +23,9 @@
     <strong>English</strong> &middot; <a href="README.zh-CN.md">简体中文</a>
     <br />
     <br />
-    <a href="https://github.com/wenzhang1/notefork/issues/new?labels=bug">Report Bug</a>
+    <a href="https://github.com/wenzhang1/notefork/issues/new?template=bug_report.yml">Report Bug</a>
     &middot;
-    <a href="https://github.com/wenzhang1/notefork/issues/new?labels=enhancement">Request Feature</a>
+    <a href="https://github.com/wenzhang1/notefork/issues/new?template=feature_request.yml">Request Feature</a>
     &middot;
     <a href="CONTRIBUTING.md">Contributing</a>
   </p>
@@ -77,19 +77,20 @@
 
 ### Why NoteFork?
 
-- **Preserves native harnesses & prompt caching**: Zero LLM API keys or SDK wrappers—your conversations stay inside Claude Code, Codex, and Antigravity.
+- **Preserves native harnesses & prompt caching**: Zero LLM API keys or SDK wrappers—your conversations stay inside Claude Code, Codex, Antigravity, and Cursor.
 - **Built for huge real-world logs**: SIMD-prefiltered Rust streaming parser, LRU detail cache, incremental tail parsing, windowed turn loading, and lazy step/image rendering handle 270 MB+ Codex rollouts smoothly.
-- **Smart context-aware summon**: Press `Option+Space` inside Antigravity or Ghostty (running `claude` or `codex`) and NoteFork automatically focuses the active session.
-- **Clean reading experience**: Renders user-uploaded images with click-to-zoom lightbox, filters subagent noise, folds synthetic harness notifications, and collapses earlier turns by default.
+- **Smart context-aware summon & lock**: Press `Option+Space` inside Ghostty, iTerm2, Terminal.app, Warp, WezTerm, Kitty, Alacritty, VS Code, Antigravity, Cursor, or Claude/Codex Desktop and NoteFork automatically focuses the active session—or lock a session/branch to keep it pinned across switches.
+- **Focused review & bookmarking**: Scope comments to the current turn or all turns, check/uncheck individual drafts before sending, keep sent history with one-click re-queue, and save `★` bookmarks on key passages.
+- **Clean, customizable overlay**: Draggable overlay window (remembers position), optional click-outside auto-hide, configurable default terminal, scroll-to-bottom button, user image lightbox, and earlier turns collapsed by default.
 - **Bilingual UI**: Switch between English (default) and 中文 anytime.
 
 ### Supported Harnesses
 
 | Harness | Local Transcript Source | Inline Comment Dispatch | Non-Destructive Branching | Git Worktree Isolation |
 | :--- | :--- | :--- | :--- | :---: |
-| **Claude Code** | `~/.claude/projects/**/*.jsonl` | Clipboard + Auto-paste to Ghostty | Native JSONL fork + `claude --resume` | Yes |
-| **Codex** | `~/.codex/sessions/**/*.jsonl` + `state_5.sqlite` | Clipboard + Auto-paste to Ghostty | Native JSONL fork + `codex resume` | Yes |
-| **Antigravity** | `~/.gemini/antigravity/brain/*/transcript.jsonl` + `conversation_summaries.db` | Clipboard + Auto-paste to Antigravity | `/fork` (latest turn) or prose context handoff | V2 |
+| **Claude Code** | `~/.claude/projects/**/*.jsonl` | Clipboard + Auto-paste to active terminal / Claude Desktop | Native JSONL fork (inline `/resume <id>` or new terminal window) | Yes |
+| **Codex** | `~/.codex/sessions/**/*.jsonl` + `state_5.sqlite` | Clipboard + Auto-paste to active terminal / Codex Desktop | Native JSONL fork (inline `/resume <id>` or new terminal window) | Yes |
+| **Antigravity** | `~/.gemini/antigravity/brain/*/transcript.jsonl` + `conversation_summaries.db` | Clipboard + Auto-paste to Antigravity | Prose context handoff (`Cmd+N` + paste) | V2 |
 | **Cursor / Grok Build** | `~/.cursor/projects/*/agent-transcripts/*/*.jsonl` + `state.vscdb` | Clipboard + Auto-paste to Cursor | Prose context handoff (`Cmd+N` + paste) | V2 |
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
@@ -125,7 +126,7 @@ Follow these steps to run NoteFork locally from source on macOS.
   ```sh
   npm install -g pnpm
   ```
-- **Ghostty** (optional, recommended for automatic branch launching with Claude Code and Codex)
+- **Terminal app** (optional: **Ghostty**, **iTerm2**, or **Terminal.app** — configurable in Settings for launching new CLI branch windows)
 
 ### Installation
 
@@ -167,11 +168,11 @@ Or download `.dmg` installers manually from [GitHub Releases](https://github.com
 
 ### macOS Accessibility Permission
 
-To let NoteFork automatically paste compiled feedback into Ghostty or Antigravity (`Cmd+V` via Accessibility APIs):
+To let NoteFork automatically paste compiled feedback into your active terminal or AI desktop app (`Cmd+V` via Accessibility APIs):
 
 1. Open **System Settings → Privacy & Security → Accessibility**.
 2. Enable **NoteFork** (or your terminal app when running via `pnpm tauri dev`).
-3. If permission is not granted, NoteFork safely degrades to **Copy to Clipboard** without losing your draft comments.
+3. If permission is not granted, NoteFork keeps the overlay open, copies your feedback to the clipboard, and displays an inline Accessibility banner without losing any draft comments.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -181,28 +182,35 @@ To let NoteFork automatically paste compiled feedback into Ghostty or Antigravit
 ### Summon & Navigate
 
 - Press **`Option+Space`** (configurable in **Settings**) from anywhere on macOS to toggle the floating overlay.
-- When summoned from **Ghostty** or **Antigravity**, NoteFork inspects the active session and automatically switches to it.
-- Use the **session dropdown** to filter by harness (`All / Claude / Codex / AGY`) or search by session title, workspace path, or branch label.
-- Use the left **Turn Outline** (newest-first) to inspect token context fullness / cache hit rates and jump straight to any historical turn.
+- Drag the top bar to reposition the overlay (your position is remembered across summons; toggleable in **Settings**), and optionally auto-hide when clicking outside.
+- When summoned from a supported terminal (**Ghostty**, **iTerm2**, **Terminal.app**, **Warp**, **WezTerm**, **Kitty**, **Alacritty**, **VS Code**) or desktop app (**Antigravity**, **Cursor**, **Claude Desktop**, **Codex Desktop**), NoteFork detects the active session and focuses it automatically.
+- Use the **Lock** button in the top bar, session picker, or branch tree to pin NoteFork to a specific session/branch even when switching between harnesses.
+- Use the **session dropdown** to filter by harness (`All / Claude / Codex / AGY / Cursor`) or search by session title, workspace path, or branch label; click the **ID** button anytime to copy a session ID.
+- Use the left **Turn Outline** (newest-first) to inspect token context fullness / cache hit rates and jump to any historical turn, or click the floating **Latest** button in the reader to jump straight back to the bottom.
 
-### Inline Review Comments
+### Inline Review Comments & Bookmarks
 
 1. Expand any turn and highlight a sentence or code snippet in the assistant's reply.
-2. Write your review comment in the popover and press **`⌘↵`** to save.
-3. Repeat across as many paragraphs or turns as needed—inline superscript highlights stay bidirectionally synced with the right-hand **Draft Comments** sidebar.
-4. Optionally add a closing note, then press **`⌘↵`** (or click **Send Feedback**) to format and paste all comments into your active harness.
+2. In the popover, either write a review comment and press **`⌘↵`** to save, or click **`★ Bookmark`** (optional note) to save a quick-jump bookmark.
+3. Switch the right sidebar between **`Turn #N`**, **`All Turns`**, and **`Bookmarks`**:
+   - **Selective dispatch**: every draft comment has a checkbox (all checked by default) plus a **Select all** toggle—only checked drafts are included when sending or copying, while unchecked drafts stay queued.
+   - **Sent history**: dispatched comments remain visible under **Sent Comments** and can be moved back to drafts anytime via **Move to Draft**.
+   - **Bookmarks**: click the header `★ N` badge or any inline blue `★` highlight badge in the transcript to jump directly to the **Bookmarks** tab.
+4. Optionally add a closing note, then press **`⌘↵`** (or click **Send Feedback**) to format and paste the checked comments back into the target host window.
    - **Auto-press Enter** is off by default so you can always review before submitting.
-   - A **Session Mismatch Guard** warns you if you switched to a different session than the one currently active in your terminal/app.
+   - A **Session Mismatch Guard** warns you if you switched to a different session than the one currently active in the same harness.
 
 ### Non-Destructive Branching
 
 1. Click **Branch from Turn #N** on any turn header.
 2. Give the branch a label and optional notes.
 3. Choose options as needed:
+   - **Inline `/resume` vs New Window** (Claude Code & Codex): by default, NoteFork writes the forked JSONL and pastes `/resume <session_id>` directly into your current CLI dialog; check **Open in new terminal window** to spawn a separate window using your configured default terminal.
    - **Context pruning** (Claude Code & Codex): uncheck noisy middle turns (pre-compaction turns are automatically locked to keep JSONL valid).
    - **Git worktree isolation** (Claude Code & Codex): isolate code changes in a companion worktree from either your current working tree or a recent commit, managed under the **Worktrees** drawer.
+   - **Context Handoff** (Antigravity & Cursor): select turns to distill into a new chat (`Cmd+N` + paste) with automatic pending-link association, or fork natively inside the client if you prefer.
    - **Opening prompt**: copied automatically to clipboard for one-keystroke paste once the new session opens.
-4. Track and switch between sibling/child branches in the left **Branch Tree**, with duplicate-writer detection so NoteFork never launches two terminals on the same session.
+4. Track, lock, copy session IDs, return to, or delete branches in the left **Branch Tree** (with optional local session file deletion for Claude Code / Codex and duplicate-writer detection).
 
 ### Development & Testing
 
@@ -223,17 +231,19 @@ cd src-tauri && cargo test
 ## Roadmap
 
 - [x] V1 Core: macOS global-hotkey overlay (`Option+Space`) & menu bar mode
-- [x] V1 Core: Read-only adapters for Claude Code, Codex, and Antigravity
-- [x] V1 Core: Google Docs-style inline annotations with bidirectional highlight anchoring
-- [x] V1 Core: Native JSONL branching (Claude/Codex), context pruning, and git worktree isolation
-- [x] V1 Core: Antigravity `/fork` & prose context handoff with pending-link association
+- [x] V1 Core: Read-only adapters for Claude Code, Codex, Antigravity, and Cursor / Grok Build
+- [x] V1 Core: Google Docs-style inline annotations with bidirectional highlight anchoring, per-comment checkboxes, and sent history
+- [x] V1 Core: Native JSONL branching (Claude/Codex inline `/resume` & new window), context pruning, git worktree isolation, and branch deletion
+- [x] V1 Core: Antigravity & Cursor prose context handoff with pending-link association
 - [x] V1 Core: Streaming Rust parser, LRU cache, windowed turns, and lazy step/image loading
+- [x] V1 Core: Multi-terminal & Desktop host support (Ghostty, iTerm2, Terminal.app, Warp, WezTerm, Kitty, Alacritty, VS Code, Claude/Codex Desktop)
+- [x] V1 Core: Highlight bookmarks (`★`), session/branch locking, draggable overlay, blur auto-hide, and scroll-to-bottom navigation
+- [x] V1 Core: GitHub Actions CI + automated macOS `.dmg` releases & one-line install script
 - [x] V1 Core: English & 中文 interface toggle
-- [ ] GitHub Actions CI + signed & notarized macOS `.dmg` releases (Universal / Apple Silicon + Intel)
+- [ ] Apple Developer ID code signing & notarization for macOS `.dmg` releases
 - [ ] Homebrew Cask distribution (`brew install --cask notefork`)
 - [ ] Tauri Auto-Updater support
-- [ ] Additional terminal drivers (iTerm2, WezTerm, Warp, Terminal.app)
-- [ ] Additional harness adapters (Cursor, OpenCode)
+- [ ] Additional harness adapters (e.g. OpenCode)
 
 See the [open issues](https://github.com/wenzhang1/notefork/issues) for a full list of proposed features and known issues.
 

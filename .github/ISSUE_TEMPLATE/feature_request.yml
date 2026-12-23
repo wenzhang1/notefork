@@ -1,0 +1,47 @@
+name: Feature Request
+description: Suggest a new feature, harness adapter, or workflow improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have an idea to make NoteFork better? Share the workflow or problem you want to solve!
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Motivation
+      description: What workflow friction or missing capability does this address?
+      placeholder: "I'm often frustrated when..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution
+      description: Describe the behavior or UX you'd like to see.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: harnesses
+    attributes:
+      label: Relevant AI Harnesses
+      description: Select all harnesses this applies to.
+      options:
+        - label: Claude Code
+        - label: Codex
+        - label: Antigravity
+        - label: Cursor / Grok Build
+        - label: New harness adapter (specify below)
+        - label: General / All harnesses
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or Additional Context
+      description: Any alternative approaches, mockups, or references you've considered.
+    validations:
+      required: false
