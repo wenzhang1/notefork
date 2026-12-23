@@ -171,7 +171,7 @@ export const TopBar = memo(function TopBar({
               <div
                 role="group"
                 aria-label="Harness filter"
-                className="grid grid-cols-4 gap-0.5 rounded-lg bg-black/[0.045] p-0.5 dark:bg-white/[0.06]"
+                className="grid grid-cols-5 gap-0.5 rounded-lg bg-black/[0.045] p-0.5 dark:bg-white/[0.06]"
               >
                 {FILTER_OPTIONS.map((filter) => {
                   const active = harnessFilter === filter;

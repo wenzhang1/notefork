@@ -1,5 +1,6 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
+import { resolveDispatchTarget } from "../lib/formatters";
 import type { Annotation, OverlayContext, SessionSummary } from "../types/domain";
 
 export interface DraftCommentsSidebarProps {
@@ -83,7 +84,7 @@ export const DraftCommentsSidebar = memo(function DraftCommentsSidebar({
     card?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
   }, [activeAnnotationId, sentAnnotations]);
 
-  const targetAppName = overlayContext?.summoned_app?.name ?? null;
+  const { targetAppName } = resolveDispatchTarget(selectedSession, overlayContext);
   const canSend =
     Boolean(selectedSession) &&
     !isSending &&

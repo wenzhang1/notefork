@@ -940,9 +940,9 @@ describe("Workbench UI", () => {
     setupMockBackend({
       overlayContext: {
         summoned_app: {
-          bundle_id: "com.apple.finder",
+          bundle_id: "com.mitchellh.ghostty",
           pid: 555,
-          name: "Finder",
+          name: "Ghostty",
         },
         summoned_session_id: null,
         accessibility_trusted: true,
@@ -954,11 +954,74 @@ describe("Workbench UI", () => {
       expect(screen.getByText(/Draft Comments \(1\)/)).toBeInTheDocument();
     });
 
-    await user.click(screen.getByRole("button", { name: /Send to Finder/i }));
+    await user.click(screen.getByRole("button", { name: /Send to Ghostty/i }));
     await waitFor(() => {
       expect(screen.getByText("Session mismatch detected")).toBeInTheDocument();
     });
     expect(mockInvoke).not.toHaveBeenCalledWith("dispatch_feedback_cmd", expect.anything());
+  });
+
+  it("targets_viewed_session_harness_instead_of_chrome_when_summoned_from_non_harness_app", async () => {
+    const user = userEvent.setup();
+    const cursorSess: SessionSummary = {
+      ...sessionMain,
+      id: "sess-cursor-1",
+      harness: "cursor",
+      title: "Cursor Feature Review",
+      file_path: "/tmp/cursor/sess-cursor-1.jsonl",
+    };
+    const cursorDraft: Annotation = {
+      ...draftAnnotation,
+      id: "ann-cursor-1",
+      session_id: "sess-cursor-1",
+    };
+    setupMockBackend({
+      sessions: [cursorSess],
+      edges: [],
+      annotationsBySession: {
+        "sess-cursor-1": [cursorDraft],
+      },
+      overlayContext: {
+        summoned_app: {
+          bundle_id: "com.google.Chrome",
+          pid: 777,
+          name: "Google Chrome",
+        },
+        summoned_session_id: null,
+        accessibility_trusted: true,
+      },
+      dispatchResult: {
+        status: "sent",
+        message: "Feedback pasted into Cursor.",
+        target_app: "Cursor",
+        copied_to_clipboard: true,
+        batch_id: "batch-cursor",
+      },
+    });
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByText(/Draft Comments \(1\)/)).toBeInTheDocument();
+    });
+
+    // Must never display "Send to Google Chrome"; displays the viewed session's harness ("Cursor")
+    expect(
+      screen.queryByRole("button", { name: /Google Chrome/i }),
+    ).not.toBeInTheDocument();
+    const sendBtn = screen.getByRole("button", { name: /Send to Cursor/i });
+    await user.click(sendBtn);
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "dispatch_feedback_cmd",
+        expect.objectContaining({
+          session_id: "sess-cursor-1",
+          harness: "cursor",
+          force_paste: false,
+        }),
+      );
+    });
+    expect(screen.queryByText("Session mismatch detected")).not.toBeInTheDocument();
   });
 
   it("loads_ten_sessions_initially_and_appends_next_ten_on_scroll_to_bottom", async () => {

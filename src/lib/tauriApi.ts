@@ -132,6 +132,7 @@ export const tauriApi = {
     formatted_text: string,
     auto_enter: boolean,
     force_paste: boolean,
+    harness?: HarnessKind,
   ): Promise<DispatchResult> {
     return invoke<DispatchResult>("dispatch_feedback_cmd", {
       session_id,
@@ -139,6 +140,7 @@ export const tauriApi = {
       formatted_text,
       auto_enter,
       force_paste,
+      ...(harness !== undefined ? { harness } : {}),
     });
   },
 

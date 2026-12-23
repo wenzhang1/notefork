@@ -1362,16 +1362,37 @@ pub async fn dispatch_feedback_cmd(
     formatted_text: String,
     auto_enter: bool,
     force_paste: bool,
+    harness: Option<HarnessKind>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<DispatchResult, String> {
-    let (summoned_app, summoned_session_id) = {
+    let (raw_summoned_app, raw_summoned_session_id) = {
         let overlay = state.overlay.lock().map_err(|_| "overlay mutex poisoned")?;
         (
             overlay.summoned_app.clone(),
             overlay.summoned_session_id.clone(),
         )
     };
+
+    let viewed_harness = harness.or_else(|| {
+        state
+            .sessions_cache
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .iter()
+                    .find(|s| s.id == session_id)
+                    .map(|s| s.harness)
+            })
+    });
+
+    let (summoned_app, summoned_session_id) = macos::resolve_dispatch_target(
+        viewed_harness,
+        raw_summoned_app,
+        raw_summoned_session_id,
+        &session_id,
+    );
 
     let req = DispatchRequest {
         viewed_session_id: session_id,

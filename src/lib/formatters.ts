@@ -1,4 +1,10 @@
-import type { Annotation, HarnessKind } from "../types/domain";
+import type {
+  Annotation,
+  FrontmostApp,
+  HarnessKind,
+  OverlayContext,
+  SessionSummary,
+} from "../types/domain";
 
 const SUBSCRIPT_DIGITS = ["₀", "₁", "₂", "₃", "₄", "₅", "₆", "₇", "₈", "₉"];
 
@@ -86,6 +92,67 @@ export function harnessDotClass(harness: HarnessKind): string {
     case "cursor":
       return "bg-violet-500";
   }
+}
+
+export function appMatchesHarness(
+  app: FrontmostApp | null | undefined,
+  harness: HarnessKind,
+): boolean {
+  if (!app) {
+    return false;
+  }
+  const bid = app.bundle_id.toLowerCase();
+  const name = app.name.toLowerCase();
+  switch (harness) {
+    case "antigravity":
+      return bid.includes("antigravity") || name.includes("antigravity");
+    case "cursor":
+      return (
+        bid === "com.todesktop.230313mzl4w4u92" ||
+        bid.includes("cursor") ||
+        name.includes("cursor") ||
+        name.includes("grok build")
+      );
+    case "claude":
+    case "codex":
+      return bid.includes("ghostty") || name.includes("ghostty");
+  }
+}
+
+export function defaultHostAppName(harness: HarnessKind): string {
+  switch (harness) {
+    case "antigravity":
+      return "Antigravity";
+    case "cursor":
+      return "Cursor";
+    case "claude":
+    case "codex":
+      return "Ghostty";
+  }
+}
+
+export function resolveDispatchTarget(
+  selectedSession: SessionSummary | null,
+  overlayContext: OverlayContext | null,
+): { targetAppName: string | null; matchesSummonedHarness: boolean } {
+  if (!selectedSession) {
+    return {
+      targetAppName: overlayContext?.summoned_app?.name ?? null,
+      matchesSummonedHarness: Boolean(overlayContext?.summoned_app),
+    };
+  }
+  if (appMatchesHarness(overlayContext?.summoned_app, selectedSession.harness)) {
+    return {
+      targetAppName:
+        overlayContext?.summoned_app?.name ??
+        defaultHostAppName(selectedSession.harness),
+      matchesSummonedHarness: true,
+    };
+  }
+  return {
+    targetAppName: defaultHostAppName(selectedSession.harness),
+    matchesSummonedHarness: false,
+  };
 }
 
 export function summarizeTurnPrompt(userText: string, maxLen = 54): string {

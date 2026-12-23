@@ -720,6 +720,72 @@ fn tokenize_cmdline(line: &str) -> Vec<String> {
     tokens
 }
 
+pub fn app_matches_harness(app: &FrontmostApp, harness: HarnessKind) -> bool {
+    let bid = app.bundle_id.to_ascii_lowercase();
+    let name = app.name.to_ascii_lowercase();
+    match harness {
+        HarnessKind::Antigravity => bid.contains("antigravity") || name.contains("antigravity"),
+        HarnessKind::Cursor => {
+            bid == CURSOR_BUNDLE_ID
+                || bid.contains("cursor")
+                || name.contains("cursor")
+                || name.contains("grok build")
+        }
+        HarnessKind::Claude | HarnessKind::Codex => {
+            bid.contains("ghostty") || name.contains("ghostty")
+        }
+    }
+}
+
+pub fn default_app_for_harness(harness: HarnessKind) -> FrontmostApp {
+    match harness {
+        HarnessKind::Antigravity => FrontmostApp {
+            bundle_id: ANTIGRAVITY_BUNDLE_ID.to_string(),
+            pid: 0,
+            name: "Antigravity".to_string(),
+        },
+        HarnessKind::Cursor => FrontmostApp {
+            bundle_id: CURSOR_BUNDLE_ID.to_string(),
+            pid: 0,
+            name: "Cursor".to_string(),
+        },
+        HarnessKind::Claude | HarnessKind::Codex => FrontmostApp {
+            bundle_id: GHOSTTY_BUNDLE_ID.to_string(),
+            pid: 0,
+            name: "Ghostty".to_string(),
+        },
+    }
+}
+
+/// Resolve the effective target application & matched session id for feedback dispatch.
+///
+/// - When NoteFork was summoned from the host app matching the viewed session's harness
+///   (e.g., Ghostty for Claude/Codex, Antigravity for Antigravity, Cursor/Grok Build for Cursor),
+///   keep the captured `summoned_app` and `summoned_session_id` so the session-mismatch guard
+///   still protects against pasting into the wrong tab/chat.
+/// - When NoteFork was summoned from an unrelated app (e.g., Chrome, Finder, Slack), from a
+///   different harness, or without a captured app, route feedback to the viewed session's
+///   canonical host harness app instead of pasting into Chrome/Finder.
+pub fn resolve_dispatch_target(
+    viewed_harness: Option<HarnessKind>,
+    summoned_app: Option<FrontmostApp>,
+    summoned_session_id: Option<String>,
+    viewed_session_id: &str,
+) -> (Option<FrontmostApp>, Option<String>) {
+    let Some(harness) = viewed_harness else {
+        return (summoned_app, summoned_session_id);
+    };
+    if let Some(app) = summoned_app.as_ref() {
+        if app_matches_harness(app, harness) {
+            return (summoned_app, summoned_session_id);
+        }
+    }
+    (
+        Some(default_app_for_harness(harness)),
+        Some(viewed_session_id.to_string()),
+    )
+}
+
 pub fn is_session_mismatch(
     viewed_session_id: &str,
     summoned_session_id: Option<&str>,
@@ -1230,5 +1296,75 @@ mod tests {
         assert_eq!(cpid, 302);
         assert_eq!(chint.harness, Some(HarnessKind::Claude));
         assert_eq!(chint.session_id.as_deref(), Some("claude-abc-123"));
+    }
+
+    #[test]
+    fn resolve_dispatch_target_routes_non_harness_summon_to_viewed_session_harness() {
+        let chrome = FrontmostApp {
+            bundle_id: "com.google.Chrome".to_string(),
+            pid: 500,
+            name: "Google Chrome".to_string(),
+        };
+        let ghostty = FrontmostApp {
+            bundle_id: GHOSTTY_BUNDLE_ID.to_string(),
+            pid: 501,
+            name: "Ghostty".to_string(),
+        };
+        let grok_build = FrontmostApp {
+            bundle_id: CURSOR_BUNDLE_ID.to_string(),
+            pid: 502,
+            name: "Grok Build".to_string(),
+        };
+
+        // Summoned from Chrome while viewing Cursor -> routes directly to Cursor (never Chrome)
+        let (target, sid) =
+            resolve_dispatch_target(Some(HarnessKind::Cursor), Some(chrome.clone()), None, "cur-1");
+        assert_eq!(target.as_ref().map(|a| a.bundle_id.as_str()), Some(CURSOR_BUNDLE_ID));
+        assert_eq!(target.as_ref().map(|a| a.name.as_str()), Some("Cursor"));
+        assert_eq!(sid.as_deref(), Some("cur-1"));
+
+        // Summoned from Chrome while viewing Antigravity -> routes to Antigravity
+        let (target, sid) = resolve_dispatch_target(
+            Some(HarnessKind::Antigravity),
+            Some(chrome.clone()),
+            None,
+            "agy-1",
+        );
+        assert_eq!(
+            target.as_ref().map(|a| a.bundle_id.as_str()),
+            Some(ANTIGRAVITY_BUNDLE_ID)
+        );
+        assert_eq!(target.as_ref().map(|a| a.name.as_str()), Some("Antigravity"));
+        assert_eq!(sid.as_deref(), Some("agy-1"));
+
+        // Summoned from Chrome while viewing Codex -> routes to Ghostty
+        let (target, sid) =
+            resolve_dispatch_target(Some(HarnessKind::Codex), Some(chrome), None, "codex-1");
+        assert_eq!(
+            target.as_ref().map(|a| a.bundle_id.as_str()),
+            Some(GHOSTTY_BUNDLE_ID)
+        );
+        assert_eq!(target.as_ref().map(|a| a.name.as_str()), Some("Ghostty"));
+        assert_eq!(sid.as_deref(), Some("codex-1"));
+
+        // Summoned from Ghostty (running s-other) while viewing Claude s-viewed -> preserves mismatch guard
+        let (target, sid) = resolve_dispatch_target(
+            Some(HarnessKind::Claude),
+            Some(ghostty),
+            Some("s-other".to_string()),
+            "s-viewed",
+        );
+        assert_eq!(target.as_ref().map(|a| a.name.as_str()), Some("Ghostty"));
+        assert_eq!(sid.as_deref(), Some("s-other"));
+
+        // Summoned from Grok Build (Cursor bundle ID) while viewing Cursor -> preserves "Grok Build" name
+        let (target, sid) = resolve_dispatch_target(
+            Some(HarnessKind::Cursor),
+            Some(grok_build),
+            Some("cur-1".to_string()),
+            "cur-1",
+        );
+        assert_eq!(target.as_ref().map(|a| a.name.as_str()), Some("Grok Build"));
+        assert_eq!(sid.as_deref(), Some("cur-1"));
     }
 }

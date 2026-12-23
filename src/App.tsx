@@ -22,7 +22,10 @@ import {
   DEFAULT_FEEDBACK_TEMPLATE_ZH,
   formatFeedbackPrompt,
 } from "./lib/feedbackFormatter";
-import { sortDraftAnnotations } from "./lib/formatters";
+import {
+  resolveDispatchTarget,
+  sortDraftAnnotations,
+} from "./lib/formatters";
 import { tauriApi } from "./lib/tauriApi";
 import type {
   Annotation,
@@ -1248,12 +1251,15 @@ export function App({
       if (!selectedSession) {
         return;
       }
+      const { targetAppName, matchesSummonedHarness } = resolveDispatchTarget(
+        selectedSession,
+        overlayContext,
+      );
       const summonedId = overlayContext?.summoned_session_id;
-      const hasSummonedApp = Boolean(overlayContext?.summoned_app);
       if (
         !forcePaste &&
-        ((summonedId && selectedSession.id !== summonedId) ||
-          (!summonedId && hasSummonedApp))
+        matchesSummonedHarness &&
+        ((summonedId && selectedSession.id !== summonedId) || !summonedId)
       ) {
         setMismatchPending(true);
         return;
@@ -1269,6 +1275,7 @@ export function App({
           formatted,
           autoEnter,
           forcePaste,
+          selectedSession.harness,
         );
 
         if (result.status === "accessibility_missing") {
@@ -1314,7 +1321,7 @@ export function App({
         setActiveAnnotationId(null);
         showToast(
           t("toast.feedbackSent", {
-            app: result.target_app ?? overlayContext?.summoned_app?.name ?? "app",
+            app: result.target_app ?? targetAppName ?? "app",
           }),
         );
       } catch (err) {
