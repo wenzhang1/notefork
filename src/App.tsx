@@ -30,6 +30,7 @@ import {
 import { tauriApi } from "./lib/tauriApi";
 import type {
   Annotation,
+  AppUpdateStatus,
   Bookmark,
   BranchEdge,
   BranchLaunchResult,
@@ -41,6 +42,7 @@ import type {
   Turn,
   TurnOutlineItem,
   TurnStepsPayload,
+  UpdateCheckResult,
   UserPreferences,
 } from "./types/domain";
 
@@ -183,6 +185,10 @@ export function App({
   const [latestCandidateSessionId, setLatestCandidateSessionId] = useState<string | null>(
     null,
   );
+  const [appVersion, setAppVersion] = useState<string>("0.1.0");
+  const [updateStatus, setUpdateStatus] = useState<AppUpdateStatus>("idle");
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const selectedSessionRef = useRef<SessionSummary | null>(null);
@@ -693,12 +699,58 @@ export function App({
       if (initial && !cancelled) {
         setSelectedSession(initial);
       }
+
+      try {
+        const ver = await tauriApi.getAppVersion();
+        if (!cancelled && typeof ver === "string" && ver.trim().length > 0) {
+          setAppVersion(ver.trim());
+        }
+      } catch {
+        // Ignore in test/browser mocks without get_app_version_cmd.
+      }
     })();
 
     return () => {
       cancelled = true;
     };
   }, [setLang, fetchSessionPage]);
+
+  // Silent background update check (3s after mount + every 6 hours)
+  useEffect(() => {
+    let cancelled = false;
+    const runSilentCheck = async () => {
+      try {
+        const res = await tauriApi.checkForUpdate();
+        if (cancelled || !res || typeof res.has_update !== "boolean") {
+          return;
+        }
+        setUpdateInfo(res);
+        setAppVersion(res.current_version);
+        if (res.has_update) {
+          setUpdateStatus((prev) =>
+            prev === "downloading" || prev === "ready" ? prev : "available",
+          );
+        } else {
+          setUpdateStatus((prev) =>
+            prev === "downloading" || prev === "ready" ? prev : "up_to_date",
+          );
+        }
+      } catch {
+        // Silent failure on background check (offline or test environment).
+      }
+    };
+    const initialTimer = window.setTimeout(() => {
+      void runSilentCheck();
+    }, 3000);
+    const intervalId = window.setInterval(() => {
+      void runSilentCheck();
+    }, 6 * 60 * 60 * 1000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(initialTimer);
+      window.clearInterval(intervalId);
+    };
+  }, []);
 
   // Refetch first 10 sessions when harness filter or search query changes
   const isFirstFilterMountRef = useRef(true);
@@ -1435,6 +1487,95 @@ export function App({
     });
   }, []);
 
+  const handleManualCheckForUpdate = useCallback(async () => {
+    setUpdateStatus("checking");
+    setUpdateError(null);
+    try {
+      const res = await tauriApi.checkForUpdate();
+      if (!res || typeof res.has_update !== "boolean") {
+        setUpdateStatus("idle");
+        return;
+      }
+      setUpdateInfo(res);
+      setAppVersion(res.current_version);
+      if (res.has_update) {
+        setUpdateStatus("available");
+      } else {
+        setUpdateStatus("up_to_date");
+        showToast(t("toast.updateUpToDate", { version: res.current_version }));
+      }
+    } catch (err) {
+      setUpdateStatus("idle");
+      showToast(t("toast.updateCheckFailed", { error: String(err) }), "error");
+    }
+  }, [showToast, t]);
+
+  const handleDownloadUpdate = useCallback(async () => {
+    if (!updateInfo || !updateInfo.asset_name || !updateInfo.asset_url) {
+      return;
+    }
+    setUpdateStatus("downloading");
+    setUpdateError(null);
+    try {
+      await tauriApi.downloadUpdate(
+        updateInfo.latest_version,
+        updateInfo.asset_name,
+        updateInfo.asset_url,
+        updateInfo.checksums_url,
+      );
+      setUpdateStatus("ready");
+      showToast(t("toast.updateReady", { version: updateInfo.latest_version }));
+    } catch (err) {
+      setUpdateError(String(err));
+      setUpdateStatus("error");
+    }
+  }, [updateInfo, showToast, t]);
+
+  const handleApplyUpdate = useCallback(async () => {
+    try {
+      await tauriApi.applyUpdateAndRestart();
+    } catch (err) {
+      setUpdateError(String(err));
+      setUpdateStatus("error");
+      showToast(t("toast.error", { error: String(err) }), "error");
+    }
+  }, [showToast, t]);
+
+  const handleCopyUpdateCommand = useCallback(async () => {
+    if (!updateInfo?.install_command) {
+      return;
+    }
+    try {
+      await tauriApi.copyToClipboard(updateInfo.install_command);
+    } catch {
+      try {
+        await navigator.clipboard?.writeText(updateInfo.install_command);
+      } catch {
+        // Ignore clipboard permission errors in test environments.
+      }
+    }
+    showToast(t("toast.updateCommandCopied"));
+  }, [updateInfo, showToast, t]);
+
+  const handleRunUpdateInTerminal = useCallback(async () => {
+    try {
+      await tauriApi.runUpdateInTerminal();
+    } catch (err) {
+      showToast(t("toast.error", { error: String(err) }), "error");
+    }
+  }, [showToast, t]);
+
+  const handleOpenReleaseUrl = useCallback(async () => {
+    if (!updateInfo?.release_url) {
+      return;
+    }
+    try {
+      await tauriApi.openReleaseUrl(updateInfo.release_url);
+    } catch (err) {
+      showToast(t("toast.error", { error: String(err) }), "error");
+    }
+  }, [updateInfo, showToast, t]);
+
   const handleCreateAnnotation = useCallback(
     async (anchor: TextAnchor, body: string) => {
       const current = selectedSessionRef.current;
@@ -2053,6 +2194,14 @@ export function App({
         onToggleLockSession={handleToggleLockSession}
         windowDraggable={preferences.window_draggable !== false}
         onStartDrag={handleStartWindowDrag}
+        updateStatus={updateStatus}
+        updateInfo={updateInfo}
+        updateError={updateError}
+        onDownloadUpdate={() => void handleDownloadUpdate()}
+        onApplyUpdate={() => void handleApplyUpdate()}
+        onCopyUpdateCommand={() => void handleCopyUpdateCommand()}
+        onRunUpdateInTerminal={() => void handleRunUpdateInTerminal()}
+        onOpenReleaseUrl={() => void handleOpenReleaseUrl()}
         overlayContext={overlayContext}
         onToggleLang={handleToggleLangStable}
         onOpenWorktrees={handleOpenWorktrees}
@@ -2246,6 +2395,10 @@ export function App({
         ) : (
           <SettingsModal
             preferences={preferences}
+            appVersion={appVersion}
+            updateStatus={updateStatus}
+            updateInfo={updateInfo}
+            onCheckForUpdate={() => void handleManualCheckForUpdate()}
             onSaved={handleSettingsSaved}
             onClose={() => setSettingsOpen(false)}
           />

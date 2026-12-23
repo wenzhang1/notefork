@@ -6,16 +6,29 @@ import {
 } from "../lib/feedbackFormatter";
 import { normalizeDefaultTerminal } from "../lib/formatters";
 import { tauriApi } from "../lib/tauriApi";
-import type { DefaultTerminal, UserPreferences } from "../types/domain";
+import type {
+  AppUpdateStatus,
+  DefaultTerminal,
+  UpdateCheckResult,
+  UserPreferences,
+} from "../types/domain";
 
 export interface SettingsModalProps {
   preferences: UserPreferences;
+  appVersion?: string;
+  updateStatus?: AppUpdateStatus;
+  updateInfo?: UpdateCheckResult | null;
+  onCheckForUpdate?: () => void;
   onSaved: (next: UserPreferences) => void;
   onClose: () => void;
 }
 
 export function SettingsModal({
   preferences,
+  appVersion = "0.1.0",
+  updateStatus = "idle",
+  updateInfo = null,
+  onCheckForUpdate,
   onSaved,
   onClose,
 }: SettingsModalProps) {
@@ -323,6 +336,49 @@ export function SettingsModal({
                 />
               </div>
             </div>
+
+            {onCheckForUpdate && (
+              <div className="flex items-center justify-between gap-3 rounded-xl border nf-border bg-white/50 p-3 dark:bg-neutral-900/40">
+                <div className="min-w-0">
+                  <div className="font-medium text-neutral-800 dark:text-neutral-100">
+                    {t("settings.updatesSection")}
+                  </div>
+                  <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-neutral-500">
+                    <span>
+                      {t("settings.currentVersion", {
+                        version: updateInfo?.current_version || appVersion,
+                      })}
+                    </span>
+                    {updateStatus === "up_to_date" && (
+                      <span className="text-emerald-600 dark:text-emerald-400">
+                        · {t("settings.upToDate")}
+                      </span>
+                    )}
+                    {updateStatus === "ready" && updateInfo && (
+                      <span className="font-medium text-blue-600 dark:text-blue-400">
+                        · {t("settings.updateReady", { version: updateInfo.latest_version })}
+                      </span>
+                    )}
+                    {updateStatus === "available" && updateInfo?.has_update && (
+                      <span className="font-medium text-blue-600 dark:text-blue-400">
+                        · {t("settings.updateAvailable", { version: updateInfo.latest_version })}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  data-testid="settings-check-updates"
+                  disabled={updateStatus === "checking" || updateStatus === "downloading"}
+                  onClick={onCheckForUpdate}
+                  className="shrink-0 rounded-lg border nf-border bg-white px-2.5 py-1.5 text-[11px] font-medium text-neutral-700 transition-colors hover:bg-neutral-50 disabled:opacity-50 dark:bg-neutral-800 dark:text-neutral-200 dark:hover:bg-neutral-700"
+                >
+                  {updateStatus === "checking"
+                    ? t("settings.checkingUpdates")
+                    : t("settings.checkUpdates")}
+                </button>
+              </div>
+            )}
 
             {errorMsg && (
               <div

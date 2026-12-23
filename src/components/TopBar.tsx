@@ -6,7 +6,13 @@ import {
   harnessDotClass,
   harnessShortLabel,
 } from "../lib/formatters";
-import type { HarnessKind, OverlayContext, SessionSummary } from "../types/domain";
+import type {
+  AppUpdateStatus,
+  HarnessKind,
+  OverlayContext,
+  SessionSummary,
+  UpdateCheckResult,
+} from "../types/domain";
 
 export type HarnessFilter = "all" | HarnessKind;
 
@@ -26,6 +32,14 @@ export interface TopBarProps {
   onToggleLockSession?: (session: SessionSummary) => void;
   windowDraggable?: boolean;
   onStartDrag?: () => void;
+  updateStatus?: AppUpdateStatus;
+  updateInfo?: UpdateCheckResult | null;
+  updateError?: string | null;
+  onDownloadUpdate?: () => void;
+  onApplyUpdate?: () => void;
+  onCopyUpdateCommand?: () => void;
+  onRunUpdateInTerminal?: () => void;
+  onOpenReleaseUrl?: () => void;
   overlayContext: OverlayContext | null;
   onToggleLang: () => void;
   onOpenWorktrees: () => void;
@@ -57,6 +71,14 @@ export const TopBar = memo(function TopBar({
   onToggleLockSession,
   windowDraggable = true,
   onStartDrag,
+  updateStatus = "idle",
+  updateInfo = null,
+  updateError = null,
+  onDownloadUpdate,
+  onApplyUpdate,
+  onCopyUpdateCommand,
+  onRunUpdateInTerminal,
+  onOpenReleaseUrl,
   overlayContext,
   onToggleLang,
   onOpenWorktrees,
@@ -65,8 +87,10 @@ export const TopBar = memo(function TopBar({
 }: TopBarProps) {
   const { lang, t } = useI18n();
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [updatePopoverOpen, setUpdatePopoverOpen] = useState(false);
   const [search, setSearch] = useState("");
   const pickerRef = useRef<HTMLDivElement | null>(null);
+  const updateRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -96,6 +120,36 @@ export const TopBar = memo(function TopBar({
       window.removeEventListener("keydown", handleKeyDown, true);
     };
   }, [pickerOpen]);
+
+  useEffect(() => {
+    if (updateStatus === "error" && updateInfo?.has_update) {
+      setUpdatePopoverOpen(true);
+    }
+  }, [updateStatus, updateInfo]);
+
+  useEffect(() => {
+    if (!updatePopoverOpen) {
+      return;
+    }
+    const handlePointerDown = (event: MouseEvent) => {
+      if (updateRef.current && !updateRef.current.contains(event.target as Node)) {
+        setUpdatePopoverOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setUpdatePopoverOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", handlePointerDown);
+    window.addEventListener("keydown", handleKeyDown, true);
+    return () => {
+      window.removeEventListener("mousedown", handlePointerDown);
+      window.removeEventListener("keydown", handleKeyDown, true);
+    };
+  }, [updatePopoverOpen]);
 
   useEffect(() => {
     if (!onSearchChange) {
@@ -430,6 +484,164 @@ export const TopBar = memo(function TopBar({
 
       {/* Right actions */}
       <div className="ml-auto flex shrink-0 items-center gap-1.5">
+        {updateInfo?.has_update && (
+          <div ref={updateRef} className="relative">
+            <button
+              type="button"
+              data-testid="update-action-pill"
+              disabled={updateStatus === "downloading"}
+              onClick={() => {
+                if (updateStatus === "ready") {
+                  onApplyUpdate?.();
+                } else if (
+                  updateStatus === "available" &&
+                  updateInfo.can_auto_update &&
+                  onDownloadUpdate
+                ) {
+                  onDownloadUpdate();
+                } else {
+                  setUpdatePopoverOpen((prev) => !prev);
+                }
+              }}
+              className={`inline-flex items-center gap-1 rounded-full px-3 py-1 text-[11px] font-semibold text-white shadow-sm transition-colors disabled:cursor-wait disabled:opacity-80 ${
+                updateStatus === "error"
+                  ? "bg-amber-600 hover:bg-amber-700"
+                  : "bg-blue-600 hover:bg-blue-700"
+              }`}
+            >
+              {updateStatus === "downloading"
+                ? t("update.pillDownloading")
+                : updateStatus === "ready"
+                  ? t("update.pillReady")
+                  : updateStatus === "error"
+                    ? t("update.pillRetry")
+                    : t("update.pillAvailable", {
+                        version: updateInfo.latest_version,
+                      })}
+            </button>
+
+            {updatePopoverOpen && (
+              <div
+                role="dialog"
+                aria-label={t("update.popoverTitle", {
+                  version: updateInfo.latest_version,
+                })}
+                data-testid="update-fallback-popover"
+                className="absolute right-0 top-[calc(100%+8px)] z-50 w-80 rounded-xl border nf-border bg-white p-3 text-xs shadow-2xl dark:bg-neutral-900"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="font-semibold text-neutral-900 dark:text-neutral-100">
+                      {t("update.popoverTitle", {
+                        version: updateInfo.latest_version,
+                      })}
+                    </div>
+                    <div className="mt-0.5 text-[10.5px] text-neutral-500">
+                      {t("update.popoverCurrent", {
+                        current: updateInfo.current_version,
+                      })}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setUpdatePopoverOpen(false)}
+                    aria-label={t("common.close")}
+                    className="rounded px-1.5 py-0.5 text-[11px] text-neutral-400 hover:bg-black/[0.05] hover:text-neutral-700 dark:hover:bg-white/[0.08]"
+                  >
+                    ✕
+                  </button>
+                </div>
+
+                {updateError && (
+                  <div className="mt-2 rounded-lg border border-red-400/50 bg-red-500/10 px-2.5 py-1.5 text-[11px] text-red-700 dark:text-red-300">
+                    {updateError}
+                  </div>
+                )}
+
+                {updateStatus === "ready" ? (
+                  <p className="mt-2 text-[11px] leading-relaxed text-neutral-600 dark:text-neutral-300">
+                    {t("update.readyHint", {
+                      version: updateInfo.latest_version,
+                    })}
+                  </p>
+                ) : !updateInfo.can_auto_update ? (
+                  <p className="mt-2 text-[11px] leading-relaxed text-neutral-600 dark:text-neutral-300">
+                    {t("update.fallbackHint")}
+                  </p>
+                ) : null}
+
+                {!updateInfo.can_auto_update && (
+                  <pre className="mt-2 overflow-x-auto rounded-lg border nf-border bg-neutral-50 px-2.5 py-1.5 font-mono text-[10px] text-neutral-700 select-all dark:bg-neutral-800 dark:text-neutral-200">
+                    {updateInfo.install_command}
+                  </pre>
+                )}
+
+                <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                  {updateStatus === "ready" && onApplyUpdate && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setUpdatePopoverOpen(false);
+                        onApplyUpdate();
+                      }}
+                      className="rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-700"
+                    >
+                      {t("update.restartNow")}
+                    </button>
+                  )}
+                  {updateStatus === "error" &&
+                    updateInfo.can_auto_update &&
+                    onDownloadUpdate && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setUpdatePopoverOpen(false);
+                          onDownloadUpdate();
+                        }}
+                        className="rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-700"
+                      >
+                        {t("update.retryDownload")}
+                      </button>
+                    )}
+                  {onRunUpdateInTerminal && (
+                    <button
+                      type="button"
+                      data-testid="update-run-terminal-btn"
+                      onClick={() => {
+                        setUpdatePopoverOpen(false);
+                        onRunUpdateInTerminal();
+                      }}
+                      className="rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-700"
+                    >
+                      {t("update.runInTerminal")}
+                    </button>
+                  )}
+                  {onCopyUpdateCommand && (
+                    <button
+                      type="button"
+                      data-testid="update-copy-command-btn"
+                      onClick={() => onCopyUpdateCommand()}
+                      className="rounded-lg border nf-border bg-white px-2.5 py-1 text-[11px] font-medium text-neutral-700 hover:bg-neutral-50 dark:bg-neutral-800 dark:text-neutral-200 dark:hover:bg-neutral-700"
+                    >
+                      {t("update.copyCommand")}
+                    </button>
+                  )}
+                  {onOpenReleaseUrl && (
+                    <button
+                      type="button"
+                      data-testid="update-view-release-btn"
+                      onClick={() => onOpenReleaseUrl()}
+                      className="rounded-lg px-2 py-1 text-[11px] font-medium text-blue-600 hover:bg-blue-500/10 dark:text-blue-400"
+                    >
+                      {t("update.viewRelease")}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
         <button
           type="button"
           onClick={onToggleLang}

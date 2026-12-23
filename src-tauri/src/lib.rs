@@ -4,6 +4,7 @@ pub mod git;
 pub mod macos;
 pub mod models;
 pub mod store;
+pub mod updater;
 pub mod watcher;
 
 use std::collections::HashMap;
@@ -686,6 +687,7 @@ pub fn run() {
         summary_by_path,
         detail_cache,
         initial_scan_done: Arc::clone(&initial_scan_done),
+        staged_update: Arc::new(Mutex::new(None)),
     };
 
     tauri::Builder::default()
@@ -912,6 +914,12 @@ pub fn run() {
             commands::hide_overlay_cmd,
             commands::open_accessibility_settings_cmd,
             commands::copy_to_clipboard_cmd,
+            commands::get_app_version_cmd,
+            commands::check_for_update_cmd,
+            commands::download_update_cmd,
+            commands::apply_update_and_restart_cmd,
+            commands::open_release_url_cmd,
+            commands::run_update_in_terminal_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running NoteFork");

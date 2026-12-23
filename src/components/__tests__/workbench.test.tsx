@@ -2053,4 +2053,102 @@ describe("Workbench UI", () => {
     expect(screen.getByTestId("draft-checkbox-ann-t2-b")).toBeChecked();
     expect(screen.getByRole("button", { name: /Send to Ghostty/i })).toBeEnabled();
   });
+
+  it("checks_for_update_downloads_and_restarts_via_topbar_pill_and_supports_command_fallback", async () => {
+    const user = userEvent.setup();
+    let canAutoUpdate = true;
+    setupMockBackend({
+      handlers: {
+        get_app_version_cmd: () => "0.1.0",
+        check_for_update_cmd: () => ({
+          current_version: "0.1.0",
+          latest_version: "0.2.0",
+          has_update: true,
+          release_url: "https://github.com/wenzhang1/notefork/releases/tag/v0.2.0",
+          release_notes: "Bookmarks & Auto-update",
+          asset_name: "NoteFork_0.2.0_aarch64.app.tar.gz",
+          asset_url:
+            "https://github.com/wenzhang1/notefork/releases/download/v0.2.0/NoteFork_0.2.0_aarch64.app.tar.gz",
+          checksums_url:
+            "https://github.com/wenzhang1/notefork/releases/download/v0.2.0/SHA256SUMS.txt",
+          can_auto_update: canAutoUpdate,
+          install_path: canAutoUpdate ? "/Applications/NoteFork.app" : null,
+          install_command:
+            "curl -fsSL https://raw.githubusercontent.com/wenzhang1/notefork/main/scripts/install.sh | bash",
+        }),
+        download_update_cmd: () => ({
+          version: "0.2.0",
+          staged_app_path: "/tmp/notefork-updates/NoteFork.app",
+          target_app_path: "/Applications/NoteFork.app",
+          verified_sha256: true,
+        }),
+        apply_update_and_restart_cmd: () => undefined,
+        copy_to_clipboard_cmd: () => undefined,
+        run_update_in_terminal_cmd: () => undefined,
+      },
+    });
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Settings" })).toBeInTheDocument();
+    });
+
+    // Trigger manual check from Settings modal -> surfaces TopBar Update v0.2.0 pill
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    await user.click(await screen.findByTestId("settings-check-updates"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("update-action-pill")).toHaveTextContent(
+        "Update v0.2.0 →",
+      );
+    });
+
+    // Close Settings and click the blue Update pill -> downloads & becomes "Restart to Update →"
+    await user.click(screen.getByRole("button", { name: "Close" }));
+    await user.click(screen.getByTestId("update-action-pill"));
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "download_update_cmd",
+        expect.objectContaining({
+          version: "0.2.0",
+          asset_name: "NoteFork_0.2.0_aarch64.app.tar.gz",
+        }),
+      );
+      expect(screen.getByTestId("update-action-pill")).toHaveTextContent(
+        "Restart to Update →",
+      );
+    });
+
+    // Clicking "Restart to Update →" invokes apply_update_and_restart_cmd
+    await user.click(screen.getByTestId("update-action-pill"));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("apply_update_and_restart_cmd", undefined);
+    });
+
+    // Fallback mode (dev / read-only install): re-check with can_auto_update=false -> opens fallback popover
+    canAutoUpdate = false;
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    await user.click(await screen.findByTestId("settings-check-updates"));
+    await user.click(screen.getByRole("button", { name: "Close" }));
+
+    await user.click(screen.getByTestId("update-action-pill"));
+    const popover = await screen.findByTestId("update-fallback-popover");
+    expect(popover).toBeInTheDocument();
+
+    await user.click(screen.getByTestId("update-copy-command-btn"));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "copy_to_clipboard_cmd",
+        expect.objectContaining({
+          text: expect.stringContaining("scripts/install.sh"),
+        }),
+      );
+    });
+
+    await user.click(screen.getByTestId("update-run-terminal-btn"));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("run_update_in_terminal_cmd", undefined);
+    });
+  });
 });

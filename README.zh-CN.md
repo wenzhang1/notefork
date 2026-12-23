@@ -236,11 +236,10 @@ cd src-tauri && cargo test
 - [x] V1 核心：Rust SIMD 流式解析、LRU 缓存、按轮窗口分页与步骤/图片懒加载
 - [x] V1 核心：多终端与桌面端适配（Ghostty、iTerm2、Terminal.app、Warp、WezTerm、Kitty、Alacritty、VS Code、Claude/Codex Desktop）
 - [x] V1 核心：划词书签（`★`）、会话/分支锁定、浮层拖动、失焦自动隐藏与回到底部导航
-- [x] V1 核心：GitHub Actions CI + macOS `.dmg` 自动发布与一键安装脚本
+- [x] V1 核心：GitHub Actions CI + macOS `.dmg` 自动发布、一键安装脚本与应用内自动更新（`重启并更新 →` + 终端/命令兜底）
 - [x] V1 核心：中英双语界面切换
 - [ ] Apple Developer ID 签名与公证的 macOS `.dmg` 发布
 - [ ] Homebrew Cask 分发（`brew install --cask notefork`）
-- [ ] Tauri 应用内自动更新
 - [ ] 更多 AI 编程工具适配（如 OpenCode）
 
 更多计划与已知问题请查看 [Issues](https://github.com/wenzhang1/notefork/issues)。

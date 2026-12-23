@@ -238,11 +238,10 @@ cd src-tauri && cargo test
 - [x] V1 Core: Streaming Rust parser, LRU cache, windowed turns, and lazy step/image loading
 - [x] V1 Core: Multi-terminal & Desktop host support (Ghostty, iTerm2, Terminal.app, Warp, WezTerm, Kitty, Alacritty, VS Code, Claude/Codex Desktop)
 - [x] V1 Core: Highlight bookmarks (`★`), session/branch locking, draggable overlay, blur auto-hide, and scroll-to-bottom navigation
-- [x] V1 Core: GitHub Actions CI + automated macOS `.dmg` releases & one-line install script
+- [x] V1 Core: GitHub Actions CI + automated macOS `.dmg` releases, one-line install script, and in-app auto-updater (`Restart to Update →` + terminal/command fallback)
 - [x] V1 Core: English & 中文 interface toggle
 - [ ] Apple Developer ID code signing & notarization for macOS `.dmg` releases
 - [ ] Homebrew Cask distribution (`brew install --cask notefork`)
-- [ ] Tauri Auto-Updater support
 - [ ] Additional harness adapters (e.g. OpenCode)
 
 See the [open issues](https://github.com/wenzhang1/notefork/issues) for a full list of proposed features and known issues.

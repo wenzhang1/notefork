@@ -261,6 +261,36 @@ export interface SessionPage {
   has_more: boolean;
 }
 
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  release_url: string;
+  release_notes: string;
+  asset_name: string | null;
+  asset_url: string | null;
+  checksums_url: string | null;
+  can_auto_update: boolean;
+  install_path: string | null;
+  install_command: string;
+}
+
+export interface UpdateDownloadResult {
+  version: string;
+  staged_app_path: string;
+  target_app_path: string;
+  verified_sha256: boolean;
+}
+
+export type AppUpdateStatus =
+  | "idle"
+  | "checking"
+  | "up_to_date"
+  | "available"
+  | "downloading"
+  | "ready"
+  | "error";
+
 export interface OverlayContext {
   summoned_app: FrontmostApp | null;
   summoned_session_id: string | null;

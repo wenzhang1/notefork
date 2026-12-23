@@ -17,6 +17,8 @@ import type {
   SessionSummary,
   SessionWindow,
   TurnStepsPayload,
+  UpdateCheckResult,
+  UpdateDownloadResult,
   UserPreferences,
   WorktreeView,
 } from "../types/domain";
@@ -285,6 +287,40 @@ export const tauriApi = {
 
   copyToClipboard(text: string): Promise<void> {
     return invoke<void>("copy_to_clipboard_cmd", { text });
+  },
+
+  getAppVersion(): Promise<string> {
+    return invoke<string>("get_app_version_cmd", undefined);
+  },
+
+  checkForUpdate(): Promise<UpdateCheckResult> {
+    return invoke<UpdateCheckResult>("check_for_update_cmd", undefined);
+  },
+
+  downloadUpdate(
+    version: string,
+    asset_name: string,
+    asset_url: string,
+    checksums_url: string | null,
+  ): Promise<UpdateDownloadResult> {
+    return invoke<UpdateDownloadResult>("download_update_cmd", {
+      version,
+      asset_name,
+      asset_url,
+      checksums_url,
+    });
+  },
+
+  applyUpdateAndRestart(): Promise<void> {
+    return invoke<void>("apply_update_and_restart_cmd", undefined);
+  },
+
+  openReleaseUrl(url: string): Promise<void> {
+    return invoke<void>("open_release_url_cmd", { url });
+  },
+
+  runUpdateInTerminal(): Promise<void> {
+    return invoke<void>("run_update_in_terminal_cmd", undefined);
   },
 
   onSessionUpdated(
