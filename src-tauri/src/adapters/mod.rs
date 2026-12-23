@@ -306,7 +306,11 @@ impl FileChangeTracker {
         removed: usize,
         kind: FileChangeKind,
     ) {
-        let trimmed = raw_path.trim().trim_start_matches("file://");
+        let unwrapped = unwrap_json_string(raw_path);
+        let trimmed = unwrapped
+            .trim()
+            .trim_matches('"')
+            .trim_start_matches("file://");
         if trimmed.is_empty() {
             return;
         }
@@ -368,136 +372,118 @@ impl FileChangeTracker {
 
         match short_name {
             "apply_patch" => {
-                if let Some(patch) = args
-                    .get("patch")
-                    .or_else(|| args.get("input"))
-                    .or_else(|| args.get("content"))
-                    .and_then(Value::as_str)
-                {
-                    self.record_apply_patch(patch, cwd);
+                if let Some(patch) = first_string_value(args, &["patch", "input", "content"]) {
+                    self.record_apply_patch(&patch, cwd);
                 }
             }
             "edit" | "edit_file" | "editfile" | "strreplace" | "str_replace"
             | "replace_file_content" | "file_edit" => {
-                let path = first_str_key(
+                let Some(path) = first_string_value(
                     args,
                     &["Path", "path", "file_path", "TargetFile", "target_file"],
-                );
-                let Some(path) = path else { return };
+                ) else {
+                    return;
+                };
 
-                if let Some(edits) = args
-                    .get("Edits")
-                    .or_else(|| args.get("edits"))
-                    .and_then(Value::as_array)
-                {
+                if let Some(edits) = first_array_value(args, &["Edits", "edits"]) {
                     let mut total_add = 0usize;
                     let mut total_rem = 0usize;
-                    for edit in edits {
-                        let old_s = first_str_key(
+                    for edit in &edits {
+                        let old_s = first_string_value(
                             edit,
                             &["Target", "old_string", "old_str", "TargetContent"],
                         )
-                        .unwrap_or("");
-                        let new_s = first_str_key(
+                        .unwrap_or_default();
+                        let new_s = first_string_value(
                             edit,
                             &["Replacement", "new_string", "new_str", "ReplacementContent"],
                         )
-                        .unwrap_or("");
-                        let (a, r) = count_line_diff(old_s, new_s);
+                        .unwrap_or_default();
+                        let (a, r) = count_line_diff(&old_s, &new_s);
                         total_add += a;
                         total_rem += r;
                     }
-                    self.record_entry(path, cwd, total_add, total_rem, FileChangeKind::Modified);
+                    self.record_entry(&path, cwd, total_add, total_rem, FileChangeKind::Modified);
                 } else {
-                    let old_s = first_str_key(
+                    let old_s = first_string_value(
                         args,
                         &["Target", "old_string", "old_str", "TargetContent"],
                     )
-                    .unwrap_or("");
-                    let new_s = first_str_key(
+                    .unwrap_or_default();
+                    let new_s = first_string_value(
                         args,
                         &["Replacement", "new_string", "new_str", "ReplacementContent"],
                     )
-                    .unwrap_or("");
-                    let (a, r) = count_line_diff(old_s, new_s);
-                    self.record_entry(path, cwd, a, r, FileChangeKind::Modified);
+                    .unwrap_or_default();
+                    let (a, r) = count_line_diff(&old_s, &new_s);
+                    self.record_entry(&path, cwd, a, r, FileChangeKind::Modified);
                 }
             }
             "multiedit" | "multi_edit" | "multi_replace_file_content" => {
-                let path = first_str_key(
+                let Some(path) = first_string_value(
                     args,
                     &["file_path", "Path", "path", "TargetFile", "target_file"],
-                );
-                let Some(path) = path else { return };
-                let chunks = args
-                    .get("edits")
-                    .or_else(|| args.get("Edits"))
-                    .or_else(|| args.get("ReplacementChunks"))
-                    .and_then(Value::as_array);
+                ) else {
+                    return;
+                };
+                let chunks = first_array_value(args, &["edits", "Edits", "ReplacementChunks"]);
                 let mut total_add = 0usize;
                 let mut total_rem = 0usize;
                 if let Some(items) = chunks {
-                    for item in items {
-                        let old_s = first_str_key(
+                    for item in &items {
+                        let old_s = first_string_value(
                             item,
                             &["old_string", "old_str", "Target", "TargetContent"],
                         )
-                        .unwrap_or("");
-                        let new_s = first_str_key(
+                        .unwrap_or_default();
+                        let new_s = first_string_value(
                             item,
                             &["new_string", "new_str", "Replacement", "ReplacementContent"],
                         )
-                        .unwrap_or("");
-                        let (a, r) = count_line_diff(old_s, new_s);
+                        .unwrap_or_default();
+                        let (a, r) = count_line_diff(&old_s, &new_s);
                         total_add += a;
                         total_rem += r;
                     }
                 }
-                self.record_entry(path, cwd, total_add, total_rem, FileChangeKind::Modified);
+                self.record_entry(&path, cwd, total_add, total_rem, FileChangeKind::Modified);
             }
             "write" | "write_file" | "writefile" | "write_to_file" | "create_file" => {
-                let path = first_str_key(
+                let Some(path) = first_string_value(
                     args,
                     &["Path", "path", "file_path", "TargetFile", "target_file"],
-                );
-                let Some(path) = path else { return };
-                let content = first_str_key(
+                ) else {
+                    return;
+                };
+                let content = first_string_value(
                     args,
                     &["Content", "content", "contents", "CodeContent"],
                 )
-                .unwrap_or("");
+                .unwrap_or_default();
                 let added = if content.is_empty() {
                     0
                 } else {
                     content.lines().count()
                 };
-                let overwrite = args
-                    .get("Overwrite")
-                    .or_else(|| args.get("overwrite"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let append = args
-                    .get("Append")
-                    .or_else(|| args.get("append"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                let overwrite = first_bool_value(args, &["Overwrite", "overwrite"]).unwrap_or(false);
+                let append = first_bool_value(args, &["Append", "append"]).unwrap_or(false);
                 let kind = if overwrite || append {
                     FileChangeKind::Modified
                 } else {
                     FileChangeKind::Created
                 };
-                self.record_entry(path, cwd, added, 0, kind);
+                self.record_entry(&path, cwd, added, 0, kind);
             }
             "notebookedit" | "notebook_edit" => {
-                if let Some(path) = first_str_key(args, &["notebook_path", "path"]) {
-                    let new_s = first_str_key(args, &["new_source"]).unwrap_or("");
+                if let Some(path) = first_string_value(args, &["notebook_path", "path"]) {
+                    let new_s = first_string_value(args, &["new_source"]).unwrap_or_default();
                     let added = if new_s.is_empty() { 0 } else { new_s.lines().count() };
-                    self.record_entry(path, cwd, added, 0, FileChangeKind::Modified);
+                    self.record_entry(&path, cwd, added, 0, FileChangeKind::Modified);
                 }
             }
             "delete" | "delete_file" | "deletefile" | "remove_file" => {
-                if let Some(path) = first_str_key(args, &["path", "file_path", "Path"]) {
-                    self.record_entry(path, cwd, 0, 0, FileChangeKind::Deleted);
+                if let Some(path) = first_string_value(args, &["path", "file_path", "Path"]) {
+                    self.record_entry(&path, cwd, 0, 0, FileChangeKind::Deleted);
                 }
             }
             _ => {}
@@ -544,10 +530,61 @@ impl FileChangeTracker {
     }
 }
 
-fn first_str_key<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
+/// Antigravity transcripts serialize individual tool-arg values as JSON-encoded strings
+/// (e.g. `Path: "\"/Users/.../models.rs\""`, `Edits: "[{\"Target\":\"...\",\"Replacement\":\"...\"}]"`).
+fn unwrap_json_string(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+        if let Ok(decoded) = serde_json::from_str::<String>(trimmed) {
+            return decoded;
+        }
+    }
+    raw.to_string()
+}
+
+fn first_string_value(obj: &Value, keys: &[&str]) -> Option<String> {
     for key in keys {
         if let Some(s) = obj.get(*key).and_then(Value::as_str) {
-            return Some(s);
+            return Some(unwrap_json_string(s));
+        }
+    }
+    None
+}
+
+fn first_array_value(obj: &Value, keys: &[&str]) -> Option<Vec<Value>> {
+    for key in keys {
+        let Some(val) = obj.get(*key) else {
+            continue;
+        };
+        if let Some(arr) = val.as_array() {
+            return Some(arr.clone());
+        }
+        if let Some(s) = val.as_str() {
+            let trimmed = s.trim();
+            if trimmed.starts_with('[') {
+                if let Ok(arr) = serde_json::from_str::<Vec<Value>>(trimmed) {
+                    return Some(arr);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn first_bool_value(obj: &Value, keys: &[&str]) -> Option<bool> {
+    for key in keys {
+        let Some(val) = obj.get(*key) else {
+            continue;
+        };
+        if let Some(b) = val.as_bool() {
+            return Some(b);
+        }
+        if let Some(s) = val.as_str() {
+            match s.trim() {
+                "true" => return Some(true),
+                "false" => return Some(false),
+                _ => {}
+            }
         }
     }
     None
@@ -584,14 +621,12 @@ mod file_change_tests {
             })),
             "/repo",
         );
-        // Antigravity edit_file with Edits array
+        // Antigravity edit_file with double-JSON-encoded Path and Edits string
         tracker.record_tool_call(
-            "default_api:edit_file",
+            "edit_file",
             Some(&json!({
-                "Path": "/repo/src/app.ts",
-                "Edits": [
-                    { "Target": "old", "Replacement": "new1\nnew2" }
-                ]
+                "Path": "\"/repo/src/app.ts\"",
+                "Edits": "[{\"Target\":\"old\",\"Replacement\":\"new1\\nnew2\"}]"
             })),
             "/repo",
         );
@@ -601,6 +636,7 @@ mod file_change_tests {
 
         let files = tracker.into_vec();
         assert_eq!(files.len(), 3);
+        assert_eq!(files[0].path, "/repo/src/app.ts");
         assert_eq!(files[0].display_path, "src/app.ts");
         assert_eq!(files[0].added_lines, 4); // 2 from Edit + 2 from edit_file
         assert_eq!(files[0].removed_lines, 2); // 1 from Edit + 1 from edit_file

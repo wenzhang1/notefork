@@ -377,6 +377,21 @@ sup.nf-highlight-badge-bookmark {
   color: #b91c1c;
 }
 
+.hljs-variable,
+.hljs-params,
+.hljs-property {
+  color: #0369a1;
+}
+
+.hljs-operator,
+.hljs-punctuation {
+  color: #52525b;
+}
+
+.hljs-subst {
+  color: #1f2937;
+}
+
 @media (prefers-color-scheme: dark) {
   .hljs-keyword,
   .hljs-selector-tag,
@@ -418,5 +433,20 @@ sup.nf-highlight-badge-bookmark {
 
   .hljs-deletion {
     color: #fca5a5;
+  }
+
+  .hljs-variable,
+  .hljs-params,
+  .hljs-property {
+    color: #7dd3fc;
+  }
+
+  .hljs-operator,
+  .hljs-punctuation {
+    color: #a1a1aa;
+  }
+
+  .hljs-subst {
+    color: #e4e4e7;
   }
 }

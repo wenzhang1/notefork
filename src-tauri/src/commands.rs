@@ -1539,7 +1539,7 @@ pub(crate) fn read_local_file_sync(
     raw_path: &str,
     workspace_root: Option<&str>,
 ) -> Result<LocalFileContent, String> {
-    let trimmed = raw_path.trim();
+    let trimmed = raw_path.trim().trim_matches('"').trim_matches('\'');
     if trimmed.is_empty() {
         return Err("File path is empty.".to_string());
     }

@@ -2334,8 +2334,9 @@ describe("Workbench UI", () => {
               file_name: "design.md",
               language: "markdown",
               is_markdown: true,
-              content: "# Architecture\n\nUse Redis tokens for fast revocation.",
-              line_count: 3,
+              content:
+                "<!-- comment -->\n<div align=\"center\"><h3>NoteFork Architecture</h3></div>\n\nUse Redis tokens for fast revocation.",
+              line_count: 4,
               git_diff: null,
             };
           }
@@ -2370,7 +2371,7 @@ describe("Workbench UI", () => {
     expect(within(modCard).getByText("+32")).toBeInTheDocument();
     expect(within(modCard).getByText("-4")).toBeInTheDocument();
 
-    // Expand modified files list and click src/auth.ts -> opens in center FileViewer
+    // Expand modified files list and click src/auth.ts -> opens in center FileViewer with syntax highlighting
     await user.click(screen.getByTestId("turn-modified-files-toggle-turn-1"));
     await user.click(await screen.findByTestId("modified-file-item-src/auth.ts"));
 
@@ -2378,14 +2379,15 @@ describe("Workbench UI", () => {
     expect(within(fileViewer).getByText("src/auth.ts")).toBeInTheDocument();
     expect(screen.getByTestId("center-tab-file-auth.ts")).toBeInTheDocument();
 
-    // Highlight code on line 2 and add an inline comment with file+line reference
+    // Code viewer renders highlight.js syntax tokens (.hljs-keyword)
     const codeRoot = await screen.findByTestId("file-source-code");
+    expect(codeRoot.querySelector(".hljs-keyword")).toBeInTheDocument();
+
+    // Highlight code on line 2 across syntax-highlighted tokens and add an inline comment with file+line reference
     const line2Row = codeRoot.querySelector('[data-line-number="2"]') as HTMLElement;
-    const codeSpan = line2Row.querySelectorAll("span")[1];
-    const textNode = codeSpan.firstChild!;
+    const codeSpan = line2Row.querySelector("span.hljs") as HTMLElement;
     const range = document.createRange();
-    range.setStart(textNode, 2);
-    range.setEnd(textNode, 25);
+    range.selectNodeContents(codeSpan);
     const sel = window.getSelection()!;
     sel.removeAllRanges();
     sel.addRange(range);
@@ -2420,12 +2422,16 @@ describe("Workbench UI", () => {
     });
 
     // Switch back to Conversation tab and click file:// link to open design.md in Preview mode
+    // with safe raw HTML rendered properly (no literal `<!-- comment -->` or `<div>` tags)
     await user.click(screen.getByTestId("center-tab-conversation"));
     const mdLink = await screen.findByRole("link", { name: /design\.md/i });
     await user.click(mdLink);
     await waitFor(() => {
       expect(screen.getByTestId("center-tab-file-design.md")).toBeInTheDocument();
-      expect(screen.getByTestId("file-markdown-preview")).toBeInTheDocument();
+      const preview = screen.getByTestId("file-markdown-preview");
+      expect(within(preview).getByRole("heading", { name: "NoteFork Architecture" })).toBeInTheDocument();
+      expect(preview.textContent).not.toContain("<!-- comment -->");
+      expect(preview.textContent).not.toContain("<div");
     });
   });
 });

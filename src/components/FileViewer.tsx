@@ -9,7 +9,10 @@ import {
 } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import rehypeRaw from "rehype-raw";
+import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import rehypeHighlight from "rehype-highlight";
+import hljs from "highlight.js/lib/common";
 import { useI18n } from "../i18n";
 import {
   captureTextAnchor,
@@ -24,6 +27,7 @@ import {
   stableTextHash,
   toSubscriptNumber,
 } from "../lib/formatters";
+import { tauriApi } from "../lib/tauriApi";
 import { CommentPopover } from "./CommentPopover";
 import type { Annotation, Bookmark, LocalFileContent } from "../types/domain";
 
@@ -194,6 +198,173 @@ function safeUrlTransform(url: string): string {
   }
   return trimmed;
 }
+
+const MARKDOWN_SANITIZE_SCHEMA = {
+  ...defaultSchema,
+  attributes: {
+    ...defaultSchema.attributes,
+    div: [...(defaultSchema.attributes?.div ?? []), "align"],
+    p: [...(defaultSchema.attributes?.p ?? []), "align"],
+    h1: [...(defaultSchema.attributes?.h1 ?? []), "align"],
+    h2: [...(defaultSchema.attributes?.h2 ?? []), "align"],
+    h3: [...(defaultSchema.attributes?.h3 ?? []), "align"],
+    img: [...(defaultSchema.attributes?.img ?? []), "width", "height", "align"],
+    a: [...(defaultSchema.attributes?.a ?? []), "id", "name"],
+  },
+};
+
+const HLJS_LANG_MAP: Record<string, string> = {
+  typescript: "typescript",
+  tsx: "typescript",
+  javascript: "javascript",
+  jsx: "javascript",
+  rust: "rust",
+  python: "python",
+  go: "go",
+  json: "json",
+  yaml: "yaml",
+  toml: "ini",
+  css: "css",
+  xml: "xml",
+  bash: "bash",
+  sql: "sql",
+  java: "java",
+  kotlin: "kotlin",
+  swift: "swift",
+  c: "c",
+  cpp: "cpp",
+  ruby: "ruby",
+  php: "php",
+  markdown: "markdown",
+  diff: "diff",
+};
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function splitHighlightedHtmlByLine(html: string): string[] {
+  const rawLines = html.split("\n");
+  const openTagStack: string[] = [];
+  const tagRegex = /<\/?span\b[^>]*>/gi;
+
+  return rawLines.map((line) => {
+    const prefix = openTagStack.join("");
+    let match: RegExpExecArray | null;
+    tagRegex.lastIndex = 0;
+    while ((match = tagRegex.exec(line)) !== null) {
+      const token = match[0];
+      if (token.startsWith("</")) {
+        openTagStack.pop();
+      } else {
+        openTagStack.push(token);
+      }
+    }
+    const suffix = "</span>".repeat(openTagStack.length);
+    return `${prefix}${line}${suffix}`;
+  });
+}
+
+function highlightCodeLines(content: string, language: string): string[] {
+  const normalized = content.replace(/\r\n/g, "\n");
+  const hljsLang = HLJS_LANG_MAP[language.toLowerCase()];
+  if (hljsLang && hljs.getLanguage(hljsLang)) {
+    try {
+      const highlighted = hljs.highlight(normalized, {
+        language: hljsLang,
+        ignoreIllegals: true,
+      }).value;
+      return splitHighlightedHtmlByLine(highlighted);
+    } catch {
+      // Fall back to escaped plain text lines below.
+    }
+  }
+  return normalized.split("\n").map(escapeHtml);
+}
+
+function resolveRelativePath(baseFilePath: string, relativeSrc: string): string {
+  const cleanSrc = relativeSrc.replace(/^file:\/\//i, "");
+  if (cleanSrc.startsWith("/")) {
+    return cleanSrc;
+  }
+  const dir = baseFilePath.replace(/\\/g, "/").replace(/\/[^/]+$/, "");
+  const segments = `${dir}/${cleanSrc}`.split("/");
+  const resolved: string[] = [];
+  for (const seg of segments) {
+    if (!seg || seg === ".") {
+      continue;
+    }
+    if (seg === "..") {
+      resolved.pop();
+    } else {
+      resolved.push(seg);
+    }
+  }
+  return `/${resolved.join("/")}`;
+}
+
+const LocalMarkdownImage = memo(function LocalMarkdownImage({
+  src,
+  alt,
+  baseFilePath,
+  width,
+  height,
+}: {
+  src?: string;
+  alt?: string;
+  baseFilePath: string;
+  width?: string | number;
+  height?: string | number;
+}) {
+  const isRemote = Boolean(src && /^(https?:|data:)/i.test(src));
+  const [resolvedSrc, setResolvedSrc] = useState<string | null>(
+    isRemote ? (src ?? null) : null,
+  );
+
+  useEffect(() => {
+    if (!src) {
+      setResolvedSrc(null);
+      return;
+    }
+    if (/^(https?:|data:)/i.test(src)) {
+      setResolvedSrc(src);
+      return;
+    }
+    let cancelled = false;
+    const fullPath = resolveRelativePath(baseFilePath, src);
+    void tauriApi
+      .readLocalImage(fullPath)
+      .then((dataUrl) => {
+        if (!cancelled) {
+          setResolvedSrc(dataUrl);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setResolvedSrc(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [src, baseFilePath]);
+
+  if (!resolvedSrc) {
+    return null;
+  }
+  return (
+    <img
+      src={resolvedSrc}
+      alt={alt ?? ""}
+      width={width}
+      height={height}
+      className="inline-block max-w-full rounded"
+    />
+  );
+});
 
 function findLineNumber(node: Node | null): number | undefined {
   let cur: Node | null = node;
@@ -447,11 +618,11 @@ export const FileViewer = memo(function FileViewer({
     [pendingSelection, onCreateBookmark],
   );
 
-  const sourceLines = useMemo(() => {
+  const highlightedSourceLines = useMemo(() => {
     if (!file) {
       return [];
     }
-    return file.content.replace(/\r\n/g, "\n").split("\n");
+    return highlightCodeLines(file.content, file.language);
   }, [file]);
 
   const diffLines = useMemo(() => {
@@ -598,9 +769,22 @@ export const FileViewer = memo(function FileViewer({
           >
             <ReactMarkdown
               remarkPlugins={[remarkGfm]}
-              rehypePlugins={[rehypeHighlight]}
+              rehypePlugins={[
+                rehypeRaw,
+                [rehypeSanitize, MARKDOWN_SANITIZE_SCHEMA],
+                rehypeHighlight,
+              ]}
               urlTransform={safeUrlTransform}
               components={{
+                img: ({ src, alt, width, height }) => (
+                  <LocalMarkdownImage
+                    src={src}
+                    alt={alt}
+                    width={width}
+                    height={height}
+                    baseFilePath={file.path}
+                  />
+                ),
                 a: ({ href, children, ...rest }) => {
                   const parsed = parseMarkdownLink(href);
                   return (
@@ -638,7 +822,7 @@ export const FileViewer = memo(function FileViewer({
             onMouseUp={handleMouseUp}
             className="mx-auto max-w-4xl overflow-x-auto rounded-xl border nf-border bg-white/80 py-2 font-mono text-[12px] leading-[1.6] dark:bg-neutral-900/60"
           >
-            {sourceLines.map((line, idx) => {
+            {highlightedSourceLines.map((htmlLine, idx) => {
               const lineNo = idx + 1;
               const isHighlightedLine =
                 targetLineStart !== undefined &&
@@ -663,8 +847,8 @@ export const FileViewer = memo(function FileViewer({
                   >
                     {lineNo}
                   </span>
-                  <span className="min-w-0 flex-1 whitespace-pre text-neutral-800 dark:text-neutral-100">
-                    {line}
+                  <span className="hljs min-w-0 flex-1 whitespace-pre text-neutral-800 dark:text-neutral-100">
+                    <span dangerouslySetInnerHTML={{ __html: htmlLine }} />
                     {"\n"}
                   </span>
                 </div>
