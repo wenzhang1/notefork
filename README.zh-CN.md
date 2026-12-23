@@ -23,9 +23,9 @@
     <a href="README.md">English</a> &middot; <strong>简体中文</strong>
     <br />
     <br />
-    <a href="https://github.com/wenzhang1/notefork/issues/new?labels=bug">提交 Bug</a>
+    <a href="https://github.com/wenzhang1/notefork/issues/new?template=bug_report.yml">提交 Bug</a>
     &middot;
-    <a href="https://github.com/wenzhang1/notefork/issues/new?labels=enhancement">功能建议</a>
+    <a href="https://github.com/wenzhang1/notefork/issues/new?template=feature_request.yml">功能建议</a>
     &middot;
     <a href="CONTRIBUTING.md">参与贡献</a>
   </p>
@@ -77,19 +77,20 @@
 
 ### 核心特性
 
-- **零替代、零 API 密钥**：完全复用 Claude Code、Codex 与 Antigravity 原生客户端和 Prompt Caching。
+- **零替代、零 API 密钥**：完全复用 Claude Code、Codex、Antigravity 与 Cursor 原生客户端和 Prompt Caching。
 - **百兆级大日志依然流畅**：Rust SIMD 预过滤流式解析、LRU 详情缓存、增量尾部追加、按窗口分页加载与步骤/图片懒加载，实测 270MB+ Codex 日志热切换毫秒级响应。
-- **上下文感知唤起**：在 Antigravity 或 Ghostty（运行 `claude` / `codex`）中按下 `Option+Space`，自动定位并切换到当前正在进行的会话。
-- **干净的阅读体验**：支持展示用户上传/粘贴的图片并点击灯箱放大；自动过滤各端 Subagent 子代理会话，折叠系统回调通知，历史轮次默认折叠按需展开。
+- **上下文感知唤起与会话锁定**：在 Ghostty、iTerm2、Terminal.app、Warp、WezTerm、Kitty、Alacritty、VS Code、Antigravity、Cursor 或 Claude/Codex Desktop 中按下 `Option+Space`，自动定位到当前会话；也可以一键锁定指定会话或分支，跨工具切窗不跑偏。
+- **精细批注与书签导航**：右侧栏支持「当前轮 / 全部轮次 / 书签」三标签切换，每条待发送批注支持勾选发送、保留已发送历史并一键转回待发，划选重要段落可一键 `★` 加为书签随时定位。
+- **清爽可定制的悬浮体验**：支持拖动浮层（记住位置）、点击浮层外部自动隐藏、自定义默认终端、一键回到底部、用户图片灯箱预览，历史轮次默认折叠且滚动默认不自动展开。
 - **中英双语界面**：默认英文，支持一键切换简体中文。
 
 ### 支持的 AI 工具
 
 | AI 工具 | 本地日志源 | 批注回传 | 无损分叉 | Git Worktree 代码隔离 |
 | :--- | :--- | :--- | :--- | :---: |
-| **Claude Code** | `~/.claude/projects/**/*.jsonl` | 剪贴板 + 自动粘贴至 Ghostty | 原生 JSONL 分叉 + `claude --resume` | 支持 |
-| **Codex** | `~/.codex/sessions/**/*.jsonl` + `state_5.sqlite` | 剪贴板 + 自动粘贴至 Ghostty | 原生 JSONL 分叉 + `codex resume` | 支持 |
-| **Antigravity** | `~/.gemini/antigravity/brain/*/transcript.jsonl` + `conversation_summaries.db` | 剪贴板 + 自动粘贴至 Antigravity | `/fork`（最新轮）或上下文交接 | 规划中 |
+| **Claude Code** | `~/.claude/projects/**/*.jsonl` | 剪贴板 + 自动粘贴至唤起终端 / Claude Desktop | 原生 JSONL 分叉（默认当前窗口 `/resume <id>`，可选新终端打开） | 支持 |
+| **Codex** | `~/.codex/sessions/**/*.jsonl` + `state_5.sqlite` | 剪贴板 + 自动粘贴至唤起终端 / Codex Desktop | 原生 JSONL 分叉（默认当前窗口 `/resume <id>`，可选新终端打开） | 支持 |
+| **Antigravity** | `~/.gemini/antigravity/brain/*/transcript.jsonl` + `conversation_summaries.db` | 剪贴板 + 自动粘贴至 Antigravity | 上下文交接（`Cmd+N` + 粘贴） | 规划中 |
 | **Cursor / Grok Build** | `~/.cursor/projects/*/agent-transcripts/*/*.jsonl` + `state.vscdb` | 剪贴板 + 自动粘贴至 Cursor | 上下文交接（`Cmd+N` + 粘贴） | 规划中 |
 
 <p align="right">(<a href="#readme-top">返回顶部</a>)</p>
@@ -123,7 +124,7 @@
   ```sh
   npm install -g pnpm
   ```
-- **Ghostty**（可选，推荐安装以支持 Claude Code / Codex 分叉自动拉起）
+- **终端应用**（可选：**Ghostty**、**iTerm2** 或 **Terminal.app**，可在设置中选择默认终端用于新窗口拉起分支）
 
 ### 安装与运行
 
@@ -165,11 +166,11 @@ curl -fsSL https://raw.githubusercontent.com/wenzhang1/notefork/main/scripts/ins
 
 ### macOS 辅助功能权限
 
-如需使用一键自动粘贴功能（通过 macOS Accessibility API 发送 `Cmd+V` 到 Ghostty 或 Antigravity）：
+如需使用一键自动粘贴功能（通过 macOS Accessibility API 发送 `Cmd+V` 到当前终端或 AI 桌面客户端）：
 
 1. 打开 **系统设置 → 隐私与安全性 → 辅助功能**。
 2. 勾选 **NoteFork**（若使用 `pnpm tauri dev` 运行，则勾选对应终端应用）。
-3. 未授予权限时会自动降级为「仅复制到剪贴板」，所有草稿批注均不会丢失。
+3. 未授予权限时浮层不会关闭，内容会自动复制到剪贴板并弹出权限引导条，所有待发送批注均完整保留。
 
 <p align="right">(<a href="#readme-top">返回顶部</a>)</p>
 
@@ -179,28 +180,35 @@ curl -fsSL https://raw.githubusercontent.com/wenzhang1/notefork/main/scripts/ins
 ### 唤起与切换
 
 - 任意界面按 **`Option+Space`**（可在「设置」中自定义）唤出或隐藏悬浮窗。
-- 在 **Ghostty** 或 **Antigravity** 中唤出时，NoteFork 会自动识别并切换到当前会话。
-- 顶部会话下拉框支持按工具筛选（`全部 / Claude / Codex / AGY`）以及按标题、工作区路径或分支名搜索。
-- 左侧「对话大纲」倒序展示全部轮次、上下文 Token 与缓存命中率，点击即直达并展开对应轮次。
+- 拖动顶部栏空白区域即可自由移动浮层（会自动记住位置，可在设置中开关），并支持配置「点击浮层外部自动关闭」。
+- 在支持的终端（**Ghostty**、**iTerm2**、**Terminal.app**、**Warp**、**WezTerm**、**Kitty**、**Alacritty**、**VS Code**）或桌面客户端（**Antigravity**、**Cursor**、**Claude Desktop**、**Codex Desktop**）中唤出时，NoteFork 会自动识别并切换到当前会话。
+- 点击顶部栏、会话列表或分支树上的 **锁定** 按钮，即可固定停留在当前会话/分支，切换其他工具再呼出也不会跳转。
+- 顶部会话下拉框支持按工具筛选（`全部 / Claude / Codex / AGY / Cursor`）以及按标题、工作区路径或分支名搜索；点击 **`ID`** 按钮可一键复制会话 ID。
+- 左侧「对话大纲」倒序展示全部轮次、上下文 Token 与缓存命中率；阅读区右下角提供悬浮 **回到底部** 按钮，随时一键返回最新轮。
 
-### 内联划词批注
+### 内联划词批注与书签
 
 1. 在中间阅读区展开目标轮次，划选助手回复中的任意文字或代码片段。
-2. 在弹出的批注框中输入修改意见，按 **`⌘↵`** 保存。
-3. 可跨多段、多轮次连续添加批注；正文高亮角标与右侧「待发送批注」卡片支持双向点击定位。
-4. 可在右侧填写「补充说明」，按 **`⌘↵`** 一键排版并粘贴回原对话窗口。
+2. 在弹窗中输入修改意见按 **`⌘↵`** 保存为批注，或点击 **`★ 加为书签`**（备注可选）收藏重要段落。
+3. 右侧栏支持 **`当前轮`**、**`全部轮次`**、**`书签`** 三个标签页切换：
+   - **勾选发送**：每条待发送批注均带勾选框（默认全选），并支持一键全选/取消；发送与复制仅包含勾选的批注，未勾选的会继续保留在待发送队列。
+   - **已发送历史**：发送后的批注会保留在「已发送批注」区域，并支持一键「转回待发」重新编辑或重发。
+   - **书签快速跳转**：点击侧栏顶部 `★ N` 徽标或正文中蓝色 `★` 书签角标，都会直接切到「书签」栏并高亮定位。
+4. 可在右侧填写「补充说明」，按 **`⌘↵`** 一键排版并粘贴回目标宿主窗口。
    - 默认关闭「自动按回车发送」，方便确认后再提交。
-   - 内置「会话不一致保护」，防止把 A 会话的批注误贴进 B 会话。
+   - 内置「会话不一致保护」，防止同一工具内把 A 会话的批注误贴进 B 会话。
 
 ### 无损分叉与代码隔离
 
 1. 点击任意轮次右上角的 **「从第 #N 轮分叉」**。
 2. 填写分支名称与可选备注。
 3. 按需开启高级选项：
+   - **当前窗口 `/resume` 或新终端打开**（Claude Code / Codex）：默认直接向当前对话框粘贴 `/resume <session_id>` 切换分支；勾选「在新终端窗口中打开」则使用设置中的默认终端拉起独立窗口。
    - **上下文裁剪**（Claude Code / Codex）：勾选剔除走偏的中间轮次（压缩边界前的轮次会自动锁定以保证 JSONL 合法）。
    - **Git Worktree 代码隔离**（Claude Code / Codex）：基于当前工作区或历史提交创建独立工作树，可在顶部「工作树」面板统一查看与清理。
+   - **上下文交接**（Antigravity / Cursor）：勾选需保留的轮次粘贴至新对话（`Cmd+N` + 粘贴）并自动检测关联，也可按提示在客户端内手动 Fork。
    - **首条提示词**：启动分支时自动复制到剪贴板，会话加载后按 `Cmd+V` 即可发出。
-4. 在左侧「分支树」中随时查看并切回任意历史分支，内置重复写入检测，避免同一会话被两个终端同时打开。
+4. 在左侧「分支树」中随时切换、锁定、复制 ID、回到分支或删除分支（Claude Code / Codex 删除时可选是否同时删除本地会话文件，Antigravity / Cursor 始终只读），内置重复写入检测避免冲突。
 
 ### 开发与测试
 
@@ -221,17 +229,18 @@ cd src-tauri && cargo test
 ## 路线图
 
 - [x] V1 核心：macOS 全局快捷键悬浮窗（`Option+Space`）与菜单栏常驻模式
-- [x] V1 核心：Claude Code、Codex、Antigravity 只读适配器与真实标题/图片解析
-- [x] V1 核心：Google Docs 式内联批注与双向高亮锚定
-- [x] V1 核心：原生 JSONL 分叉（Claude/Codex）、上下文裁剪与 git worktree 代码隔离
-- [x] V1 核心：Antigravity `/fork` 与上下文交接、待关联会话提示
+- [x] V1 核心：Claude Code、Codex、Antigravity 与 Cursor / Grok Build 只读适配器与真实标题/图片解析
+- [x] V1 核心：Google Docs 式内联批注、双向高亮锚定、勾选发送与已发送历史
+- [x] V1 核心：原生 JSONL 分叉（Claude/Codex 当前窗口 `/resume` 及新终端打开）、上下文裁剪、git worktree 代码隔离与分支删除
+- [x] V1 核心：Antigravity 与 Cursor 上下文交接与待关联会话提示
 - [x] V1 核心：Rust SIMD 流式解析、LRU 缓存、按轮窗口分页与步骤/图片懒加载
+- [x] V1 核心：多终端与桌面端适配（Ghostty、iTerm2、Terminal.app、Warp、WezTerm、Kitty、Alacritty、VS Code、Claude/Codex Desktop）
+- [x] V1 核心：划词书签（`★`）、会话/分支锁定、浮层拖动、失焦自动隐藏与回到底部导航
+- [x] V1 核心：GitHub Actions CI + macOS `.dmg` 自动发布、一键安装脚本与应用内自动更新（`重启并更新 →` + 终端/命令兜底）
 - [x] V1 核心：中英双语界面切换
-- [ ] GitHub Actions 自动化构建与签名公证的 macOS `.dmg` 发布（Apple Silicon + Intel）
+- [ ] Apple Developer ID 签名与公证的 macOS `.dmg` 发布
 - [ ] Homebrew Cask 分发（`brew install --cask notefork`）
-- [ ] Tauri 应用内自动更新
-- [ ] 更多终端适配（iTerm2、WezTerm、Warp、Terminal.app）
-- [ ] 更多 AI 编程工具适配（Cursor、OpenCode）
+- [ ] 更多 AI 编程工具适配（如 OpenCode）
 
 更多计划与已知问题请查看 [Issues](https://github.com/wenzhang1/notefork/issues)。
 

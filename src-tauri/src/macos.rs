@@ -10,9 +10,54 @@ use thiserror::Error;
 pub use crate::models::{DispatchResult, DispatchStatus, FrontmostApp, HarnessKind};
 
 pub const GHOSTTY_BUNDLE_ID: &str = "com.mitchellh.ghostty";
+pub const ITERM2_BUNDLE_ID: &str = "com.googlecode.iterm2";
+pub const TERMINAL_BUNDLE_ID: &str = "com.apple.Terminal";
 pub const ANTIGRAVITY_BUNDLE_ID: &str = "com.google.antigravity";
 pub const CURSOR_BUNDLE_ID: &str = "com.todesktop.230313mzl4w4u92";
+pub const CODEX_DESKTOP_BUNDLE_ID: &str = "com.openai.codex";
+pub const CLAUDE_DESKTOP_BUNDLE_ID: &str = "com.anthropic.claudefordesktop";
 pub const NOTEFORK_BUNDLE_ID: &str = "com.notefork.app";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalApp {
+    Ghostty,
+    ITerm2,
+    Terminal,
+}
+
+impl TerminalApp {
+    pub fn from_pref(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "iterm2" | "iterm" => TerminalApp::ITerm2,
+            "terminal" | "terminal.app" | "apple_terminal" => TerminalApp::Terminal,
+            _ => TerminalApp::Ghostty,
+        }
+    }
+
+    pub fn bundle_id(self) -> &'static str {
+        match self {
+            TerminalApp::Ghostty => GHOSTTY_BUNDLE_ID,
+            TerminalApp::ITerm2 => ITERM2_BUNDLE_ID,
+            TerminalApp::Terminal => TERMINAL_BUNDLE_ID,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            TerminalApp::Ghostty => "Ghostty",
+            TerminalApp::ITerm2 => "iTerm2",
+            TerminalApp::Terminal => "Terminal",
+        }
+    }
+
+    pub fn as_frontmost_app(self) -> FrontmostApp {
+        FrontmostApp {
+            bundle_id: self.bundle_id().to_string(),
+            pid: 0,
+            name: self.display_name().to_string(),
+        }
+    }
+}
 
 #[cfg(target_os = "macos")]
 const FOCUS_SETTLE_DELAY: Duration = Duration::from_millis(80);
@@ -65,6 +110,16 @@ pub struct ActiveTerminalHint {
     pub cwd: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WindowFocusHint {
+    pub window_title: Option<String>,
+    /// High-signal active-session texts (selected sidebar items, focused controls,
+    /// active chat header bar in the main pane, headings outside the left sidebar).
+    pub primary_texts: Vec<String>,
+    /// General visible texts collected as a lower-priority fallback.
+    pub visible_texts: Vec<String>,
+}
+
 pub trait PlatformDriver: Send + Sync {
     fn frontmost_app(&self) -> Option<FrontmostApp>;
     fn is_accessibility_trusted(&self) -> bool;
@@ -74,6 +129,9 @@ pub trait PlatformDriver: Send + Sync {
     fn send_cmd_n(&self) -> Result<()>;
     fn list_running_cmdlines(&self) -> Result<Vec<String>>;
     fn spawn_ghostty(&self, cwd: &str, command: &str) -> Result<()>;
+    fn spawn_terminal(&self, _terminal: TerminalApp, cwd: &str, command: &str) -> Result<()> {
+        self.spawn_ghostty(cwd, command)
+    }
     fn open_accessibility_settings(&self) -> Result<()>;
     fn reveal_in_finder(&self, path: &str) -> Result<()>;
     fn detect_active_terminal_hint(
@@ -83,6 +141,9 @@ pub trait PlatformDriver: Send + Sync {
     ) -> ActiveTerminalHint {
         ActiveTerminalHint::default()
     }
+    fn focused_window_hint(&self, _pid: i32) -> WindowFocusHint {
+        WindowFocusHint::default()
+    }
 }
 
 pub struct MacOsDriver;
@@ -91,6 +152,17 @@ pub struct MacOsDriver;
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXIsProcessTrusted() -> bool;
+    fn AXUIElementCreateApplication(pid: i32) -> *const std::ffi::c_void;
+    fn AXUIElementCopyAttributeValue(
+        element: *const std::ffi::c_void,
+        attribute: *const std::ffi::c_void,
+        value: *mut *const std::ffi::c_void,
+    ) -> i32;
+    fn AXValueGetValue(
+        value: *const std::ffi::c_void,
+        the_type: i32,
+        value_ptr: *mut std::ffi::c_void,
+    ) -> u8;
 }
 
 #[cfg(target_os = "macos")]
@@ -109,6 +181,318 @@ extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     fn CFRelease(cf: *const std::ffi::c_void);
+    fn CFRetain(cf: *const std::ffi::c_void) -> *const std::ffi::c_void;
+    fn CFGetTypeID(cf: *const std::ffi::c_void) -> usize;
+    fn CFStringGetTypeID() -> usize;
+    fn CFArrayGetTypeID() -> usize;
+    fn CFBooleanGetTypeID() -> usize;
+    fn CFBooleanGetValue(boolean: *const std::ffi::c_void) -> u8;
+    fn CFStringCreateWithBytes(
+        alloc: *const std::ffi::c_void,
+        bytes: *const u8,
+        num_bytes: isize,
+        encoding: u32,
+        is_external_representation: u8,
+    ) -> *const std::ffi::c_void;
+    fn CFStringGetLength(the_string: *const std::ffi::c_void) -> isize;
+    fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
+    fn CFStringGetCString(
+        the_string: *const std::ffi::c_void,
+        buffer: *mut u8,
+        buffer_size: isize,
+        encoding: u32,
+    ) -> u8;
+    fn CFArrayGetCount(the_array: *const std::ffi::c_void) -> isize;
+    fn CFArrayGetValueAtIndex(
+        the_array: *const std::ffi::c_void,
+        idx: isize,
+    ) -> *const std::ffi::c_void;
+}
+
+#[cfg(target_os = "macos")]
+const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+#[cfg(target_os = "macos")]
+const K_AX_VALUE_CGPOINT_TYPE: i32 = 1;
+#[cfg(target_os = "macos")]
+const K_AX_VALUE_CGSIZE_TYPE: i32 = 2;
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct AxPoint {
+    x: f64,
+    y: f64,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct AxSize {
+    width: f64,
+    height: f64,
+}
+
+#[cfg(target_os = "macos")]
+struct CfRef(*const std::ffi::c_void);
+
+#[cfg(target_os = "macos")]
+impl CfRef {
+    fn from_owned(ptr: *const std::ffi::c_void) -> Option<Self> {
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self(ptr))
+        }
+    }
+
+    fn from_borrowed(ptr: *const std::ffi::c_void) -> Option<Self> {
+        if ptr.is_null() {
+            None
+        } else {
+            unsafe { Some(Self(CFRetain(ptr))) }
+        }
+    }
+
+    fn from_str(s: &str) -> Option<Self> {
+        let ptr = unsafe {
+            CFStringCreateWithBytes(
+                std::ptr::null(),
+                s.as_ptr(),
+                s.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            )
+        };
+        Self::from_owned(ptr)
+    }
+
+    fn as_rust_string(&self) -> Option<String> {
+        unsafe {
+            if CFGetTypeID(self.0) != CFStringGetTypeID() {
+                return None;
+            }
+            let len = CFStringGetLength(self.0);
+            if len <= 0 {
+                return Some(String::new());
+            }
+            let max_size = CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) + 1;
+            if max_size <= 0 || max_size > 64 * 1024 {
+                return None;
+            }
+            let mut buf = vec![0u8; max_size as usize];
+            if CFStringGetCString(
+                self.0,
+                buf.as_mut_ptr(),
+                max_size,
+                K_CF_STRING_ENCODING_UTF8,
+            ) == 0
+            {
+                return None;
+            }
+            let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            String::from_utf8(buf[..nul].to_vec()).ok()
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for CfRef {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CFRelease(self.0) };
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn ax_copy_attr(elem: &CfRef, attr: &CfRef) -> Option<CfRef> {
+    let mut out: *const std::ffi::c_void = std::ptr::null();
+    let err = unsafe { AXUIElementCopyAttributeValue(elem.0, attr.0, &mut out) };
+    if err == 0 {
+        CfRef::from_owned(out)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn ax_copy_bool(elem: &CfRef, attr: &CfRef) -> bool {
+    let Some(val) = ax_copy_attr(elem, attr) else {
+        return false;
+    };
+    unsafe { CFGetTypeID(val.0) == CFBooleanGetTypeID() && CFBooleanGetValue(val.0) != 0 }
+}
+
+#[cfg(target_os = "macos")]
+fn ax_copy_point(elem: &CfRef, attr: &CfRef) -> Option<AxPoint> {
+    let val = ax_copy_attr(elem, attr)?;
+    let mut pt = AxPoint::default();
+    let ok = unsafe {
+        AXValueGetValue(
+            val.0,
+            K_AX_VALUE_CGPOINT_TYPE,
+            (&mut pt as *mut AxPoint).cast(),
+        ) != 0
+    };
+    ok.then_some(pt)
+}
+
+#[cfg(target_os = "macos")]
+fn ax_copy_size(elem: &CfRef, attr: &CfRef) -> Option<AxSize> {
+    let val = ax_copy_attr(elem, attr)?;
+    let mut sz = AxSize::default();
+    let ok = unsafe {
+        AXValueGetValue(
+            val.0,
+            K_AX_VALUE_CGSIZE_TYPE,
+            (&mut sz as *mut AxSize).cast(),
+        ) != 0
+    };
+    ok.then_some(sz)
+}
+
+#[cfg(target_os = "macos")]
+fn read_focused_window_hint_macos(pid: i32) -> WindowFocusHint {
+    use std::collections::{HashSet, VecDeque};
+
+    if pid <= 0 || !unsafe { AXIsProcessTrusted() } {
+        return WindowFocusHint::default();
+    }
+    let Some(app_elem) = CfRef::from_owned(unsafe { AXUIElementCreateApplication(pid) }) else {
+        return WindowFocusHint::default();
+    };
+    let Some(k_focused_win) = CfRef::from_str("AXFocusedWindow") else {
+        return WindowFocusHint::default();
+    };
+    let Some(k_main_win) = CfRef::from_str("AXMainWindow") else {
+        return WindowFocusHint::default();
+    };
+    let Some(k_title) = CfRef::from_str("AXTitle") else {
+        return WindowFocusHint::default();
+    };
+    let Some(k_value) = CfRef::from_str("AXValue") else {
+        return WindowFocusHint::default();
+    };
+    let Some(k_desc) = CfRef::from_str("AXDescription") else {
+        return WindowFocusHint::default();
+    };
+    let Some(k_role) = CfRef::from_str("AXRole") else {
+        return WindowFocusHint::default();
+    };
+    let Some(k_selected) = CfRef::from_str("AXSelected") else {
+        return WindowFocusHint::default();
+    };
+    let Some(k_focused) = CfRef::from_str("AXFocused") else {
+        return WindowFocusHint::default();
+    };
+    let Some(k_position) = CfRef::from_str("AXPosition") else {
+        return WindowFocusHint::default();
+    };
+    let Some(k_size) = CfRef::from_str("AXSize") else {
+        return WindowFocusHint::default();
+    };
+    let Some(k_children) = CfRef::from_str("AXChildren") else {
+        return WindowFocusHint::default();
+    };
+
+    let Some(win_elem) =
+        ax_copy_attr(&app_elem, &k_focused_win).or_else(|| ax_copy_attr(&app_elem, &k_main_win))
+    else {
+        return WindowFocusHint::default();
+    };
+
+    let window_title = ax_copy_attr(&win_elem, &k_title)
+        .and_then(|v| v.as_rust_string())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let win_pos = ax_copy_point(&win_elem, &k_position).unwrap_or_default();
+    let win_size = ax_copy_size(&win_elem, &k_size).unwrap_or(AxSize {
+        width: 1200.0,
+        height: 800.0,
+    });
+    let main_pane_min_x = win_pos.x + (win_size.width * 0.20).clamp(180.0, 260.0);
+    let header_max_y = win_pos.y + 170.0;
+
+    let mut primary_texts = Vec::new();
+    let mut visible_texts = Vec::new();
+    let mut seen_primary = HashSet::new();
+    let mut seen_visible = HashSet::new();
+    let mut queue: VecDeque<(CfRef, u8, bool)> = VecDeque::new();
+    queue.push_back((win_elem, 0, false));
+
+    const MAX_NODES: usize = 1200;
+    const MAX_DEPTH: u8 = 14;
+    const MAX_PRIMARY: usize = 80;
+    const MAX_VISIBLE: usize = 160;
+    let mut visited = 0usize;
+
+    while let Some((node, depth, ancestor_selected)) = queue.pop_front() {
+        if visited >= MAX_NODES {
+            break;
+        }
+        visited += 1;
+
+        let is_selected = ancestor_selected
+            || (depth > 0 && (ax_copy_bool(&node, &k_selected) || ax_copy_bool(&node, &k_focused)));
+
+        if depth > 0 {
+            let role = ax_copy_attr(&node, &k_role)
+                .and_then(|v| v.as_rust_string())
+                .unwrap_or_default();
+            let pos = ax_copy_point(&node, &k_position);
+            let in_main_pane = pos.is_some_and(|p| p.x >= main_pane_min_x);
+            let in_header_band = pos.is_some_and(|p| p.y <= header_max_y);
+            let is_primary = is_selected
+                || (in_main_pane && in_header_band)
+                || (in_main_pane && role == "AXHeading");
+
+            for attr in [&k_title, &k_value, &k_desc] {
+                if let Some(val) = ax_copy_attr(&node, attr).and_then(|v| v.as_rust_string()) {
+                    let trimmed = val.trim();
+                    let char_len = trimmed.chars().count();
+                    if !(2..=200).contains(&char_len) {
+                        continue;
+                    }
+                    if is_primary {
+                        if primary_texts.len() < MAX_PRIMARY
+                            && seen_primary.insert(trimmed.to_string())
+                        {
+                            primary_texts.push(trimmed.to_string());
+                        }
+                    } else if visible_texts.len() < MAX_VISIBLE
+                        && seen_visible.insert(trimmed.to_string())
+                    {
+                        visible_texts.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+
+        if depth >= MAX_DEPTH {
+            continue;
+        }
+        if let Some(children) = ax_copy_attr(&node, &k_children) {
+            unsafe {
+                if CFGetTypeID(children.0) == CFArrayGetTypeID() {
+                    let count = CFArrayGetCount(children.0).min(80);
+                    for i in 0..count {
+                        if let Some(child) =
+                            CfRef::from_borrowed(CFArrayGetValueAtIndex(children.0, i))
+                        {
+                            queue.push_back((child, depth + 1, is_selected));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    WindowFocusHint {
+        window_title,
+        primary_texts,
+        visible_texts,
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -230,9 +614,20 @@ if (!app) {
     }
 
     fn spawn_ghostty(&self, cwd: &str, command: &str) -> Result<()> {
+        if spawn_ghostty_via_applescript(cwd, command).is_ok() {
+            return Ok(());
+        }
         let args = build_ghostty_args(cwd, command);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         run_checked("open", &arg_refs)
+    }
+
+    fn spawn_terminal(&self, terminal: TerminalApp, cwd: &str, command: &str) -> Result<()> {
+        match terminal {
+            TerminalApp::Ghostty => self.spawn_ghostty(cwd, command),
+            TerminalApp::ITerm2 => spawn_iterm2_via_applescript(cwd, command),
+            TerminalApp::Terminal => spawn_apple_terminal_via_applescript(cwd, command),
+        }
     }
 
     fn open_accessibility_settings(&self) -> Result<()> {
@@ -252,6 +647,10 @@ if (!app) {
         codex_sessions_root: &std::path::Path,
     ) -> ActiveTerminalHint {
         detect_ghostty_active_session_hint(pid, codex_sessions_root)
+    }
+
+    fn focused_window_hint(&self, pid: i32) -> WindowFocusHint {
+        read_focused_window_hint_macos(pid)
     }
 }
 
@@ -406,13 +805,33 @@ fn newest_codex_writer_lock_session_id(codex_sessions_root: &std::path::Path) ->
     best.map(|(_, id)| id)
 }
 
+pub(crate) fn parse_ps_rows(stdout: &str) -> Vec<(i32, i32, String)> {
+    let mut rows = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim_start();
+        let Some(first_ws) = trimmed.find(char::is_whitespace) else {
+            continue;
+        };
+        let pid_str = &trimmed[..first_ws];
+        let after_pid = trimmed[first_ws..].trim_start();
+        let (ppid_str, args) = match after_pid.find(char::is_whitespace) {
+            Some(ws) => (&after_pid[..ws], after_pid[ws..].trim()),
+            None => (after_pid, ""),
+        };
+        if let (Ok(pid), Ok(ppid)) = (pid_str.parse::<i32>(), ppid_str.parse::<i32>()) {
+            rows.push((pid, ppid, args.to_string()));
+        }
+    }
+    rows
+}
+
 #[cfg(target_os = "macos")]
 pub fn detect_ghostty_active_session_hint(
-    ghostty_pid: i32,
+    terminal_pid: i32,
     codex_sessions_root: &std::path::Path,
 ) -> ActiveTerminalHint {
     let Ok(output) = Command::new("ps")
-        .args(["-eo", "pid=,ppid=,args="])
+        .args(["-axww", "-o", "pid=,ppid=,args="])
         .output()
     else {
         return ActiveTerminalHint::default();
@@ -421,27 +840,24 @@ pub fn detect_ghostty_active_session_hint(
         return ActiveTerminalHint::default();
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut rows = Vec::new();
-    for line in stdout.lines() {
-        let trimmed = line.trim_start();
-        let mut parts = trimmed.splitn(3, char::is_whitespace);
-        let Some(pid_str) = parts.next() else {
-            continue;
-        };
-        let Some(rest) = parts.next().map(str::trim_start) else {
-            continue;
-        };
-        let mut rest_parts = rest.splitn(2, char::is_whitespace);
-        let Some(ppid_str) = rest_parts.next() else {
-            continue;
-        };
-        let args = rest_parts.next().unwrap_or("").trim().to_string();
-        if let (Ok(pid), Ok(ppid)) = (pid_str.parse::<i32>(), ppid_str.parse::<i32>()) {
-            rows.push((pid, ppid, args));
-        }
-    }
+    let rows = parse_ps_rows(&stdout);
 
-    let Some((child_pid, mut hint)) = extract_terminal_hint_from_ps_rows(ghostty_pid, &rows) else {
+    // Search descendants of the focused terminal PID first; for iTerm2 (whose shells live under
+    // detached `iTermServer` daemons with ppid=1), also check `iTermServer` roots when needed.
+    let found = extract_terminal_hint_from_ps_rows(terminal_pid, &rows).or_else(|| {
+        let is_iterm = rows
+            .iter()
+            .find(|(pid, _, _)| *pid == terminal_pid)
+            .is_some_and(|(_, _, args)| args.to_ascii_lowercase().contains("iterm"));
+        if !is_iterm {
+            return None;
+        }
+        rows.iter()
+            .filter(|(_, _, args)| args.contains("iTermServer"))
+            .find_map(|(srv_pid, _, _)| extract_terminal_hint_from_ps_rows(*srv_pid, &rows))
+    });
+
+    let Some((child_pid, mut hint)) = found else {
         return ActiveTerminalHint::default();
     };
     if hint.session_id.is_none() {
@@ -585,6 +1001,100 @@ pub fn build_shell_resume_command(harness: HarnessKind, session_id: &str) -> Res
     }
 }
 
+#[cfg(target_os = "macos")]
+fn build_terminal_shell_line(cwd: &str, command: &str) -> String {
+    let trimmed_cmd = command.trim();
+    if cwd.is_empty() {
+        trimmed_cmd.to_string()
+    } else {
+        let quoted_cwd = posix_shell_quote(cwd);
+        if trimmed_cmd.is_empty() {
+            format!("cd {quoted_cwd}")
+        } else {
+            format!("cd {quoted_cwd} && {trimmed_cmd}")
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_iterm2_via_applescript(cwd: &str, command: &str) -> Result<()> {
+    const SCRIPT: &str = r#"on run argv
+  set shellLine to item 1 of argv
+  tell application id "com.googlecode.iterm2"
+    activate
+    set newWin to (create window with default profile)
+    if shellLine is not "" then
+      tell current session of newWin
+        write text shellLine
+      end tell
+    end if
+  end tell
+end run"#;
+    let shell_line = build_terminal_shell_line(cwd, command);
+    let out = Command::new("osascript")
+        .args(["-e", SCRIPT, "--", &shell_line])
+        .output()?;
+    if !out.status.success() {
+        return Err(MacOsError::CommandFailed {
+            program: "osascript".to_string(),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_apple_terminal_via_applescript(cwd: &str, command: &str) -> Result<()> {
+    const SCRIPT: &str = r#"on run argv
+  set shellLine to item 1 of argv
+  tell application id "com.apple.Terminal"
+    activate
+    do script shellLine
+  end tell
+end run"#;
+    let shell_line = build_terminal_shell_line(cwd, command);
+    let out = Command::new("osascript")
+        .args(["-e", SCRIPT, "--", &shell_line])
+        .output()?;
+    if !out.status.success() {
+        return Err(MacOsError::CommandFailed {
+            program: "osascript".to_string(),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_ghostty_via_applescript(cwd: &str, command: &str) -> Result<()> {
+    const SCRIPT: &str = r#"on run argv
+  set targetCwd to item 1 of argv
+  set targetInput to item 2 of argv
+  tell application id "com.mitchellh.ghostty"
+    set cfg to new surface configuration
+    if targetCwd is not "" then
+      set initial working directory of cfg to targetCwd
+    end if
+    if targetInput is not "" then
+      set initial input of cfg to targetInput & linefeed
+    end if
+    set win to new window with configuration cfg
+    activate window win
+    activate
+  end tell
+end run"#;
+    let out = Command::new("osascript")
+        .args(["-e", SCRIPT, "--", cwd, command.trim()])
+        .output()?;
+    if !out.status.success() {
+        return Err(MacOsError::CommandFailed {
+            program: "osascript".to_string(),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    Ok(())
+}
+
 pub fn build_ghostty_args(cwd: &str, command: &str) -> Vec<String> {
     let trimmed_cmd = command.trim();
     let mut args = vec![
@@ -593,26 +1103,23 @@ pub fn build_ghostty_args(cwd: &str, command: &str) -> Vec<String> {
         "--args".to_string(),
     ];
 
-    let shell_script = if cwd.is_empty() {
-        if trimmed_cmd.is_empty() {
-            "exec /bin/zsh".to_string()
-        } else {
-            format!("{trimmed_cmd}; exec /bin/zsh")
-        }
-    } else {
+    if !cwd.is_empty() {
         args.push(format!("--working-directory={cwd}"));
-        let quoted_cwd = posix_shell_quote(cwd);
-        if trimmed_cmd.is_empty() {
-            format!("cd {quoted_cwd}; exec /bin/zsh")
-        } else {
-            format!("cd {quoted_cwd} && {trimmed_cmd}; exec /bin/zsh")
-        }
-    };
+    }
 
-    args.push("-e".to_string());
-    args.push("/bin/zsh".to_string());
-    args.push("-ic".to_string());
-    args.push(shell_script);
+    if !trimmed_cmd.is_empty() {
+        let shell_script = if cwd.is_empty() {
+            format!("{trimmed_cmd}; exec /bin/zsh -il")
+        } else {
+            let quoted_cwd = posix_shell_quote(cwd);
+            format!("cd {quoted_cwd} && {trimmed_cmd}; exec /bin/zsh -il")
+        };
+        let quoted_script = posix_shell_quote(&shell_script);
+        // Pass as a single `--initial-command=` config flag rather than `-e /bin/zsh`
+        // so macOS `open` / Ghostty never mistakes `/bin/zsh` for an executable file to open.
+        args.push(format!("--initial-command=shell:/bin/zsh -ic {quoted_script}"));
+    }
+
     args
 }
 
@@ -720,6 +1227,152 @@ fn tokenize_cmdline(line: &str) -> Vec<String> {
     tokens
 }
 
+pub fn is_terminal_app(app: &FrontmostApp) -> bool {
+    let bid = app.bundle_id.to_ascii_lowercase();
+    let name = app.name.to_ascii_lowercase();
+    bid.contains("ghostty")
+        || name.contains("ghostty")
+        || bid == "com.googlecode.iterm2"
+        || bid.contains("iterm")
+        || name.contains("iterm")
+        || bid == "com.apple.terminal"
+        || name == "terminal"
+        || bid.contains("dev.warp")
+        || name == "warp"
+        || bid.contains("wezterm")
+        || name.contains("wezterm")
+        || bid.contains("kovidgoyal.kitty")
+        || name == "kitty"
+        || bid.contains("alacritty")
+        || name.contains("alacritty")
+        || bid.contains("microsoft.vscode")
+        || name.contains("visual studio code")
+        || name == "code"
+}
+
+pub fn is_codex_desktop_app(app: &FrontmostApp) -> bool {
+    let bid = app.bundle_id.to_ascii_lowercase();
+    let name = app.name.to_ascii_lowercase();
+    bid == CODEX_DESKTOP_BUNDLE_ID
+        || bid.contains("openai.codex")
+        || name == "codex"
+        || name.contains("codex desktop")
+}
+
+pub fn is_claude_desktop_app(app: &FrontmostApp) -> bool {
+    let bid = app.bundle_id.to_ascii_lowercase();
+    let name = app.name.to_ascii_lowercase();
+    bid == CLAUDE_DESKTOP_BUNDLE_ID
+        || bid.contains("anthropic.claude")
+        || name == "claude"
+        || name.contains("claude desktop")
+}
+
+pub fn is_gui_chat_host(app: &FrontmostApp) -> bool {
+    let bid = app.bundle_id.to_ascii_lowercase();
+    let name = app.name.to_ascii_lowercase();
+    bid.contains("antigravity")
+        || name.contains("antigravity")
+        || bid == CURSOR_BUNDLE_ID
+        || bid.contains("cursor")
+        || name.contains("cursor")
+        || name.contains("grok build")
+        || is_codex_desktop_app(app)
+        || is_claude_desktop_app(app)
+}
+
+pub fn app_matches_harness(app: &FrontmostApp, harness: HarnessKind) -> bool {
+    let bid = app.bundle_id.to_ascii_lowercase();
+    let name = app.name.to_ascii_lowercase();
+    match harness {
+        HarnessKind::Antigravity => bid.contains("antigravity") || name.contains("antigravity"),
+        HarnessKind::Cursor => {
+            bid == CURSOR_BUNDLE_ID
+                || bid.contains("cursor")
+                || name.contains("cursor")
+                || name.contains("grok build")
+        }
+        HarnessKind::Claude => is_terminal_app(app) || is_claude_desktop_app(app),
+        HarnessKind::Codex => is_terminal_app(app) || is_codex_desktop_app(app),
+    }
+}
+
+pub fn default_app_for_harness_with_terminal(
+    harness: HarnessKind,
+    terminal: TerminalApp,
+) -> FrontmostApp {
+    match harness {
+        HarnessKind::Antigravity => FrontmostApp {
+            bundle_id: ANTIGRAVITY_BUNDLE_ID.to_string(),
+            pid: 0,
+            name: "Antigravity".to_string(),
+        },
+        HarnessKind::Cursor => FrontmostApp {
+            bundle_id: CURSOR_BUNDLE_ID.to_string(),
+            pid: 0,
+            name: "Cursor".to_string(),
+        },
+        HarnessKind::Claude | HarnessKind::Codex => terminal.as_frontmost_app(),
+    }
+}
+
+pub fn default_app_for_harness(harness: HarnessKind) -> FrontmostApp {
+    default_app_for_harness_with_terminal(harness, TerminalApp::Ghostty)
+}
+
+/// Resolve the effective target application & matched session id for feedback dispatch.
+///
+/// - When NoteFork was summoned from a host app compatible with the viewed session's harness
+///   (any supported terminal or Codex/Claude Desktop for Claude/Codex, Antigravity for Antigravity,
+///   Cursor/Grok Build for Cursor), keep the captured `summoned_app` so feedback pastes right back
+///   into the app the user summoned from.
+/// - When NoteFork was summoned from an unrelated app (e.g., Chrome, Finder, Slack), from a
+///   different harness, or without a captured app, route feedback to the viewed session's
+///   canonical host harness app (or configured default terminal for Claude/Codex).
+pub fn resolve_dispatch_target_with_terminal(
+    viewed_harness: Option<HarnessKind>,
+    summoned_app: Option<FrontmostApp>,
+    summoned_session_id: Option<String>,
+    viewed_session_id: &str,
+    default_terminal: TerminalApp,
+) -> (Option<FrontmostApp>, Option<String>) {
+    let Some(harness) = viewed_harness else {
+        return (summoned_app, summoned_session_id);
+    };
+    if let Some(app) = summoned_app.as_ref() {
+        if app_matches_harness(app, harness) {
+            // For GUI chat apps (Antigravity / Cursor / Codex Desktop / Claude Desktop),
+            // only enforce mismatch guard when we positively identified the exact open chat.
+            if summoned_session_id.is_none() && is_gui_chat_host(app) {
+                return (summoned_app, Some(viewed_session_id.to_string()));
+            }
+            return (summoned_app, summoned_session_id);
+        }
+    }
+    (
+        Some(default_app_for_harness_with_terminal(
+            harness,
+            default_terminal,
+        )),
+        Some(viewed_session_id.to_string()),
+    )
+}
+
+pub fn resolve_dispatch_target(
+    viewed_harness: Option<HarnessKind>,
+    summoned_app: Option<FrontmostApp>,
+    summoned_session_id: Option<String>,
+    viewed_session_id: &str,
+) -> (Option<FrontmostApp>, Option<String>) {
+    resolve_dispatch_target_with_terminal(
+        viewed_harness,
+        summoned_app,
+        summoned_session_id,
+        viewed_session_id,
+        TerminalApp::Ghostty,
+    )
+}
+
 pub fn is_session_mismatch(
     viewed_session_id: &str,
     summoned_session_id: Option<&str>,
@@ -764,17 +1417,11 @@ pub fn dispatch_feedback_with_hook(
     if !driver.is_accessibility_trusted() {
         let target_app = req.summoned_app.as_ref().map(|a| a.name.clone());
         let (copied, message) = match driver.set_clipboard(&req.formatted_text) {
-            Ok(()) => {
-                if let Some(ref app) = req.summoned_app {
-                    on_before_switch();
-                    let _ = driver.activate_app(&app.bundle_id);
-                }
-                (
-                    true,
-                    "macOS Accessibility permission is required for auto-paste. Feedback was copied to clipboard."
-                        .to_string(),
-                )
-            }
+            Ok(()) => (
+                true,
+                "macOS Accessibility permission is required for auto-paste. Feedback was copied to clipboard."
+                    .to_string(),
+            ),
             Err(err) => (
                 false,
                 format!(
@@ -982,16 +1629,17 @@ mod tests {
         assert_eq!(args[1], "Ghostty.app");
         assert_eq!(args[2], "--args");
         assert_eq!(args[3], "--working-directory=/Users/a b/c'd/笔记");
-        assert_eq!(args[4], "-e");
-        assert_eq!(args[5], "/bin/zsh");
-        assert_eq!(args[6], "-ic");
-        assert_eq!(
-            args[7],
-            "cd '/Users/a b/c'\\''d/笔记' && claude --resume abc; exec /bin/zsh"
+        assert!(
+            !args.iter().any(|a| a == "-e" || a == "/bin/zsh"),
+            "must never pass bare `-e /bin/zsh` args that trigger macOS file-open prompts"
         );
+        let initial_cmd = args[4]
+            .strip_prefix("--initial-command=shell:")
+            .expect("uses --initial-command=shell:");
+        assert!(initial_cmd.starts_with("/bin/zsh -ic "));
 
         let syntax = Command::new("/bin/sh")
-            .args(["-n", "-c", &args[7]])
+            .args(["-n", "-c", initial_cmd])
             .output()
             .expect("run sh -n");
         assert!(
@@ -1011,8 +1659,13 @@ mod tests {
 
         let bare_args = build_ghostty_args("/Users/a b/c'd/笔记", "");
         assert_eq!(
-            bare_args[7],
-            "cd '/Users/a b/c'\\''d/笔记'; exec /bin/zsh"
+            bare_args,
+            vec![
+                "-na",
+                "Ghostty.app",
+                "--args",
+                "--working-directory=/Users/a b/c'd/笔记"
+            ]
         );
     }
 
@@ -1038,7 +1691,10 @@ mod tests {
 
         let state = driver.state.lock().unwrap();
         assert_eq!(state.clipboard_writes, vec!["Review feedback: fix bug"]);
-        assert_eq!(state.activated_apps, vec![GHOSTTY_BUNDLE_ID]);
+        assert!(
+            state.activated_apps.is_empty(),
+            "overlay must stay visible (do not switch apps) when Accessibility is missing"
+        );
         assert!(
             state.paste_calls.is_empty(),
             "send_paste must NOT be called when Accessibility is missing"
@@ -1233,5 +1889,159 @@ mod tests {
         assert_eq!(cpid, 302);
         assert_eq!(chint.harness, Some(HarnessKind::Claude));
         assert_eq!(chint.session_id.as_deref(), Some("claude-abc-123"));
+    }
+
+    #[test]
+    fn resolve_dispatch_target_routes_non_harness_summon_to_viewed_session_harness() {
+        let chrome = FrontmostApp {
+            bundle_id: "com.google.Chrome".to_string(),
+            pid: 500,
+            name: "Google Chrome".to_string(),
+        };
+        let ghostty = FrontmostApp {
+            bundle_id: GHOSTTY_BUNDLE_ID.to_string(),
+            pid: 501,
+            name: "Ghostty".to_string(),
+        };
+        let grok_build = FrontmostApp {
+            bundle_id: CURSOR_BUNDLE_ID.to_string(),
+            pid: 502,
+            name: "Grok Build".to_string(),
+        };
+
+        // Summoned from Chrome while viewing Cursor -> routes directly to Cursor (never Chrome)
+        let (target, sid) =
+            resolve_dispatch_target(Some(HarnessKind::Cursor), Some(chrome.clone()), None, "cur-1");
+        assert_eq!(target.as_ref().map(|a| a.bundle_id.as_str()), Some(CURSOR_BUNDLE_ID));
+        assert_eq!(target.as_ref().map(|a| a.name.as_str()), Some("Cursor"));
+        assert_eq!(sid.as_deref(), Some("cur-1"));
+
+        // Summoned from Chrome while viewing Antigravity -> routes to Antigravity
+        let (target, sid) = resolve_dispatch_target(
+            Some(HarnessKind::Antigravity),
+            Some(chrome.clone()),
+            None,
+            "agy-1",
+        );
+        assert_eq!(
+            target.as_ref().map(|a| a.bundle_id.as_str()),
+            Some(ANTIGRAVITY_BUNDLE_ID)
+        );
+        assert_eq!(target.as_ref().map(|a| a.name.as_str()), Some("Antigravity"));
+        assert_eq!(sid.as_deref(), Some("agy-1"));
+
+        // Summoned from Chrome while viewing Codex -> routes to Ghostty
+        let (target, sid) =
+            resolve_dispatch_target(Some(HarnessKind::Codex), Some(chrome), None, "codex-1");
+        assert_eq!(
+            target.as_ref().map(|a| a.bundle_id.as_str()),
+            Some(GHOSTTY_BUNDLE_ID)
+        );
+        assert_eq!(target.as_ref().map(|a| a.name.as_str()), Some("Ghostty"));
+        assert_eq!(sid.as_deref(), Some("codex-1"));
+
+        // Summoned from Ghostty (running s-other) while viewing Claude s-viewed -> preserves mismatch guard
+        let (target, sid) = resolve_dispatch_target(
+            Some(HarnessKind::Claude),
+            Some(ghostty),
+            Some("s-other".to_string()),
+            "s-viewed",
+        );
+        assert_eq!(target.as_ref().map(|a| a.name.as_str()), Some("Ghostty"));
+        assert_eq!(sid.as_deref(), Some("s-other"));
+
+        // Summoned from Grok Build (Cursor bundle ID) while viewing Cursor -> preserves "Grok Build" name
+        let (target, sid) = resolve_dispatch_target(
+            Some(HarnessKind::Cursor),
+            Some(grok_build),
+            Some("cur-1".to_string()),
+            "cur-1",
+        );
+        assert_eq!(target.as_ref().map(|a| a.name.as_str()), Some("Grok Build"));
+        assert_eq!(sid.as_deref(), Some("cur-1"));
+
+        // Summoned from Antigravity with non-exact match (summoned_session_id == None) ->
+        // does NOT trigger bogus session mismatch guard when sending to viewed Antigravity chat
+        let agy = FrontmostApp {
+            bundle_id: ANTIGRAVITY_BUNDLE_ID.to_string(),
+            pid: 503,
+            name: "Antigravity".to_string(),
+        };
+        let (target, sid) =
+            resolve_dispatch_target(Some(HarnessKind::Antigravity), Some(agy), None, "agy-copied");
+        assert_eq!(target.as_ref().map(|a| a.name.as_str()), Some("Antigravity"));
+        assert_eq!(sid.as_deref(), Some("agy-copied"));
+
+        // Summoned from iTerm2 / Warp / VS Code while viewing Codex -> keeps that exact terminal
+        let iterm2 = FrontmostApp {
+            bundle_id: ITERM2_BUNDLE_ID.to_string(),
+            pid: 504,
+            name: "iTerm2".to_string(),
+        };
+        let (target, sid) = resolve_dispatch_target_with_terminal(
+            Some(HarnessKind::Codex),
+            Some(iterm2),
+            Some("codex-1".to_string()),
+            "codex-1",
+            TerminalApp::Ghostty,
+        );
+        assert_eq!(target.as_ref().map(|a| a.name.as_str()), Some("iTerm2"));
+        assert_eq!(sid.as_deref(), Some("codex-1"));
+
+        // Summoned from Codex Desktop with non-exact match -> keeps Codex Desktop without false mismatch
+        let codex_desktop = FrontmostApp {
+            bundle_id: CODEX_DESKTOP_BUNDLE_ID.to_string(),
+            pid: 505,
+            name: "Codex".to_string(),
+        };
+        let (target, sid) = resolve_dispatch_target_with_terminal(
+            Some(HarnessKind::Codex),
+            Some(codex_desktop.clone()),
+            None,
+            "codex-2",
+            TerminalApp::Ghostty,
+        );
+        assert_eq!(target.as_ref().map(|a| a.bundle_id.as_str()), Some(CODEX_DESKTOP_BUNDLE_ID));
+        assert_eq!(sid.as_deref(), Some("codex-2"));
+
+        // Codex Desktop does NOT match Claude session -> falls back to configured default terminal
+        let (target, _) = resolve_dispatch_target_with_terminal(
+            Some(HarnessKind::Claude),
+            Some(codex_desktop),
+            None,
+            "claude-1",
+            TerminalApp::ITerm2,
+        );
+        assert_eq!(target.as_ref().map(|a| a.name.as_str()), Some("iTerm2"));
+        assert_eq!(target.as_ref().map(|a| a.bundle_id.as_str()), Some(ITERM2_BUNDLE_ID));
+    }
+
+    #[test]
+    fn parse_ps_rows_preserves_multi_space_padding_and_full_command_args() {
+        let raw_ps = "\
+ 4863     1 /System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal
+93670     1 /Applications/Ghostty.app/Contents/MacOS/ghostty
+93672 93670 /usr/bin/login -flp wenzhang /bin/bash --noprofile --norc -c exec -l /bin/zsh
+93674 93672 -/bin/zsh
+14468 93674 codex resume 01a278eb-95d3-7ee2-af0a-805ac2ad95b1 --dangerously-bypass-approvals-and-sandbox
+24344     1 /Users/wenzhang/.codex/bin/codex app-server daemon pid-update-loop
+";
+        let rows = parse_ps_rows(raw_ps);
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[0].0, 4863);
+        assert_eq!(rows[0].1, 1);
+        assert!(rows[0].2.ends_with("Terminal"));
+
+        let (pid, hint) =
+            extract_terminal_hint_from_ps_rows(93670, &rows).expect("detects codex under Ghostty");
+        assert_eq!(pid, 14468);
+        assert_eq!(hint.harness, Some(HarnessKind::Codex));
+        assert_eq!(
+            hint.session_id.as_deref(),
+            Some("01a278eb-95d3-7ee2-af0a-805ac2ad95b1")
+        );
+
+        // Terminal.app (4863) has no running CLI children -> returns None (not Ghostty's codex)
+        assert!(extract_terminal_hint_from_ps_rows(4863, &rows).is_none());
     }
 }

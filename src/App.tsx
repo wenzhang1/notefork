@@ -7,9 +7,10 @@ import {
   type ReactNode,
 } from "react";
 import { useI18n, normalizeLang } from "./i18n";
+import { AboutModal } from "./components/AboutModal";
 import { BranchModal } from "./components/BranchModal";
-import { BranchTree } from "./components/BranchTree";
-import { DraftCommentsSidebar } from "./components/DraftCommentsSidebar";
+import { BranchTree, type DeleteBranchOptions } from "./components/BranchTree";
+import { DraftCommentsSidebar, type SidebarScope } from "./components/DraftCommentsSidebar";
 import { MarkdownReader } from "./components/MarkdownReader";
 import { PendingLinkBanner } from "./components/PendingLinkBanner";
 import { SettingsModal } from "./components/SettingsModal";
@@ -22,10 +23,16 @@ import {
   DEFAULT_FEEDBACK_TEMPLATE_ZH,
   formatFeedbackPrompt,
 } from "./lib/feedbackFormatter";
-import { sortDraftAnnotations } from "./lib/formatters";
+import {
+  isGuiChatHost,
+  resolveDispatchTarget,
+  sortDraftAnnotations,
+} from "./lib/formatters";
 import { tauriApi } from "./lib/tauriApi";
 import type {
   Annotation,
+  AppUpdateStatus,
+  Bookmark,
   BranchEdge,
   BranchLaunchResult,
   OverlayContext,
@@ -36,6 +43,7 @@ import type {
   Turn,
   TurnOutlineItem,
   TurnStepsPayload,
+  UpdateCheckResult,
   UserPreferences,
 } from "./types/domain";
 
@@ -46,6 +54,11 @@ const DEFAULT_PREFERENCES: UserPreferences = {
   feedback_template_en: DEFAULT_FEEDBACK_TEMPLATE_EN,
   feedback_template_zh: DEFAULT_FEEDBACK_TEMPLATE_ZH,
   hide_dock_icon: true,
+  default_terminal: "ghostty",
+  auto_expand_on_scroll: false,
+  hide_on_blur: true,
+  window_draggable: true,
+  locked_session_id: null,
 };
 
 interface ToastMessage {
@@ -142,11 +155,18 @@ export function App({
   >({});
   const [isLoadingDetail, setIsLoadingDetail] = useState<boolean>(false);
   const [annotations, setAnnotations] = useState<Annotation[]>([]);
+  const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
   const [preferences, setPreferences] = useState<UserPreferences>(DEFAULT_PREFERENCES);
   const [overlayContext, setOverlayContext] = useState<OverlayContext | null>(null);
 
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
+  const [commentScope, setCommentScope] = useState<SidebarScope>("turn");
+  const [uncheckedDraftIds, setUncheckedDraftIds] = useState<Set<string>>(
+    () => new Set(),
+  );
   const [activeAnnotationId, setActiveAnnotationId] = useState<string | null>(null);
+  const [activeBookmarkId, setActiveBookmarkId] = useState<string | null>(null);
+  const [lockedSessionId, setLockedSessionId] = useState<string | null>(null);
   const [scrollRequestNonce, setScrollRequestNonce] = useState(0);
   const [clearNoteNonce, setClearNoteNonce] = useState(0);
   const [autoEnter, setAutoEnter] = useState(false);
@@ -155,6 +175,7 @@ export function App({
   const [accessibilityMissing, setAccessibilityMissing] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [returningSessionId, setReturningSessionId] = useState<string | null>(null);
+  const [deletingBranchId, setDeletingBranchId] = useState<string | null>(null);
   const [commentPopoverOpen, setCommentPopoverOpen] = useState(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
 
@@ -162,9 +183,14 @@ export function App({
   const [branchTargetTurn, setBranchTargetTurn] = useState<Turn | null>(null);
   const [worktreesOpen, setWorktreesOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [aboutOpen, setAboutOpen] = useState(false);
   const [latestCandidateSessionId, setLatestCandidateSessionId] = useState<string | null>(
     null,
   );
+  const [appVersion, setAppVersion] = useState<string>("0.2.0");
+  const [updateStatus, setUpdateStatus] = useState<AppUpdateStatus>("idle");
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const selectedSessionRef = useRef<SessionSummary | null>(null);
@@ -179,6 +205,8 @@ export function App({
   const detailRequestSeqRef = useRef<number>(0);
   const toastTimerRef = useRef<number | null>(null);
   const popoverOpenRef = useRef(false);
+  const lockedSessionIdRef = useRef<string | null>(null);
+  const manualCheckUpdateRef = useRef<() => void>(() => {});
   const tRef = useRef(t);
 
   selectedSessionRef.current = selectedSession;
@@ -191,6 +219,7 @@ export function App({
   hasLaterTurnsRef.current = hasLaterTurns;
   isLoadingTurnWindowRef.current = isLoadingTurnWindow;
   popoverOpenRef.current = commentPopoverOpen;
+  lockedSessionIdRef.current = lockedSessionId;
   tRef.current = t;
 
   const fetchSessionPage = useCallback(
@@ -591,6 +620,15 @@ export function App({
     }
   }, []);
 
+  const loadSessionBookmarks = useCallback(async (sessionId: string) => {
+    try {
+      const list = await tauriApi.listBookmarks(sessionId);
+      setBookmarks(Array.isArray(list) ? list : []);
+    } catch {
+      setBookmarks([]);
+    }
+  }, []);
+
   // Initial bootstrap load (lazily fetches first 10 sessions)
   useEffect(() => {
     let cancelled = false;
@@ -636,11 +674,42 @@ export function App({
       setPreferences(loadedPrefs);
       setLang(normalizeLang(loadedPrefs.language));
       setAutoEnter(Boolean(loadedPrefs.auto_enter));
+      const initialLock = loadedPrefs.locked_session_id ?? null;
+      setLockedSessionId(initialLock);
+      lockedSessionIdRef.current = initialLock;
       setOverlayContext(loadedCtx);
 
-      const initial = pickInitialSession(loadedSessions, loadedCtx);
-      if (initial) {
+      let lockedSession: SessionSummary | null = null;
+      if (initialLock) {
+        lockedSession =
+          loadedSessions.find((s) => s.id === initialLock) ?? null;
+        if (!lockedSession) {
+          try {
+            const searchPage = await fetchSessionPage("all", 0, 5, initialLock);
+            lockedSession =
+              searchPage.sessions.find((s) => s.id === initialLock) ?? null;
+            if (lockedSession && !cancelled) {
+              setSessions([lockedSession, ...loadedSessions]);
+            }
+          } catch {
+            // Fall back to regular initial selection below.
+          }
+        }
+      }
+
+      const initial =
+        lockedSession ?? pickInitialSession(loadedSessions, loadedCtx);
+      if (initial && !cancelled) {
         setSelectedSession(initial);
+      }
+
+      try {
+        const ver = await tauriApi.getAppVersion();
+        if (!cancelled && typeof ver === "string" && ver.trim().length > 0) {
+          setAppVersion(ver.trim());
+        }
+      } catch {
+        // Ignore in test/browser mocks without get_app_version_cmd.
       }
     })();
 
@@ -648,6 +717,43 @@ export function App({
       cancelled = true;
     };
   }, [setLang, fetchSessionPage]);
+
+  // Silent background update check (3s after mount + every 6 hours)
+  useEffect(() => {
+    let cancelled = false;
+    const runSilentCheck = async () => {
+      try {
+        const res = await tauriApi.checkForUpdate();
+        if (cancelled || !res || typeof res.has_update !== "boolean") {
+          return;
+        }
+        setUpdateInfo(res);
+        setAppVersion(res.current_version);
+        if (res.has_update) {
+          setUpdateStatus((prev) =>
+            prev === "downloading" || prev === "ready" ? prev : "available",
+          );
+        } else {
+          setUpdateStatus((prev) =>
+            prev === "downloading" || prev === "ready" ? prev : "up_to_date",
+          );
+        }
+      } catch {
+        // Silent failure on background check (offline or test environment).
+      }
+    };
+    const initialTimer = window.setTimeout(() => {
+      void runSilentCheck();
+    }, 3000);
+    const intervalId = window.setInterval(() => {
+      void runSilentCheck();
+    }, 6 * 60 * 60 * 1000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(initialTimer);
+      window.clearInterval(intervalId);
+    };
+  }, []);
 
   // Refetch first 10 sessions when harness filter or search query changes
   const isFirstFilterMountRef = useRef(true);
@@ -716,16 +822,21 @@ export function App({
     if (!selectedSessionRefForLoad) {
       setSessionDetail(null);
       setAnnotations([]);
+      setBookmarks([]);
       setIsLoadingDetail(false);
       return;
     }
     setMismatchPending(false);
     setAccessibilityMissing(false);
     setActiveAnnotationId(null);
+    setActiveBookmarkId(null);
+    setCommentScope("turn");
+    setUncheckedDraftIds(new Set());
     void loadSessionDetail(selectedSessionRefForLoad, false);
     void loadSessionAnnotations(selectedSessionRefForLoad.id);
+    void loadSessionBookmarks(selectedSessionRefForLoad.id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedSessionId, loadSessionDetail, loadSessionAnnotations]);
+  }, [selectedSessionId, loadSessionDetail, loadSessionAnnotations, loadSessionBookmarks]);
 
   // Live Tauri event subscriptions
   useEffect(() => {
@@ -784,10 +895,21 @@ export function App({
         }
         setOverlayContext(ctx);
 
-        // Immediately switch to the detected active session (Antigravity chat or Ghostty Codex/Claude)
-        // even if the user previously filtered the picker to another harness.
+        // Switch to the detected active session when:
+        //  1) we positively identified the exact session in the focused window (session_match_exact), OR
+        //  2) the user is currently viewing a different harness (or no session).
+        // If detection was only an mtime fallback guess and the user is already viewing a session
+        // of the same harness, keep the user's current selection instead of yanking them away.
         const directTarget = ctx.summoned_session ?? null;
-        if (directTarget && !popoverOpenRef.current) {
+        const isSessionLocked = Boolean(lockedSessionIdRef.current);
+        const shouldAutoSwitch =
+          !isSessionLocked &&
+          Boolean(directTarget) &&
+          !popoverOpenRef.current &&
+          (ctx.session_match_exact !== false ||
+            !selectedSessionRef.current ||
+            selectedSessionRef.current.harness !== directTarget?.harness);
+        if (directTarget && shouldAutoSwitch) {
           if (
             harnessFilterRef.current !== "all" &&
             harnessFilterRef.current !== directTarget.harness
@@ -800,6 +922,7 @@ export function App({
         try {
           const limit = Math.max(SESSION_PAGE_SIZE, sessionsCountRef.current);
           const effectiveFilter =
+            !isSessionLocked &&
             directTarget &&
             harnessFilterRef.current !== "all" &&
             harnessFilterRef.current !== directTarget.harness
@@ -830,8 +953,20 @@ export function App({
           setHasMoreSessions(freshPage.has_more);
           setBranchEdges(freshEdges);
           setPendingLinks(freshLinks);
-          if (!popoverOpenRef.current) {
-            if (directTarget) {
+          if (!popoverOpenRef.current && isSessionLocked) {
+            const lockedId = lockedSessionIdRef.current;
+            if (lockedId && selectedSessionRef.current?.id !== lockedId) {
+              const lockedMatch = freshSessions.find((s) => s.id === lockedId);
+              if (lockedMatch) {
+                setSelectedSession(lockedMatch);
+              } else {
+                syncSelectedSession(freshSessions);
+              }
+            } else {
+              syncSelectedSession(freshSessions);
+            }
+          } else if (!popoverOpenRef.current && !isSessionLocked) {
+            if (directTarget && shouldAutoSwitch) {
               const refreshed =
                 freshSessions.find((s) => s.id === directTarget.id) ??
                 directTarget;
@@ -885,6 +1020,46 @@ export function App({
         return;
       }
       unlisteners.push(unlistenCandidate);
+
+      const unlistenAbout = await tauriApi.onTrayOpenAbout(() => {
+        if (!active) {
+          return;
+        }
+        setSettingsOpen(false);
+        setWorktreesOpen(false);
+        setAboutOpen(true);
+      });
+      if (!active) {
+        unlistenAbout();
+        return;
+      }
+      unlisteners.push(unlistenAbout);
+
+      const unlistenSettings = await tauriApi.onTrayOpenSettings(() => {
+        if (!active) {
+          return;
+        }
+        setAboutOpen(false);
+        setWorktreesOpen(false);
+        setSettingsOpen(true);
+      });
+      if (!active) {
+        unlistenSettings();
+        return;
+      }
+      unlisteners.push(unlistenSettings);
+
+      const unlistenCheckUpdate = await tauriApi.onTrayCheckUpdate(() => {
+        if (!active) {
+          return;
+        }
+        manualCheckUpdateRef.current();
+      });
+      if (!active) {
+        unlistenCheckUpdate();
+        return;
+      }
+      unlisteners.push(unlistenCheckUpdate);
     };
 
     void register();
@@ -921,6 +1096,11 @@ export function App({
         setSettingsOpen(false);
         return;
       }
+      if (aboutOpen) {
+        event.preventDefault();
+        setAboutOpen(false);
+        return;
+      }
       if (mismatchPending) {
         event.preventDefault();
         setMismatchPending(false);
@@ -938,6 +1118,7 @@ export function App({
     branchTargetTurn,
     worktreesOpen,
     settingsOpen,
+    aboutOpen,
     mismatchPending,
     commentPopoverOpen,
   ]);
@@ -1012,9 +1193,73 @@ export function App({
     [annotations, turnIndexById],
   );
 
-  const sentCount = useMemo(
-    () => annotations.filter((ann) => ann.status === "sent").length,
-    [annotations],
+  const sentAnnotations = useMemo(
+    () =>
+      sortDraftAnnotations(
+        annotations.filter((ann) => ann.status === "sent"),
+        turnIndexById,
+      ),
+    [annotations, turnIndexById],
+  );
+
+  const sentCount = sentAnnotations.length;
+
+  const activeTurnIndex = useMemo(() => {
+    if (!activeTurnId) {
+      return null;
+    }
+    return turnIndexById[activeTurnId] ?? null;
+  }, [activeTurnId, turnIndexById]);
+
+  const scopedDraftAnnotations = useMemo(
+    () =>
+      commentScope === "turn" && activeTurnId
+        ? draftAnnotations.filter((ann) => ann.turn_id === activeTurnId)
+        : draftAnnotations,
+    [commentScope, activeTurnId, draftAnnotations],
+  );
+
+  const scopedSentAnnotations = useMemo(
+    () =>
+      commentScope === "turn" && activeTurnId
+        ? sentAnnotations.filter((ann) => ann.turn_id === activeTurnId)
+        : sentAnnotations,
+    [commentScope, activeTurnId, sentAnnotations],
+  );
+
+  const selectedScopedDraftAnnotations = useMemo(
+    () =>
+      scopedDraftAnnotations.filter((ann) => !uncheckedDraftIds.has(ann.id)),
+    [scopedDraftAnnotations, uncheckedDraftIds],
+  );
+
+  const handleToggleDraftSelected = useCallback((annotationId: string) => {
+    setUncheckedDraftIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(annotationId)) {
+        next.delete(annotationId);
+      } else {
+        next.add(annotationId);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleToggleAllDraftsSelected = useCallback(
+    (annotationIds: string[], selected: boolean) => {
+      setUncheckedDraftIds((prev) => {
+        const next = new Set(prev);
+        for (const id of annotationIds) {
+          if (selected) {
+            next.delete(id);
+          } else {
+            next.add(id);
+          }
+        }
+        return next;
+      });
+    },
+    [],
   );
 
   const commentCountsByTurn = useMemo(() => {
@@ -1104,14 +1349,21 @@ export function App({
   const handleSelectTurn = useCallback(
     (turn: TurnOutlineItem) => {
       setActiveTurnId(turn.id);
+      setScrollRequestNonce((n) => n + 1);
       void focusTurnInWindow(turn.id, turn.index);
     },
     [focusTurnInWindow],
   );
 
+  const handleActiveTurnChange = useCallback((turnId: string) => {
+    setActiveTurnId(turnId);
+  }, []);
+
   const handleSelectAnnotation = useCallback(
     (annotationId: string) => {
+      setActiveBookmarkId(null);
       setActiveAnnotationId(annotationId);
+      setCommentScope((prev) => (prev === "bookmarks" ? "turn" : prev));
       setScrollRequestNonce((n) => n + 1);
       const target = annotations.find((a) => a.id === annotationId);
       if (target) {
@@ -1123,6 +1375,7 @@ export function App({
 
   const handleLocateAnnotation = useCallback(
     (annotation: Annotation) => {
+      setActiveBookmarkId(null);
       setActiveTurnId(annotation.turn_id);
       setActiveAnnotationId(annotation.id);
       const targetIndex = turnIndexById[annotation.turn_id];
@@ -1136,6 +1389,253 @@ export function App({
     },
     [focusTurnInWindow, turnIndexById],
   );
+
+  const handleSelectBookmark = useCallback(
+    (bookmarkId: string) => {
+      setActiveAnnotationId(null);
+      setActiveBookmarkId(bookmarkId);
+      setCommentScope("bookmarks");
+      setScrollRequestNonce((n) => n + 1);
+      const target = bookmarks.find((b) => b.id === bookmarkId);
+      if (target) {
+        setActiveTurnId(target.turn_id);
+      }
+    },
+    [bookmarks],
+  );
+
+  const handleLocateBookmark = useCallback(
+    (bookmark: Bookmark) => {
+      setActiveAnnotationId(null);
+      setActiveTurnId(bookmark.turn_id);
+      setActiveBookmarkId(bookmark.id);
+      const targetIndex = turnIndexById[bookmark.turn_id];
+      if (targetIndex !== undefined && !document.getElementById(`turn-${bookmark.turn_id}`)) {
+        void focusTurnInWindow(bookmark.turn_id, targetIndex, () => {
+          setScrollRequestNonce((n) => n + 1);
+        });
+      } else {
+        setScrollRequestNonce((n) => n + 1);
+      }
+    },
+    [focusTurnInWindow, turnIndexById],
+  );
+
+  const handleCreateBookmark = useCallback(
+    async (anchor: TextAnchor, note: string) => {
+      const current = selectedSessionRef.current;
+      if (!current) {
+        return;
+      }
+      const bookmark: Bookmark = {
+        id: `bm-${createAnnotationId()}`,
+        session_id: current.id,
+        turn_id: anchor.turn_id,
+        quote: anchor.quote,
+        prefix: anchor.prefix,
+        suffix: anchor.suffix,
+        start_offset: anchor.start_offset,
+        end_offset: anchor.end_offset,
+        note,
+        created_at: new Date().toISOString(),
+      };
+      setBookmarks((prev) => [...prev, bookmark]);
+      setActiveTurnId(bookmark.turn_id);
+      setActiveAnnotationId(null);
+      setActiveBookmarkId(bookmark.id);
+      try {
+        await tauriApi.saveBookmark(bookmark);
+        showToast(t("toast.bookmarkSaved"));
+      } catch (err) {
+        setBookmarks((prev) => prev.filter((item) => item.id !== bookmark.id));
+        showToast(t("toast.error", { error: String(err) }), "error");
+      }
+    },
+    [showToast, t],
+  );
+
+  const handleUpdateBookmark = useCallback(
+    async (bookmark: Bookmark, newNote: string) => {
+      const updated: Bookmark = { ...bookmark, note: newNote };
+      setBookmarks((prev) =>
+        prev.map((item) => (item.id === bookmark.id ? updated : item)),
+      );
+      try {
+        await tauriApi.saveBookmark(updated);
+      } catch (err) {
+        setBookmarks((prev) =>
+          prev.map((item) => (item.id === bookmark.id ? bookmark : item)),
+        );
+        showToast(t("toast.error", { error: String(err) }), "error");
+      }
+    },
+    [showToast, t],
+  );
+
+  const handleDeleteBookmark = useCallback(
+    async (bookmarkId: string) => {
+      const previous = bookmarks;
+      setBookmarks((prev) => prev.filter((item) => item.id !== bookmarkId));
+      setActiveBookmarkId((prev) => (prev === bookmarkId ? null : prev));
+      try {
+        await tauriApi.deleteBookmark(bookmarkId);
+        showToast(t("toast.bookmarkDeleted"));
+      } catch (err) {
+        setBookmarks(previous);
+        showToast(t("toast.error", { error: String(err) }), "error");
+      }
+    },
+    [bookmarks, showToast, t],
+  );
+
+  const handleJumpToLatest = useCallback(() => {
+    const current = selectedSessionRef.current;
+    if (!current) {
+      return;
+    }
+    void loadSessionDetail(current, false);
+  }, [loadSessionDetail]);
+
+  const handleToggleLockById = useCallback(
+    async (sessionId: string, title: string) => {
+      const nextId = lockedSessionIdRef.current === sessionId ? null : sessionId;
+      setLockedSessionId(nextId);
+      lockedSessionIdRef.current = nextId;
+      setPreferences((prev) => ({ ...prev, locked_session_id: nextId }));
+      try {
+        await tauriApi.setLockedSession(nextId);
+      } catch {
+        // Non-fatal persistence error; keep local lock active.
+      }
+      if (nextId) {
+        showToast(t("toast.sessionLocked", { title: title || sessionId }));
+      } else {
+        showToast(t("toast.sessionUnlocked"));
+      }
+    },
+    [showToast, t],
+  );
+
+  const handleToggleLockSession = useCallback(
+    (session: SessionSummary) => {
+      void handleToggleLockById(session.id, session.title || session.id);
+    },
+    [handleToggleLockById],
+  );
+
+  const handleToggleLockBranch = useCallback(
+    (sessionId: string, label: string) => {
+      void handleToggleLockById(sessionId, label);
+    },
+    [handleToggleLockById],
+  );
+
+  const handleStartWindowDrag = useCallback(() => {
+    void tauriApi.startWindowDrag().catch(() => {
+      // Ignore in browser/test environments without a native Tauri window.
+    });
+  }, []);
+
+  const handleManualCheckForUpdate = useCallback(async () => {
+    setUpdateStatus("checking");
+    setUpdateError(null);
+    try {
+      const res = await tauriApi.checkForUpdate();
+      if (!res || typeof res.has_update !== "boolean") {
+        setUpdateStatus("idle");
+        return;
+      }
+      setUpdateInfo(res);
+      setAppVersion(res.current_version);
+      if (res.has_update) {
+        setUpdateStatus("available");
+      } else {
+        setUpdateStatus("up_to_date");
+        showToast(t("toast.updateUpToDate", { version: res.current_version }));
+      }
+    } catch (err) {
+      setUpdateStatus("idle");
+      showToast(t("toast.updateCheckFailed", { error: String(err) }), "error");
+    }
+  }, [showToast, t]);
+
+  const handleDownloadUpdate = useCallback(async () => {
+    if (!updateInfo || !updateInfo.asset_name || !updateInfo.asset_url) {
+      return;
+    }
+    setUpdateStatus("downloading");
+    setUpdateError(null);
+    try {
+      await tauriApi.downloadUpdate(
+        updateInfo.latest_version,
+        updateInfo.asset_name,
+        updateInfo.asset_url,
+        updateInfo.checksums_url,
+      );
+      setUpdateStatus("ready");
+      showToast(t("toast.updateReady", { version: updateInfo.latest_version }));
+    } catch (err) {
+      setUpdateError(String(err));
+      setUpdateStatus("error");
+    }
+  }, [updateInfo, showToast, t]);
+
+  const handleApplyUpdate = useCallback(async () => {
+    try {
+      await tauriApi.applyUpdateAndRestart();
+    } catch (err) {
+      setUpdateError(String(err));
+      setUpdateStatus("error");
+      showToast(t("toast.error", { error: String(err) }), "error");
+    }
+  }, [showToast, t]);
+
+  const handleCopyUpdateCommand = useCallback(async () => {
+    if (!updateInfo?.install_command) {
+      return;
+    }
+    try {
+      await tauriApi.copyToClipboard(updateInfo.install_command);
+    } catch {
+      try {
+        await navigator.clipboard?.writeText(updateInfo.install_command);
+      } catch {
+        // Ignore clipboard permission errors in test environments.
+      }
+    }
+    showToast(t("toast.updateCommandCopied"));
+  }, [updateInfo, showToast, t]);
+
+  const handleRunUpdateInTerminal = useCallback(async () => {
+    try {
+      await tauriApi.runUpdateInTerminal();
+    } catch (err) {
+      showToast(t("toast.error", { error: String(err) }), "error");
+    }
+  }, [showToast, t]);
+
+  const handleOpenReleaseUrl = useCallback(async () => {
+    if (!updateInfo?.release_url) {
+      return;
+    }
+    try {
+      await tauriApi.openReleaseUrl(updateInfo.release_url);
+    } catch (err) {
+      showToast(t("toast.error", { error: String(err) }), "error");
+    }
+  }, [updateInfo, showToast, t]);
+
+  const handleOpenGitHubRepo = useCallback(async () => {
+    try {
+      await tauriApi.openReleaseUrl("https://github.com/wenzhang1/notefork");
+    } catch (err) {
+      showToast(t("toast.error", { error: String(err) }), "error");
+    }
+  }, [showToast, t]);
+
+  manualCheckUpdateRef.current = () => {
+    void handleManualCheckForUpdate();
+  };
 
   const handleCreateAnnotation = useCallback(
     async (anchor: TextAnchor, body: string) => {
@@ -1159,7 +1659,9 @@ export function App({
         sent_at: null,
       };
       setAnnotations((prev) => [...prev, ann]);
+      setActiveTurnId(ann.turn_id);
       setActiveAnnotationId(ann.id);
+      setCommentScope((prev) => (prev === "bookmarks" ? "turn" : prev));
       try {
         await tauriApi.saveAnnotation(ann);
       } catch (err) {
@@ -1192,6 +1694,14 @@ export function App({
     async (annotationId: string) => {
       const snapshot = annotations;
       setAnnotations((prev) => prev.filter((item) => item.id !== annotationId));
+      setUncheckedDraftIds((prev) => {
+        if (!prev.has(annotationId)) {
+          return prev;
+        }
+        const next = new Set(prev);
+        next.delete(annotationId);
+        return next;
+      });
       if (activeAnnotationId === annotationId) {
         setActiveAnnotationId(null);
       }
@@ -1205,6 +1715,40 @@ export function App({
     [annotations, activeAnnotationId, showToast, t],
   );
 
+  const handleRequeueAnnotation = useCallback(
+    async (ann: Annotation) => {
+      const updated: Annotation = {
+        ...ann,
+        status: "draft",
+        batch_id: null,
+        sent_at: null,
+      };
+      setAnnotations((prev) =>
+        prev.map((item) => (item.id === ann.id ? updated : item)),
+      );
+      setUncheckedDraftIds((prev) => {
+        if (!prev.has(ann.id)) {
+          return prev;
+        }
+        const next = new Set(prev);
+        next.delete(ann.id);
+        return next;
+      });
+      setActiveTurnId(ann.turn_id);
+      setActiveAnnotationId(ann.id);
+      try {
+        await tauriApi.saveAnnotation(updated);
+        showToast(t("toast.movedToDraft"));
+      } catch (err) {
+        setAnnotations((prev) =>
+          prev.map((item) => (item.id === ann.id ? ann : item)),
+        );
+        showToast(t("toast.error", { error: String(err) }), "error");
+      }
+    },
+    [showToast, t],
+  );
+
   const buildFormattedFeedback = useCallback(
     (note: string) => {
       const template =
@@ -1212,23 +1756,27 @@ export function App({
           ? preferences.feedback_template_zh
           : preferences.feedback_template_en;
       return formatFeedbackPrompt(
-        draftAnnotations,
+        selectedScopedDraftAnnotations,
         turnIndexById,
         note,
         template,
         lang,
       );
     },
-    [lang, preferences, draftAnnotations, turnIndexById],
+    [lang, preferences, selectedScopedDraftAnnotations, turnIndexById],
   );
 
   const handleCopyOnly = useCallback(
     async (note: string) => {
       const formatted = buildFormattedFeedback(note);
       try {
-        await navigator.clipboard?.writeText(formatted);
+        await tauriApi.copyToClipboard(formatted);
       } catch {
-        // Ignore clipboard permission errors in non-browser/test environments.
+        try {
+          await navigator.clipboard?.writeText(formatted);
+        } catch {
+          // Ignore clipboard permission errors in non-browser/test environments.
+        }
       }
       setMismatchPending(false);
       showToast(t("toast.feedbackCopied"));
@@ -1236,24 +1784,49 @@ export function App({
     [buildFormattedFeedback, showToast, t],
   );
 
+  const handleCopySessionId = useCallback(
+    async (sessionId: string) => {
+      try {
+        await tauriApi.copyToClipboard(sessionId);
+      } catch {
+        try {
+          await navigator.clipboard?.writeText(sessionId);
+        } catch {
+          // Ignore clipboard permission errors in non-browser/test environments.
+        }
+      }
+      showToast(t("toast.sessionIdCopied", { id: sessionId }));
+    },
+    [showToast, t],
+  );
+
   const dispatchDrafts = useCallback(
     async (forcePaste: boolean, note: string) => {
       if (!selectedSession) {
         return;
       }
+      const { targetAppName, matchesSummonedHarness } = resolveDispatchTarget(
+        selectedSession,
+        overlayContext,
+        preferences.default_terminal,
+      );
       const summonedId = overlayContext?.summoned_session_id;
-      const hasSummonedApp = Boolean(overlayContext?.summoned_app);
+      const isGuiChatHarness =
+        selectedSession.harness === "antigravity" ||
+        selectedSession.harness === "cursor" ||
+        isGuiChatHost(overlayContext?.summoned_app);
       if (
         !forcePaste &&
+        matchesSummonedHarness &&
         ((summonedId && selectedSession.id !== summonedId) ||
-          (!summonedId && hasSummonedApp))
+          (!summonedId && !isGuiChatHarness))
       ) {
         setMismatchPending(true);
         return;
       }
 
       const formatted = buildFormattedFeedback(note);
-      const draftIds = draftAnnotations.map((ann) => ann.id);
+      const draftIds = selectedScopedDraftAnnotations.map((ann) => ann.id);
       setIsSending(true);
       try {
         const result = await tauriApi.dispatchFeedback(
@@ -1262,6 +1835,7 @@ export function App({
           formatted,
           autoEnter,
           forcePaste,
+          selectedSession.harness,
         );
 
         if (result.status === "accessibility_missing") {
@@ -1301,13 +1875,23 @@ export function App({
               : item,
           ),
         );
+        setUncheckedDraftIds((prev) => {
+          if (prev.size === 0) {
+            return prev;
+          }
+          const next = new Set(prev);
+          for (const id of draftIds) {
+            next.delete(id);
+          }
+          return next;
+        });
         setClearNoteNonce((n) => n + 1);
         setMismatchPending(false);
         setAccessibilityMissing(false);
         setActiveAnnotationId(null);
         showToast(
           t("toast.feedbackSent", {
-            app: result.target_app ?? overlayContext?.summoned_app?.name ?? "app",
+            app: result.target_app ?? targetAppName ?? "app",
           }),
         );
       } catch (err) {
@@ -1319,8 +1903,9 @@ export function App({
     [
       selectedSession,
       overlayContext,
+      preferences.default_terminal,
       buildFormattedFeedback,
-      draftAnnotations,
+      selectedScopedDraftAnnotations,
       autoEnter,
       showToast,
       t,
@@ -1411,6 +1996,9 @@ export function App({
       } catch {
         // Ignore refresh failures; toast still surfaces launch status.
       }
+      if (result.accessibility_missing) {
+        setAccessibilityMissing(true);
+      }
       if (result.opening_prompt_copied) {
         showToast(t("toast.openingPromptCopied"));
       } else {
@@ -1463,9 +2051,92 @@ export function App({
       } catch {
         await refreshPendingLinks();
       }
-      showToast(t("toast.branchLinked", { label: pending.label }));
+      const appName = edge.harness === "cursor" ? "Cursor" : "Antigravity";
+      showToast(t("toast.branchLinked", { app: appName, label: pending.label }));
     },
     [refreshPendingLinks, showToast, syncSelectedSession, t],
+  );
+
+  const handleDeleteBranch = useCallback(
+    async (
+      childSessionId: string,
+      label: string,
+      options?: DeleteBranchOptions,
+    ) => {
+      setDeletingBranchId(childSessionId);
+      try {
+        const deletedEdge = branchEdges.find(
+          (edge) => edge.child_session_id === childSessionId,
+        );
+        const fallbackParentId =
+          deletedEdge?.parent_session_id ??
+          (selectedSessionRef.current?.id === childSessionId
+            ? selectedSessionRef.current.branch_parent_id
+            : null);
+        const cachedParent = fallbackParentId
+          ? sessions.find(
+              (s) => s.id === fallbackParentId && s.id !== childSessionId,
+            ) ?? null
+          : null;
+
+        await tauriApi.deleteBranchEdge(
+          childSessionId,
+          Boolean(options?.deleteLocalFile),
+          options?.filePath,
+          options?.harness,
+        );
+        if (lockedSessionIdRef.current === childSessionId) {
+          setLockedSessionId(null);
+          lockedSessionIdRef.current = null;
+          setPreferences((prev) => ({ ...prev, locked_session_id: null }));
+          void tauriApi.setLockedSession(null).catch(() => {});
+        }
+        const limit = Math.max(SESSION_PAGE_SIZE, sessionsCountRef.current);
+        const [freshPage, freshEdges] = await Promise.all([
+          fetchSessionPage(
+            harnessFilterRef.current,
+            0,
+            limit,
+            sessionSearchRef.current,
+          ),
+          tauriApi.listBranchEdges(),
+        ]);
+        const filteredFresh = freshPage.sessions.filter(
+          (s) => s.id !== childSessionId,
+        );
+        setSessions(filteredFresh);
+        setTotalSessions(freshPage.total);
+        setHasMoreSessions(freshPage.has_more);
+        setBranchEdges(freshEdges);
+        setSelectedSession((prev) => {
+          if (!prev) {
+            return filteredFresh[0] ?? null;
+          }
+          if (prev.id === childSessionId) {
+            if (fallbackParentId) {
+              const parentInPage = filteredFresh.find(
+                (s) => s.id === fallbackParentId,
+              );
+              if (parentInPage) {
+                return parentInPage;
+              }
+              if (cachedParent) {
+                return cachedParent;
+              }
+            }
+            return filteredFresh[0] ?? null;
+          }
+          const refreshed = filteredFresh.find((s) => s.id === prev.id);
+          return refreshed ?? prev;
+        });
+        showToast(t("toast.branchDeleted", { label }));
+      } catch (err) {
+        showToast(t("toast.error", { error: String(err) }), "error");
+      } finally {
+        setDeletingBranchId(null);
+      }
+    },
+    [branchEdges, fetchSessionPage, sessions, showToast, t],
   );
 
   const handlePendingLinkDismissed = useCallback(async () => {
@@ -1487,6 +2158,24 @@ export function App({
     [handleReturnToBranch],
   );
 
+  const handleDeleteBranchStable = useCallback(
+    (
+      childSessionId: string,
+      label: string,
+      options?: DeleteBranchOptions,
+    ) => {
+      void handleDeleteBranch(childSessionId, label, options);
+    },
+    [handleDeleteBranch],
+  );
+
+  const handleCopySessionIdStable = useCallback(
+    (sessionId: string) => {
+      void handleCopySessionId(sessionId);
+    },
+    [handleCopySessionId],
+  );
+
   const handleCreateAnnotationStable = useCallback(
     (anchor: TextAnchor, body: string) => {
       void handleCreateAnnotation(anchor, body);
@@ -1506,6 +2195,13 @@ export function App({
       void handleDeleteAnnotation(id);
     },
     [handleDeleteAnnotation],
+  );
+
+  const handleRequeueAnnotationStable = useCallback(
+    (ann: Annotation) => {
+      void handleRequeueAnnotation(ann);
+    },
+    [handleRequeueAnnotation],
   );
 
   const handleSendStable = useCallback(
@@ -1554,6 +2250,19 @@ export function App({
         onSearchChange={setSessionSearch}
         selectedSession={selectedSession}
         onSelectSession={handleSelectSession}
+        onCopySessionId={handleCopySessionIdStable}
+        lockedSessionId={lockedSessionId}
+        onToggleLockSession={handleToggleLockSession}
+        windowDraggable={preferences.window_draggable !== false}
+        onStartDrag={handleStartWindowDrag}
+        updateStatus={updateStatus}
+        updateInfo={updateInfo}
+        updateError={updateError}
+        onDownloadUpdate={() => void handleDownloadUpdate()}
+        onApplyUpdate={() => void handleApplyUpdate()}
+        onCopyUpdateCommand={() => void handleCopyUpdateCommand()}
+        onRunUpdateInTerminal={() => void handleRunUpdateInTerminal()}
+        onOpenReleaseUrl={() => void handleOpenReleaseUrl()}
         overlayContext={overlayContext}
         onToggleLang={handleToggleLangStable}
         onOpenWorktrees={handleOpenWorktrees}
@@ -1590,7 +2299,12 @@ export function App({
             selectedSession={selectedSession}
             onSelectSession={handleSelectSession}
             onReturnToBranch={handleReturnToBranchStable}
+            onCopySessionId={handleCopySessionIdStable}
+            lockedSessionId={lockedSessionId}
+            onToggleLockSession={handleToggleLockBranch}
+            onDeleteBranch={handleDeleteBranchStable}
             returningSessionId={returningSessionId}
+            deletingBranchId={deletingBranchId}
           />
           <TurnOutline
             turns={outlineItems}
@@ -1610,15 +2324,22 @@ export function App({
           isLoadingTurnWindow={isLoadingTurnWindow}
           loadedStepsByTurn={loadedStepsByTurn}
           annotations={annotations}
+          bookmarks={bookmarks}
           activeTurnId={activeTurnId}
           activeAnnotationId={activeAnnotationId}
+          activeBookmarkId={activeBookmarkId}
+          autoExpandOnScroll={Boolean(preferences.auto_expand_on_scroll)}
           scrollRequestNonce={scrollRequestNonce}
           isLoading={isLoadingDetail}
           onCreateAnnotation={handleCreateAnnotationStable}
+          onCreateBookmark={handleCreateBookmark}
           onSelectAnnotation={handleSelectAnnotation}
+          onSelectBookmark={handleSelectBookmark}
+          onActiveTurnChange={handleActiveTurnChange}
           onOpenBranchModal={handleOpenBranch}
           onLoadEarlierTurns={handleLoadEarlierTurns}
           onLoadNewerTurns={handleLoadNewerTurns}
+          onJumpToLatest={handleJumpToLatest}
           onLoadTurnSteps={handleLoadTurnSteps}
           onPopoverOpenChange={setCommentPopoverOpen}
           scrollContainerRef={scrollContainerRef}
@@ -1626,21 +2347,37 @@ export function App({
 
         {/* Right column: Draft Comments Sidebar */}
         <DraftCommentsSidebar
-          annotations={draftAnnotations}
+          annotations={scopedDraftAnnotations}
+          sentAnnotations={scopedSentAnnotations}
+          bookmarks={bookmarks}
           sentCount={sentCount}
+          commentScope={commentScope}
+          onCommentScopeChange={setCommentScope}
+          uncheckedDraftIds={uncheckedDraftIds}
+          onToggleDraftSelected={handleToggleDraftSelected}
+          onToggleAllDraftsSelected={handleToggleAllDraftsSelected}
+          activeTurnIndex={activeTurnIndex}
+          totalDraftCount={draftAnnotations.length}
+          totalSentCount={sentCount}
           turnIndexById={turnIndexById}
           activeAnnotationId={activeAnnotationId}
+          activeBookmarkId={activeBookmarkId}
           clearNoteNonce={clearNoteNonce}
           autoEnter={autoEnter}
           onAutoEnterChange={setAutoEnter}
           overlayContext={overlayContext}
           selectedSession={selectedSession}
+          defaultTerminal={preferences.default_terminal}
           mismatchPending={mismatchPending}
           accessibilityMissing={accessibilityMissing}
           isSending={isSending}
           onLocate={handleLocateAnnotation}
+          onLocateBookmark={handleLocateBookmark}
           onUpdateAnnotation={handleUpdateAnnotationStable}
+          onUpdateBookmark={handleUpdateBookmark}
           onDeleteAnnotation={handleDeleteAnnotationStable}
+          onDeleteBookmark={handleDeleteBookmark}
+          onRequeueAnnotation={handleRequeueAnnotationStable}
           onSend={handleSendStable}
           onCopyOnly={handleCopyOnlyStable}
           onPasteAnyway={handlePasteAnywayStable}
@@ -1688,6 +2425,8 @@ export function App({
                 ? preferences.feedback_template_zh
                 : preferences.feedback_template_en
             }
+            defaultTerminal={preferences.default_terminal}
+            summonedApp={overlayContext?.summoned_app ?? null}
             onClose={() => setBranchTargetTurn(null)}
             onLaunched={handleBranchLaunched}
           />
@@ -1700,6 +2439,7 @@ export function App({
           })
         ) : (
           <WorktreeManager
+            defaultTerminal={preferences.default_terminal}
             onClose={() => setWorktreesOpen(false)}
             onToast={showToast}
             onRemoved={handleWorktreeRemoved}
@@ -1716,10 +2456,26 @@ export function App({
         ) : (
           <SettingsModal
             preferences={preferences}
+            appVersion={appVersion}
+            updateStatus={updateStatus}
+            updateInfo={updateInfo}
+            onCheckForUpdate={() => void handleManualCheckForUpdate()}
             onSaved={handleSettingsSaved}
             onClose={() => setSettingsOpen(false)}
           />
         ))}
+
+      {aboutOpen && (
+        <AboutModal
+          appVersion={appVersion}
+          updateStatus={updateStatus}
+          updateInfo={updateInfo}
+          onCheckForUpdate={() => void handleManualCheckForUpdate()}
+          onApplyUpdate={() => void handleApplyUpdate()}
+          onOpenGitHub={() => void handleOpenGitHubRepo()}
+          onClose={() => setAboutOpen(false)}
+        />
+      )}
     </div>
   );
 }

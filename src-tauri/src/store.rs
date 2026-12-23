@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard};
@@ -7,7 +8,7 @@ use rusqlite::{params, Connection};
 use thiserror::Error;
 
 use crate::models::{
-    Annotation, AnnotationStatus, BranchEdge, BranchKind, HarnessKind, PendingLink,
+    Annotation, AnnotationStatus, Bookmark, BranchEdge, BranchKind, HarnessKind, PendingLink,
     UserPreferences, WorktreeRecord,
 };
 
@@ -63,6 +64,10 @@ CREATE TABLE IF NOT EXISTS branch_edges (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS dismissed_branches (
+    session_id TEXT PRIMARY KEY
+);
+
 CREATE TABLE IF NOT EXISTS pending_links (
     id TEXT PRIMARY KEY,
     parent_session_id TEXT NOT NULL,
@@ -82,6 +87,22 @@ CREATE TABLE IF NOT EXISTS worktrees (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS bookmarks (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    quote TEXT NOT NULL,
+    prefix TEXT NOT NULL,
+    suffix TEXT NOT NULL,
+    start_offset INTEGER NOT NULL,
+    end_offset INTEGER NOT NULL,
+    note TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_bookmarks_session
+    ON bookmarks (session_id);
+
 CREATE TABLE IF NOT EXISTS preferences (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     language TEXT NOT NULL,
@@ -89,7 +110,12 @@ CREATE TABLE IF NOT EXISTS preferences (
     auto_enter INTEGER NOT NULL,
     feedback_template_en TEXT NOT NULL,
     feedback_template_zh TEXT NOT NULL,
-    hide_dock_icon INTEGER NOT NULL
+    hide_dock_icon INTEGER NOT NULL,
+    default_terminal TEXT NOT NULL DEFAULT 'ghostty',
+    auto_expand_on_scroll INTEGER NOT NULL DEFAULT 0,
+    hide_on_blur INTEGER NOT NULL DEFAULT 1,
+    window_draggable INTEGER NOT NULL DEFAULT 1,
+    locked_session_id TEXT
 );
 "#;
 
@@ -99,11 +125,46 @@ fn parse_enum<T: FromStr<Err = String>>(kind: &'static str, value: String) -> Re
 
 fn init_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA_SQL)?;
+    let existing_cols: HashSet<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(preferences)")?;
+        let cols = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .collect();
+        cols
+    };
+    let migrations = [
+        (
+            "default_terminal",
+            "ALTER TABLE preferences ADD COLUMN default_terminal TEXT NOT NULL DEFAULT 'ghostty'",
+        ),
+        (
+            "auto_expand_on_scroll",
+            "ALTER TABLE preferences ADD COLUMN auto_expand_on_scroll INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "hide_on_blur",
+            "ALTER TABLE preferences ADD COLUMN hide_on_blur INTEGER NOT NULL DEFAULT 1",
+        ),
+        (
+            "window_draggable",
+            "ALTER TABLE preferences ADD COLUMN window_draggable INTEGER NOT NULL DEFAULT 1",
+        ),
+        (
+            "locked_session_id",
+            "ALTER TABLE preferences ADD COLUMN locked_session_id TEXT",
+        ),
+    ];
+    for (col, sql) in migrations {
+        if !existing_cols.contains(col) {
+            conn.execute(sql, [])?;
+        }
+    }
     let defaults = UserPreferences::default();
     conn.execute(
         "INSERT OR IGNORE INTO preferences
-         (id, language, hotkey, auto_enter, feedback_template_en, feedback_template_zh, hide_dock_icon)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)",
+         (id, language, hotkey, auto_enter, feedback_template_en, feedback_template_zh, hide_dock_icon, default_terminal, auto_expand_on_scroll, hide_on_blur, window_draggable, locked_session_id)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             defaults.language,
             defaults.hotkey,
@@ -111,6 +172,11 @@ fn init_schema(conn: &Connection) -> Result<()> {
             defaults.feedback_template_en,
             defaults.feedback_template_zh,
             i64::from(defaults.hide_dock_icon),
+            defaults.default_terminal,
+            i64::from(defaults.auto_expand_on_scroll),
+            i64::from(defaults.hide_on_blur),
+            i64::from(defaults.window_draggable),
+            defaults.locked_session_id,
         ],
     )?;
     Ok(())
@@ -263,9 +329,24 @@ impl Store {
     pub fn insert_branch_edge(&self, edge: &BranchEdge) -> Result<()> {
         let conn = self.lock()?;
         conn.execute(
+            "DELETE FROM dismissed_branches WHERE session_id = ?1",
+            params![edge.child_session_id],
+        )?;
+        conn.execute(
             "INSERT INTO branch_edges
              (child_session_id, parent_session_id, parent_turn_id, parent_turn_index, harness, branch_kind, label, notes, worktree_path, git_base_ref, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(child_session_id) DO UPDATE SET
+               parent_session_id = excluded.parent_session_id,
+               parent_turn_id = excluded.parent_turn_id,
+               parent_turn_index = excluded.parent_turn_index,
+               harness = excluded.harness,
+               branch_kind = excluded.branch_kind,
+               label = excluded.label,
+               notes = excluded.notes,
+               worktree_path = excluded.worktree_path,
+               git_base_ref = excluded.git_base_ref,
+               created_at = excluded.created_at",
             params![
                 edge.child_session_id,
                 edge.parent_session_id,
@@ -281,6 +362,32 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    pub fn delete_branch_edge(&self, child_session_id: &str) -> Result<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM branch_edges WHERE child_session_id = ?1",
+            params![child_session_id],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO dismissed_branches (session_id) VALUES (?1)",
+            params![child_session_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_dismissed_branch_ids(&self) -> Result<HashSet<String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare("SELECT session_id FROM dismissed_branches")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut ids = HashSet::new();
+        for row in rows {
+            ids.insert(row?);
+        }
+        Ok(ids)
     }
 
     pub fn list_branch_edges(&self) -> Result<Vec<BranchEdge>> {
@@ -446,16 +553,105 @@ impl Store {
         Ok(())
     }
 
+    pub fn upsert_bookmark(&self, bookmark: &Bookmark) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO bookmarks
+             (id, session_id, turn_id, quote, prefix, suffix, start_offset, end_offset, note, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+               session_id = excluded.session_id,
+               turn_id = excluded.turn_id,
+               quote = excluded.quote,
+               prefix = excluded.prefix,
+               suffix = excluded.suffix,
+               start_offset = excluded.start_offset,
+               end_offset = excluded.end_offset,
+               note = excluded.note,
+               created_at = excluded.created_at",
+            params![
+                bookmark.id,
+                bookmark.session_id,
+                bookmark.turn_id,
+                bookmark.quote,
+                bookmark.prefix,
+                bookmark.suffix,
+                bookmark.start_offset as i64,
+                bookmark.end_offset as i64,
+                bookmark.note,
+                bookmark.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_bookmarks(&self, session_id: &str) -> Result<Vec<Bookmark>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, turn_id, quote, prefix, suffix, start_offset, end_offset, note, created_at
+             FROM bookmarks
+             WHERE session_id = ?1
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            let start_raw: i64 = row.get(6)?;
+            let end_raw: i64 = row.get(7)?;
+            Ok(Bookmark {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                turn_id: row.get(2)?,
+                quote: row.get(3)?,
+                prefix: row.get(4)?,
+                suffix: row.get(5)?,
+                start_offset: usize::try_from(start_raw).unwrap_or(0),
+                end_offset: usize::try_from(end_raw).unwrap_or(0),
+                note: row.get(8)?,
+                created_at: row.get(9)?,
+            })
+        })?;
+        let mut bookmarks = Vec::new();
+        for row in rows {
+            bookmarks.push(row?);
+        }
+        Ok(bookmarks)
+    }
+
+    pub fn delete_bookmark(&self, id: &str) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute("DELETE FROM bookmarks WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn set_locked_session_id(&self, session_id: Option<&str>) -> Result<()> {
+        let conn = self.lock()?;
+        let normalized = session_id.map(str::trim).filter(|s| !s.is_empty());
+        conn.execute(
+            "UPDATE preferences SET locked_session_id = ?1 WHERE id = 1",
+            params![normalized],
+        )?;
+        Ok(())
+    }
+
     pub fn get_preferences(&self) -> Result<UserPreferences> {
         let conn = self.lock()?;
         let prefs = conn.query_row(
-            "SELECT language, hotkey, auto_enter, feedback_template_en, feedback_template_zh, hide_dock_icon
+            "SELECT language, hotkey, auto_enter, feedback_template_en, feedback_template_zh, hide_dock_icon, default_terminal, auto_expand_on_scroll, hide_on_blur, window_draggable, locked_session_id
              FROM preferences
              WHERE id = 1",
             [],
             |row| {
                 let auto_enter_raw: i64 = row.get(2)?;
                 let hide_dock_raw: i64 = row.get(5)?;
+                let default_terminal_raw: String = row
+                    .get::<_, Option<String>>(6)?
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "ghostty".to_string());
+                let auto_expand_raw: i64 = row.get(7)?;
+                let hide_on_blur_raw: i64 = row.get(8)?;
+                let draggable_raw: i64 = row.get(9)?;
+                let locked_session_id: Option<String> = row
+                    .get::<_, Option<String>>(10)?
+                    .filter(|s| !s.trim().is_empty());
                 Ok(UserPreferences {
                     language: row.get(0)?,
                     hotkey: row.get(1)?,
@@ -463,6 +659,11 @@ impl Store {
                     feedback_template_en: row.get(3)?,
                     feedback_template_zh: row.get(4)?,
                     hide_dock_icon: hide_dock_raw != 0,
+                    default_terminal: default_terminal_raw,
+                    auto_expand_on_scroll: auto_expand_raw != 0,
+                    hide_on_blur: hide_on_blur_raw != 0,
+                    window_draggable: draggable_raw != 0,
+                    locked_session_id,
                 })
             },
         )?;
@@ -471,17 +672,32 @@ impl Store {
 
     pub fn save_preferences(&self, prefs: &UserPreferences) -> Result<()> {
         let conn = self.lock()?;
+        let terminal = if prefs.default_terminal.trim().is_empty() {
+            "ghostty"
+        } else {
+            prefs.default_terminal.trim()
+        };
+        let locked = prefs
+            .locked_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         conn.execute(
             "INSERT INTO preferences
-             (id, language, hotkey, auto_enter, feedback_template_en, feedback_template_zh, hide_dock_icon)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
+             (id, language, hotkey, auto_enter, feedback_template_en, feedback_template_zh, hide_dock_icon, default_terminal, auto_expand_on_scroll, hide_on_blur, window_draggable, locked_session_id)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(id) DO UPDATE SET
                language = excluded.language,
                hotkey = excluded.hotkey,
                auto_enter = excluded.auto_enter,
                feedback_template_en = excluded.feedback_template_en,
                feedback_template_zh = excluded.feedback_template_zh,
-               hide_dock_icon = excluded.hide_dock_icon",
+               hide_dock_icon = excluded.hide_dock_icon,
+               default_terminal = excluded.default_terminal,
+               auto_expand_on_scroll = excluded.auto_expand_on_scroll,
+               hide_on_blur = excluded.hide_on_blur,
+               window_draggable = excluded.window_draggable,
+               locked_session_id = excluded.locked_session_id",
             params![
                 prefs.language,
                 prefs.hotkey,
@@ -489,6 +705,11 @@ impl Store {
                 prefs.feedback_template_en,
                 prefs.feedback_template_zh,
                 i64::from(prefs.hide_dock_icon),
+                terminal,
+                i64::from(prefs.auto_expand_on_scroll),
+                i64::from(prefs.hide_on_blur),
+                i64::from(prefs.window_draggable),
+                locked,
             ],
         )?;
         Ok(())
@@ -508,6 +729,11 @@ mod tests {
         assert_eq!(prefs.hotkey, "Option+Space");
         assert!(!prefs.auto_enter);
         assert!(prefs.hide_dock_icon);
+        assert_eq!(prefs.default_terminal, "ghostty");
+        assert!(!prefs.auto_expand_on_scroll);
+        assert!(prefs.hide_on_blur);
+        assert!(prefs.window_draggable);
+        assert!(prefs.locked_session_id.is_none());
         assert!(prefs.feedback_template_en.contains("{{items}}"));
         assert!(prefs.feedback_template_en.contains("{{note}}"));
         assert!(prefs.feedback_template_zh.contains("{{items}}"));
@@ -520,9 +746,34 @@ mod tests {
             feedback_template_en: "EN:\n{{items}}\n{{note}}".into(),
             feedback_template_zh: "ZH:\n{{items}}\n{{note}}".into(),
             hide_dock_icon: false,
+            default_terminal: "iterm2".into(),
+            auto_expand_on_scroll: true,
+            hide_on_blur: false,
+            window_draggable: false,
+            locked_session_id: Some("sess-locked-1".into()),
         };
         store.save_preferences(&updated).unwrap();
         assert_eq!(store.get_preferences().unwrap(), updated);
+
+        store.set_locked_session_id(None).unwrap();
+        assert!(store.get_preferences().unwrap().locked_session_id.is_none());
+
+        let bm = Bookmark {
+            id: "bm-1".into(),
+            session_id: "sess-1".into(),
+            turn_id: "turn-2".into(),
+            quote: "important decision".into(),
+            prefix: "Here is the ".into(),
+            suffix: " for v2.".into(),
+            start_offset: 12,
+            end_offset: 30,
+            note: "Key architecture note".into(),
+            created_at: "2026-12-23T05:00:00Z".into(),
+        };
+        store.upsert_bookmark(&bm).unwrap();
+        assert_eq!(store.list_bookmarks("sess-1").unwrap(), vec![bm]);
+        store.delete_bookmark("bm-1").unwrap();
+        assert!(store.list_bookmarks("sess-1").unwrap().is_empty());
     }
 
     #[test]
@@ -652,6 +903,22 @@ mod tests {
 
         store.clear_branch_worktree_path("/tmp/wt/try-grpc").unwrap();
         assert!(store.list_branch_edges().unwrap()[0].worktree_path.is_none());
+
+        // Deleting a branch edge removes it and records a dismissal tombstone
+        store.delete_branch_edge("child-1").unwrap();
+        assert!(store.list_branch_edges().unwrap().is_empty());
+        assert!(store
+            .list_dismissed_branch_ids()
+            .unwrap()
+            .contains("child-1"));
+
+        // Re-inserting clears the dismissal tombstone
+        store.insert_branch_edge(&edge).unwrap();
+        assert_eq!(store.list_branch_edges().unwrap().len(), 1);
+        assert!(!store
+            .list_dismissed_branch_ids()
+            .unwrap()
+            .contains("child-1"));
     }
 
     #[test]

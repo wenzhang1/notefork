@@ -903,4 +903,296 @@ describe("BranchModal, PendingLinkBanner, WorktreeManager & SettingsModal", () =
     });
     expect(mockInvoke).not.toHaveBeenCalledWith("hide_overlay_cmd", undefined);
   });
+
+  it("pending_link_banner_uses_cursor_copy_ignores_old_sessions_and_shows_accessibility_banner_on_branch_launch", async () => {
+    const user = userEvent.setup();
+    const cursorParent: SessionSummary = {
+      id: "sess-cursor-parent",
+      harness: "cursor",
+      title: "Current branch and commit",
+      cwd: "/Users/dev/project",
+      file_path: "/Users/dev/.cursor/projects/project/agent-transcripts/sess-cursor-parent/sess-cursor-parent.jsonl",
+      updated_at: "2026-12-22T10:00:00Z",
+      turn_count: 1,
+      last_context_tokens: 12000,
+      last_cache_read_tokens: null,
+      branch_parent_id: null,
+      branch_label: null,
+      worktree_path: null,
+    };
+    const cursorOldSession: SessionSummary = {
+      id: "sess-cursor-old",
+      harness: "cursor",
+      title: "Old Unrelated Cursor Chat",
+      cwd: "/Users/dev/project",
+      file_path: "/Users/dev/.cursor/projects/project/agent-transcripts/sess-cursor-old/sess-cursor-old.jsonl",
+      updated_at: "2026-12-22T09:00:00Z",
+      turn_count: 1,
+      last_context_tokens: 8000,
+      last_cache_read_tokens: null,
+      branch_parent_id: null,
+      branch_label: null,
+      worktree_path: null,
+    };
+    const cursorNewSession: SessionSummary = {
+      id: "sess-cursor-new",
+      harness: "cursor",
+      title: "Brand New Cursor Fork",
+      cwd: "/Users/dev/project",
+      file_path: "/Users/dev/.cursor/projects/project/agent-transcripts/sess-cursor-new/sess-cursor-new.jsonl",
+      updated_at: "2026-12-22T10:12:00Z",
+      turn_count: 1,
+      last_context_tokens: 4000,
+      last_cache_read_tokens: null,
+      branch_parent_id: null,
+      branch_label: null,
+      worktree_path: null,
+    };
+    const cursorPending: PendingLink = {
+      id: "pending-cursor-1",
+      parent_session_id: "sess-cursor-parent",
+      parent_turn_index: 1,
+      label: "测试分支",
+      notes: "",
+      created_at: "2026-12-22T10:10:00Z",
+    };
+
+    const state = createMockBackend({
+      sessions: [cursorParent, cursorOldSession],
+      pendingLinks: [cursorPending],
+      overlayContext: {
+        ...defaultOverlayContext,
+        summoned_session_id: "sess-cursor-parent",
+      },
+    });
+    const baseImpl = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_session_detail" && args?.file_path === cursorParent.file_path) {
+        return {
+          ...agyDetail,
+          summary: cursorParent,
+        };
+      }
+      if (cmd === "branch_session_cmd") {
+        return {
+          new_session_id: null,
+          branch_edge: null,
+          pending_link: cursorPending,
+          worktree: null,
+          handoff_markdown: "# Handoff",
+          handoff_exceeds_budget: false,
+          opening_prompt_copied: true,
+          accessibility_missing: true,
+          message: "Handoff copied to clipboard. Grant Accessibility permission.",
+        } satisfies BranchLaunchResult;
+      }
+      return baseImpl(cmd, args);
+    });
+
+    renderApp();
+
+    // Waiting state uses Cursor copy (never Antigravity) and excludes pre-existing older session
+    const waitingBanner = await screen.findByRole("region", {
+      name: /Waiting for new Cursor session/i,
+    });
+    expect(within(waitingBanner).queryByText(/Antigravity/i)).not.toBeInTheDocument();
+    expect(within(waitingBanner).queryByText(/Old Unrelated Cursor Chat/i)).not.toBeInTheDocument();
+    expect(within(waitingBanner).getByText(/Waiting for a new Cursor chat/i)).toBeInTheDocument();
+    expect(within(waitingBanner).getByRole("button", { name: /Link Branch/i })).toBeDisabled();
+
+    // Launching a Cursor branch when Accessibility is missing surfaces the Accessibility banner
+    const branchBtn = await screen.findByRole("button", {
+      name: /Branch from Turn #1/i,
+    });
+    await user.click(branchBtn);
+    const modal = await screen.findByRole("dialog", { name: /Branch from Turn #1/i });
+    expect(
+      within(modal).getByText(/Cursor branches use Context Handoff.*fork the session manually in Cursor/i),
+    ).toBeInTheDocument();
+    await user.click(within(modal).getByRole("button", { name: /Launch Branch/i }));
+    await waitFor(() => {
+      expect(
+        screen.getByText("Accessibility permission required for auto-paste"),
+      ).toBeInTheDocument();
+    });
+
+    // Once a new Cursor session appears after pending.created_at, banner switches to detected state
+    state.sessions = [cursorParent, cursorOldSession, cursorNewSession];
+    await act(async () => {
+      eventHandlers["pending-link-candidate"]?.({
+        payload: {
+          session_id: cursorNewSession.id,
+          path: cursorNewSession.file_path,
+        },
+      });
+    });
+
+    const detectedBanner = await screen.findByRole("region", {
+      name: /New Cursor session detected/i,
+    });
+    expect(within(detectedBanner).getByText(/Brand New Cursor Fork/i)).toBeInTheDocument();
+    expect(within(detectedBanner).getByRole("button", { name: /Link Branch/i })).toBeEnabled();
+  });
+
+  it("claude_and_codex_branch_modal_default_to_inline_resume_and_allow_new_window_opt_in", async () => {
+    const user = userEvent.setup();
+    createMockBackend({
+      sessions: [codexSession, claudeSession],
+      overlayContext: {
+        ...defaultOverlayContext,
+        summoned_session_id: codexSession.id,
+      },
+    });
+    renderApp();
+
+    const branchBtn = await screen.findByRole("button", {
+      name: /Branch from Turn #1/i,
+    });
+    await user.click(branchBtn);
+
+    const modal = await screen.findByRole("dialog", { name: /Branch from Turn #1/i });
+    const newWindowToggle = within(modal).getByRole("checkbox", {
+      name: /Open forked session in a new terminal window/i,
+    });
+    expect(newWindowToggle).not.toBeChecked();
+
+    // Default submission uses open_in_new_window: false (inline /resume paste)
+    await user.click(within(modal).getByRole("button", { name: /Launch Branch/i }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "branch_session_cmd",
+        expect.objectContaining({
+          req: expect.objectContaining({
+            harness: "codex",
+            open_in_new_window: false,
+          }),
+        }),
+      );
+    });
+
+    // Re-open modal and opt into new window
+    await user.click(branchBtn);
+    const modal2 = await screen.findByRole("dialog", { name: /Branch from Turn #1/i });
+    const newWindowToggle2 = within(modal2).getByRole("checkbox", {
+      name: /Open forked session in a new terminal window/i,
+    });
+    await user.click(newWindowToggle2);
+    expect(newWindowToggle2).toBeChecked();
+
+    await user.click(within(modal2).getByRole("button", { name: /Launch Branch/i }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "branch_session_cmd",
+        expect.objectContaining({
+          req: expect.objectContaining({
+            harness: "codex",
+            open_in_new_window: true,
+          }),
+        }),
+      );
+    });
+
+    // Switch to Claude Code session and verify same default inline /resume + opt-in new window
+    await user.click(screen.getByRole("button", { name: /Codex CLI Task/i }));
+    await user.click(
+      await screen.findByRole("button", { name: /Auth Refactor.*\/Users\/dev\/project/i }),
+    );
+    const claudeBranchBtn = await screen.findByRole("button", {
+      name: /Branch from Turn #3/i,
+    });
+    await user.click(claudeBranchBtn);
+    const claudeModal = await screen.findByRole("dialog", { name: /Branch from Turn #3/i });
+    const claudeNewWindowToggle = within(claudeModal).getByRole("checkbox", {
+      name: /Open forked session in a new terminal window/i,
+    });
+    expect(claudeNewWindowToggle).not.toBeChecked();
+    expect(
+      within(claudeModal).getByText(/pastes `\/resume <session_id>` into your current Claude Code dialog/i),
+    ).toBeInTheDocument();
+    await user.click(within(claudeModal).getByRole("button", { name: /Launch Branch/i }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "branch_session_cmd",
+        expect.objectContaining({
+          req: expect.objectContaining({
+            harness: "claude",
+            open_in_new_window: false,
+          }),
+        }),
+      );
+    });
+  });
+
+  it("settings_persists_default_terminal_and_desktop_host_routes_feedback_and_fork_hint", async () => {
+    const user = userEvent.setup();
+    createMockBackend({
+      sessions: [codexSession],
+      overlayContext: {
+        summoned_app: {
+          bundle_id: "com.openai.codex",
+          pid: 888,
+          name: "Codex",
+        },
+        summoned_session_id: null,
+        summoned_session: codexSession,
+        accessibility_trusted: true,
+      },
+    });
+    renderApp();
+
+    // Summoned from Codex Desktop -> send button targets Codex (not Ghostty)
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Send to Codex/i })).toBeInTheDocument();
+    });
+
+    // Open Settings and change default terminal + new behavior toggles
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    const settingsDialog = await screen.findByRole("dialog", { name: "Settings" });
+    const terminalSelect = within(settingsDialog).getByLabelText(/Default terminal/i);
+    await user.selectOptions(terminalSelect, "iterm2");
+    const autoExpandBox = within(settingsDialog).getByRole("checkbox", {
+      name: /Auto-expand collapsed turns when scrolling/i,
+    });
+    const hideOnBlurBox = within(settingsDialog).getByRole("checkbox", {
+      name: /Auto-hide overlay when clicking outside/i,
+    });
+    const draggableBox = within(settingsDialog).getByRole("checkbox", {
+      name: /Allow dragging the overlay window/i,
+    });
+    expect(autoExpandBox).not.toBeChecked();
+    expect(hideOnBlurBox).toBeChecked();
+    expect(draggableBox).toBeChecked();
+    await user.click(autoExpandBox);
+    await user.click(hideOnBlurBox);
+    await user.click(within(settingsDialog).getByRole("button", { name: /Save Settings/i }));
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "save_preferences_cmd",
+        expect.objectContaining({
+          prefs: expect.objectContaining({
+            default_terminal: "iterm2",
+            auto_expand_on_scroll: true,
+            hide_on_blur: false,
+            window_draggable: true,
+          }),
+        }),
+      );
+    });
+
+    // Branch modal while summoned from Codex Desktop shows Desktop hint referencing iTerm2
+    const branchBtn = await screen.findByRole("button", {
+      name: /Branch from Turn #1/i,
+    });
+    await user.click(branchBtn);
+    const modal = await screen.findByRole("dialog", { name: /Branch from Turn #1/i });
+    expect(
+      within(modal).getByRole("checkbox", {
+        name: /Open forked session in a new terminal window \(iTerm2\)/i,
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(modal).getByText(/Codex doesn't support CLI `\/resume` paste.*iTerm2/i),
+    ).toBeInTheDocument();
+  });
 });

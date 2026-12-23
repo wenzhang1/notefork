@@ -103,6 +103,19 @@ export interface Annotation {
   sent_at: string | null;
 }
 
+export interface Bookmark {
+  id: string;
+  session_id: string;
+  turn_id: string;
+  quote: string;
+  prefix: string;
+  suffix: string;
+  start_offset: number;
+  end_offset: number;
+  note: string;
+  created_at: string;
+}
+
 export type BranchKind = "native_fork" | "context_handoff";
 
 export interface BranchEdge {
@@ -161,6 +174,8 @@ export interface WorktreeView {
   status: WorktreeStatus;
 }
 
+export type DefaultTerminal = "ghostty" | "iterm2" | "terminal";
+
 export interface UserPreferences {
   language: string;
   hotkey: string;
@@ -168,6 +183,11 @@ export interface UserPreferences {
   feedback_template_en: string;
   feedback_template_zh: string;
   hide_dock_icon: boolean;
+  default_terminal?: DefaultTerminal | string;
+  auto_expand_on_scroll?: boolean;
+  hide_on_blur?: boolean;
+  window_draggable?: boolean;
+  locked_session_id?: string | null;
 }
 
 export interface FrontmostApp {
@@ -213,6 +233,7 @@ export interface BranchRequest {
   worktree_base: WorktreeBase | null;
   opening_prompt: string | null;
   is_latest_turn: boolean;
+  open_in_new_window?: boolean;
 }
 
 export interface BranchLaunchResult {
@@ -223,6 +244,7 @@ export interface BranchLaunchResult {
   handoff_markdown: string | null;
   handoff_exceeds_budget: boolean;
   opening_prompt_copied: boolean;
+  accessibility_missing?: boolean;
   message: string;
 }
 
@@ -239,9 +261,40 @@ export interface SessionPage {
   has_more: boolean;
 }
 
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  release_url: string;
+  release_notes: string;
+  asset_name: string | null;
+  asset_url: string | null;
+  checksums_url: string | null;
+  can_auto_update: boolean;
+  install_path: string | null;
+  install_command: string;
+}
+
+export interface UpdateDownloadResult {
+  version: string;
+  staged_app_path: string;
+  target_app_path: string;
+  verified_sha256: boolean;
+}
+
+export type AppUpdateStatus =
+  | "idle"
+  | "checking"
+  | "up_to_date"
+  | "available"
+  | "downloading"
+  | "ready"
+  | "error";
+
 export interface OverlayContext {
   summoned_app: FrontmostApp | null;
   summoned_session_id: string | null;
   summoned_session?: SessionSummary | null;
+  session_match_exact?: boolean;
   accessibility_trusted: boolean;
 }

@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation (English / 简体中文)
+    url: https://github.com/wenzhang1/notefork#readme
+    about: Read installation instructions, Accessibility setup, and usage guides.
+  - name: GitHub Releases
+    url: https://github.com/wenzhang1/notefork/releases
+    about: Download the latest macOS release builds.

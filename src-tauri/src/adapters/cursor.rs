@@ -17,6 +17,276 @@ use crate::models::{AssistantBlock, HarnessKind, SessionSummary, ToolCallSummary
 
 const SUMMARY_MAX_CHARS: usize = 240;
 const TITLE_MAX_CHARS: usize = 80;
+const MOLTEN_PATH_SEPARATOR: &str = "::molten::";
+
+pub fn molten_dir_from_user_dir(cursor_user_dir: &Path) -> Option<PathBuf> {
+    cursor_user_dir.parent().map(|p| p.join("molten"))
+}
+
+pub fn encode_molten_path(db_path: &Path, session_id: &str) -> PathBuf {
+    PathBuf::from(format!(
+        "{}{MOLTEN_PATH_SEPARATOR}{session_id}",
+        db_path.to_string_lossy()
+    ))
+}
+
+pub fn decode_molten_path(path: &Path) -> Option<(PathBuf, String)> {
+    let raw = path.to_str()?;
+    let (db_str, sid) = raw.split_once(MOLTEN_PATH_SEPARATOR)?;
+    if db_str.is_empty() || sid.is_empty() {
+        return None;
+    }
+    Some((PathBuf::from(db_str), sid.to_string()))
+}
+
+pub fn load_molten_archived_ids(cursor_user_dir: &Path) -> HashSet<String> {
+    let Some(molten_dir) = molten_dir_from_user_dir(cursor_user_dir) else {
+        return HashSet::new();
+    };
+    let sidebar_path = molten_dir.join("sidebar-state.json");
+    let Ok(raw) = fs::read_to_string(&sidebar_path) else {
+        return HashSet::new();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return HashSet::new();
+    };
+    val.get("archived")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Discovers Cursor / Grok Build Molten sessions stored in
+/// `~/Library/Application Support/Cursor/molten/molten-search-index.sqlite`.
+pub fn discover_molten_sessions(cursor_user_dir: &Path) -> Vec<(String, PathBuf, SystemTime)> {
+    let Some(molten_dir) = molten_dir_from_user_dir(cursor_user_dir) else {
+        return Vec::new();
+    };
+    let db_path = molten_dir.join("molten-search-index.sqlite");
+    if !db_path.is_file() {
+        return Vec::new();
+    }
+    let Ok(conn) = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return Vec::new();
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(25));
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT session_id, updated_at
+         FROM sessions
+         WHERE side_chat = 0
+         ORDER BY updated_at DESC",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    }) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for row in rows.flatten() {
+        let (session_id, updated_ms) = row;
+        if session_id.trim().is_empty() {
+            continue;
+        }
+        let mtime = if updated_ms > 0 {
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(updated_ms as u64)
+        } else {
+            fs::metadata(&db_path)
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH)
+        };
+        out.push((
+            session_id.clone(),
+            encode_molten_path(&db_path, &session_id),
+            mtime,
+        ));
+    }
+    out
+}
+
+fn parse_molten_session(db_path: &Path, session_id: &str) -> Result<(SessionSummary, Vec<Turn>)> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| AdapterError::Io(std::io::Error::other(e.to_string())))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(50));
+
+    let (row_id, title_raw, updated_ms, workspace): (i64, String, i64, String) = conn
+        .query_row(
+            "SELECT id, title, updated_at, workspace
+             FROM sessions
+             WHERE session_id = ?1",
+            [session_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .map_err(|e| AdapterError::Io(std::io::Error::other(e.to_string())))?;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.turn, m.idx, b.c0
+             FROM messages m
+             JOIN bodies_content b ON b.id = m.id
+             WHERE m.session = ?1
+             ORDER BY m.turn ASC, m.idx ASC",
+        )
+        .map_err(|e| AdapterError::Io(std::io::Error::other(e.to_string())))?;
+
+    let mut by_turn: std::collections::BTreeMap<i64, Vec<(i64, String)>> =
+        std::collections::BTreeMap::new();
+    let rows = stmt
+        .query_map([row_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|e| AdapterError::Io(std::io::Error::other(e.to_string())))?;
+    for row in rows.flatten() {
+        let (turn_num, idx, text) = row;
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            by_turn.entry(turn_num).or_default().push((idx, trimmed.to_string()));
+        }
+    }
+
+    let updated_at = ms_epoch_to_rfc3339(updated_ms).unwrap_or_default();
+    let mut built_turns = Vec::with_capacity(by_turn.len());
+    for (turn_num, entries) in by_turn {
+        let mut iter = entries.into_iter();
+        let Some((_first_idx, user_text)) = iter.next() else {
+            continue;
+        };
+        let assistant_texts: Vec<String> = iter.map(|(_, txt)| txt).collect();
+        let last_assistant_idx = assistant_texts.len().saturating_sub(1);
+        let assistant_blocks: Vec<AssistantBlock> = assistant_texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| AssistantBlock::Text {
+                text: text.clone(),
+                is_intermediate: i < last_assistant_idx,
+            })
+            .collect();
+        let assistant_markdown = assistant_texts
+            .last()
+            .cloned()
+            .unwrap_or_default();
+        let headings = extract_headings(&assistant_markdown);
+        let index = built_turns.len() + 1;
+        built_turns.push(Turn {
+            id: format!("molten-turn-{turn_num}"),
+            index,
+            user_text,
+            user_images: Vec::new(),
+            assistant_blocks,
+            assistant_markdown,
+            headings,
+            thinking: None,
+            tool_calls: Vec::new(),
+            timestamp: updated_at.clone(),
+            last_context_tokens: None,
+            last_cache_read_tokens: None,
+            total_output_tokens: None,
+            is_before_compaction: false,
+            is_truncated: false,
+            native_anchor_id: format!("molten-turn-{turn_num}"),
+            thinking_count: 0,
+            tool_call_count: 0,
+            steps_lazy: false,
+        });
+    }
+
+    let title = if !title_raw.trim().is_empty() {
+        title_raw.trim().to_string()
+    } else {
+        built_turns
+            .first()
+            .map(|t| derive_title(&t.user_text))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| session_id.to_string())
+    };
+
+    let summary = SessionSummary {
+        id: session_id.to_string(),
+        harness: HarnessKind::Cursor,
+        title,
+        cwd: workspace,
+        file_path: encode_molten_path(db_path, session_id)
+            .to_string_lossy()
+            .into_owned(),
+        updated_at,
+        turn_count: built_turns.len(),
+        last_context_tokens: None,
+        last_cache_read_tokens: None,
+        branch_parent_id: None,
+        branch_label: None,
+        worktree_path: None,
+    };
+
+    Ok((summary, built_turns))
+}
+
+fn parse_molten_summary_fast(db_path: &Path, session_id: &str) -> Result<SessionSummary> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| AdapterError::Io(std::io::Error::other(e.to_string())))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(25));
+
+    let (row_id, title_raw, updated_ms, workspace): (i64, String, i64, String) = conn
+        .query_row(
+            "SELECT id, title, updated_at, workspace
+             FROM sessions
+             WHERE session_id = ?1",
+            [session_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .map_err(|e| AdapterError::Io(std::io::Error::other(e.to_string())))?;
+
+    let turn_count: usize = conn
+        .query_row(
+            "SELECT COUNT(DISTINCT turn) FROM messages WHERE session = ?1",
+            [row_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .ok()
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0);
+
+    let title = if !title_raw.trim().is_empty() {
+        title_raw.trim().to_string()
+    } else {
+        session_id.to_string()
+    };
+
+    Ok(SessionSummary {
+        id: session_id.to_string(),
+        harness: HarnessKind::Cursor,
+        title,
+        cwd: workspace,
+        file_path: encode_molten_path(db_path, session_id)
+            .to_string_lossy()
+            .into_owned(),
+        updated_at: ms_epoch_to_rfc3339(updated_ms).unwrap_or_default(),
+        turn_count,
+        last_context_tokens: None,
+        last_cache_read_tokens: None,
+        branch_parent_id: None,
+        branch_label: None,
+        worktree_path: None,
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CursorComposerMeta {
@@ -74,6 +344,232 @@ fn read_workspace_folder(cursor_user_dir: &Path, workspace_id: &str) -> Option<S
         .or_else(|| val.get("workspace"))
         .and_then(Value::as_str)
         .and_then(decode_file_uri)
+}
+
+fn read_workspace_active_composer(
+    db_path: &Path,
+    archived: &HashSet<String>,
+) -> Option<String> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(25));
+    let raw: String = conn
+        .query_row(
+            "SELECT value FROM ItemTable WHERE key = 'composer.composerData'",
+            [],
+            |row| row.get(0),
+        )
+        .ok()?;
+    let parsed: Value = serde_json::from_str(&raw).ok()?;
+    for key in ["lastFocusedComposerIds", "selectedComposerIds"] {
+        if let Some(arr) = parsed.get(key).and_then(Value::as_array) {
+            for item in arr {
+                if let Some(id) = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !archived.contains(*s))
+                {
+                    return Some(id.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_molten_recent_active_session(
+    cursor_user_dir: &Path,
+    archived: &HashSet<String>,
+) -> Option<String> {
+    let app_support = cursor_user_dir.parent()?;
+    let leveldb_dir = app_support
+        .join("Partitions")
+        .join("molten")
+        .join("Local Storage")
+        .join("leveldb");
+    let entries = fs::read_dir(&leveldb_dir).ok()?;
+    let mut files: Vec<(bool, SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if ext != "log" && ext != "ldb" {
+            continue;
+        }
+        let mtime = fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        files.push((ext == "log", mtime, path));
+    }
+    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    const MARKER: &[u8] = b"molten-glass.recent-agents";
+    for (_is_log, _mtime, path) in files {
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let mut search_end = bytes.len();
+        while let Some(pos) = bytes[..search_end]
+            .windows(MARKER.len())
+            .rposition(|w| w == MARKER)
+        {
+            let tail = &bytes[pos + MARKER.len()..search_end];
+            if let Some(rel_open) = tail.iter().position(|&b| b == b'{') {
+                let json_slice = &tail[rel_open..];
+                if let Some(rel_close) = json_slice.iter().position(|&b| b == b'}') {
+                    if let Ok(json_str) = std::str::from_utf8(&json_slice[..=rel_close]) {
+                        if let Ok(val) = serde_json::from_str::<Value>(json_str) {
+                            if let Some(arr) = val.get("order").and_then(Value::as_array) {
+                                for item in arr {
+                                    if let Some(id) = item
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty() && !archived.contains(*s))
+                                    {
+                                        return Some(id.to_string());
+                                    }
+                                }
+                            }
+                            if let Some(id) = val
+                                .get("keptId")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty() && !archived.contains(*s))
+                            {
+                                return Some(id.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            search_end = pos;
+        }
+    }
+    None
+}
+
+/// Detect the currently focused Cursor / Grok Build composer session ID.
+///
+/// Priority:
+/// 1. `Partitions/molten/Local Storage/leveldb/*.log` (`molten-glass.recent-agents` -> `order[0]`)
+///    which Grok Build updates live on every sidebar session switch.
+/// 2. `molten/read-cursors.json` (most recently viewed non-archived Grok Build session)
+/// 3. `molten/sidebar-state.json` `rankedAtMs` (most recently active non-archived session)
+/// 4. Classic Cursor `workspaceStorage/*/state.vscdb` `composer.composerData.lastFocusedComposerIds`
+///    (excluding any archived sessions).
+pub fn detect_active_cursor_composer(
+    cursor_user_dir: &Path,
+    window_title_hint: Option<&str>,
+) -> Option<String> {
+    let archived = load_molten_archived_ids(cursor_user_dir);
+
+    if let Some(active_id) = read_molten_recent_active_session(cursor_user_dir, &archived) {
+        return Some(active_id);
+    }
+
+    if let Some(molten_dir) = molten_dir_from_user_dir(cursor_user_dir) {
+        if let Ok(raw) = fs::read_to_string(molten_dir.join("read-cursors.json")) {
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) {
+                if let Some((best_id, _)) = map
+                    .iter()
+                    .filter(|(k, _)| !k.trim().is_empty() && !archived.contains(k.as_str()))
+                    .filter_map(|(k, v)| v.as_i64().map(|ts| (k.clone(), ts)))
+                    .max_by_key(|(_, ts)| *ts)
+                {
+                    return Some(best_id);
+                }
+            }
+        }
+
+        if let Ok(raw) = fs::read_to_string(molten_dir.join("sidebar-state.json")) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if let Some(ranked) = val.get("rankedAtMs").and_then(Value::as_object) {
+                    if let Some((best_id, _)) = ranked
+                        .iter()
+                        .filter(|(k, _)| !k.trim().is_empty() && !archived.contains(k.as_str()))
+                        .filter_map(|(k, v)| {
+                            v.get("atMs").and_then(Value::as_i64).map(|ts| (k.clone(), ts))
+                        })
+                        .max_by_key(|(_, ts)| *ts)
+                    {
+                        return Some(best_id);
+                    }
+                }
+            }
+        }
+    }
+
+    let ws_root = cursor_user_dir.join("workspaceStorage");
+    let entries = fs::read_dir(&ws_root).ok()?;
+    let title_lower = window_title_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    struct WsCandidate {
+        db_path: PathBuf,
+        title_matched: bool,
+        is_empty_window: bool,
+        mtime: SystemTime,
+    }
+
+    let mut candidates = Vec::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let db_path = dir.join("state.vscdb");
+        if !db_path.is_file() {
+            continue;
+        }
+        let wid = entry.file_name().to_string_lossy().into_owned();
+        let is_empty_window = wid == "empty-window";
+        let db_mtime = fs::metadata(&db_path)
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let wal_mtime = fs::metadata(dir.join("state.vscdb-wal"))
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let mtime = db_mtime.max(wal_mtime);
+
+        let title_matched = if let Some(ref title_lc) = title_lower {
+            read_workspace_folder(cursor_user_dir, &wid)
+                .and_then(|folder| {
+                    Path::new(&folder)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                })
+                .is_some_and(|base| !base.is_empty() && title_lc.contains(&base))
+        } else {
+            false
+        };
+
+        candidates.push(WsCandidate {
+            db_path,
+            title_matched,
+            is_empty_window,
+            mtime,
+        });
+    }
+
+    candidates.sort_by(|a, b| {
+        b.title_matched
+            .cmp(&a.title_matched)
+            .then_with(|| a.is_empty_window.cmp(&b.is_empty_window))
+            .then_with(|| b.mtime.cmp(&a.mtime))
+    });
+
+    for cand in candidates {
+        if let Some(composer_id) = read_workspace_active_composer(&cand.db_path, &archived) {
+            return Some(composer_id);
+        }
+    }
+    None
 }
 
 /// Reads Cursor / Grok Build composer titles, workspace paths, timestamps, and subagent flags
@@ -480,6 +976,9 @@ impl WorkingTurn {
 }
 
 pub fn parse_cursor_session(path: &Path) -> Result<(SessionSummary, Vec<Turn>)> {
+    if let Some((db_path, session_id)) = decode_molten_path(path) {
+        return parse_molten_session(&db_path, &session_id);
+    }
     let bytes = fs::read(path)?;
     let (lines, _consumed) = parse_complete_lines(&bytes);
 
@@ -626,8 +1125,12 @@ pub fn parse_cursor_session(path: &Path) -> Result<(SessionSummary, Vec<Turn>)> 
     Ok((summary, built_turns))
 }
 
-/// Fast bounded summary parser for Cursor / Grok Build `agent-transcripts/<id>/<id>.jsonl`.
+/// Fast bounded summary parser for Cursor / Grok Build `agent-transcripts/<id>/<id>.jsonl`
+/// and Molten `molten-search-index.sqlite` sessions.
 pub fn parse_cursor_summary_fast(path: &Path) -> Result<SessionSummary> {
+    if let Some((db_path, session_id)) = decode_molten_path(path) {
+        return parse_molten_summary_fast(&db_path, &session_id);
+    }
     let (head, tail, _is_windowed) = read_bounded_head_tail(path)?;
     let (head_lines, _) = parse_complete_lines(&head);
     let (tail_lines, _) = parse_complete_lines(&tail);
@@ -840,6 +1343,121 @@ mod tests {
 
         assert_eq!(load_cursor_context_tokens(&user_dir, "comp-main"), Some(23288));
         assert_eq!(load_cursor_context_tokens(&user_dir, "missing"), None);
+
+        // detect_active_cursor_composer reads workspaceStorage/*/state.vscdb lastFocusedComposerIds
+        let ws_db = user_dir
+            .join("workspaceStorage")
+            .join("ws-hash-1")
+            .join("state.vscdb");
+        let ws_conn = Connection::open(&ws_db).unwrap();
+        ws_conn
+            .execute_batch(
+                "CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);
+                 INSERT INTO ItemTable VALUES (
+                   'composer.composerData',
+                   '{\"selectedComposerIds\":[\"comp-old\"],\"lastFocusedComposerIds\":[\"comp-main\",\"comp-old\"]}'
+                 );",
+            )
+            .unwrap();
+        assert_eq!(
+            detect_active_cursor_composer(&user_dir, Some("note fork - Cursor")).as_deref(),
+            Some("comp-main")
+        );
+
+        // Molten discovery, parsing, archived filtering, and read-cursors priority
+        let molten_dir = user_dir.parent().unwrap().join("molten");
+        fs::create_dir_all(&molten_dir).unwrap();
+        fs::write(
+            molten_dir.join("sidebar-state.json"),
+            r#"{"archived":["comp-archived"],"rankedAtMs":{"comp-archived":{"atMs":9000},"comp-new":{"atMs":8000}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            molten_dir.join("read-cursors.json"),
+            r#"{"comp-archived":9999999999999,"comp-new":1798015960374,"comp-main":1797997320581}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect_active_cursor_composer(&user_dir, None).as_deref(),
+            Some("comp-new"),
+            "must ignore archived session and pick newest non-archived read-cursor"
+        );
+
+        // Molten Local Storage leveldb `molten-glass.recent-agents` overrides read-cursors on live tab switch
+        let leveldb_dir = user_dir
+            .parent()
+            .unwrap()
+            .join("Partitions")
+            .join("molten")
+            .join("Local Storage")
+            .join("leveldb");
+        fs::create_dir_all(&leveldb_dir).unwrap();
+        let mut fake_log = Vec::new();
+        fake_log.extend_from_slice(
+            b"\x00molten-glass.recent-agents\x01{\"order\":[\"comp-new\",\"comp-main\"]}\x00",
+        );
+        fake_log.extend_from_slice(
+            b"\x00molten-glass.recent-agents\x01{\"order\":[\"comp-archived\",\"comp-main\",\"comp-new\"],\"keptId\":\"comp-main\"}\x00",
+        );
+        fs::write(leveldb_dir.join("000006.log"), &fake_log).unwrap();
+        assert_eq!(
+            detect_active_cursor_composer(&user_dir, None).as_deref(),
+            Some("comp-main"),
+            "must pick newest non-archived entry from latest molten-glass.recent-agents record"
+        );
+
+        let molten_db = molten_dir.join("molten-search-index.sqlite");
+        let mconn = Connection::open(&molten_db).unwrap();
+        mconn
+            .execute_batch(
+                "CREATE TABLE sessions (
+                    id INTEGER PRIMARY KEY,
+                    session_id TEXT NOT NULL UNIQUE,
+                    host TEXT NOT NULL,
+                    root TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    workspace TEXT NOT NULL,
+                    project INTEGER NOT NULL,
+                    pr_url TEXT NOT NULL,
+                    side_chat INTEGER NOT NULL,
+                    branches TEXT NOT NULL
+                );
+                CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY,
+                    session INTEGER NOT NULL,
+                    turn INTEGER NOT NULL,
+                    idx INTEGER NOT NULL
+                );
+                CREATE TABLE bodies_content (
+                    id INTEGER PRIMARY KEY,
+                    c0 TEXT
+                );
+                INSERT INTO sessions VALUES (1, 'comp-new', 'local', 'r1', 'Git branch status', 1798015962424, '/Users/dev/notefork', 0, '', 0, 'main');
+                INSERT INTO messages VALUES (1, 1, 0, 0), (2, 1, 0, 2), (3, 1, 0, 7);
+                INSERT INTO bodies_content VALUES
+                    (1, 'Can you check the current git branch?'),
+                    (2, 'Checking git status first.'),
+                    (3, 'You are on `fix/ux-polish-v0.2`.');",
+            )
+            .unwrap();
+
+        let discovered = discover_molten_sessions(&user_dir);
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].0, "comp-new");
+
+        let fast_summary = parse_cursor_summary_fast(&discovered[0].1).unwrap();
+        assert_eq!(fast_summary.id, "comp-new");
+        assert_eq!(fast_summary.title, "Git branch status");
+        assert_eq!(fast_summary.cwd, "/Users/dev/notefork");
+        assert_eq!(fast_summary.turn_count, 1);
+
+        let (detail_summary, turns) = parse_cursor_session(&discovered[0].1).unwrap();
+        assert_eq!(detail_summary.title, "Git branch status");
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].user_text, "Can you check the current git branch?");
+        assert_eq!(turns[0].assistant_markdown, "You are on `fix/ux-polish-v0.2`.");
+        assert_eq!(turns[0].assistant_blocks.len(), 2);
     }
 
     #[test]

@@ -371,7 +371,7 @@ describe("Workbench UI", () => {
     // Toggling language must not re-fetch session detail or re-register Tauri listeners
     const detailCalls = mockInvoke.mock.calls.filter(([cmd]) => cmd === "get_session_detail");
     expect(detailCalls).toHaveLength(1);
-    expect(mockListen).toHaveBeenCalledTimes(3);
+    expect(mockListen).toHaveBeenCalledTimes(6);
   });
 
   it("displays_turn_context_fullness_and_collapsed_tools", async () => {
@@ -412,15 +412,14 @@ describe("Workbench UI", () => {
 
     renderWorkbench();
 
-    await waitFor(() => {
-      expect(screen.getByText("Branch Tree")).toBeInTheDocument();
-    });
+    const mainBranchButton = await screen.findByRole("button", { name: /main/i });
+    expect(screen.getByText("Branch Tree")).toBeInTheDocument();
 
     const autoEnter = screen.getByRole("checkbox", { name: /Auto-press Enter/i });
     expect(autoEnter).not.toBeChecked();
 
     // Switch back to sess-main so selectedSession.id !== summoned_session_id
-    await user.click(screen.getByRole("button", { name: /main/i }));
+    await user.click(mainBranchButton);
     await waitFor(() => {
       expect(screen.getByText(/Draft Comments \(1\)/)).toBeInTheDocument();
     });
@@ -940,9 +939,9 @@ describe("Workbench UI", () => {
     setupMockBackend({
       overlayContext: {
         summoned_app: {
-          bundle_id: "com.apple.finder",
+          bundle_id: "com.mitchellh.ghostty",
           pid: 555,
-          name: "Finder",
+          name: "Ghostty",
         },
         summoned_session_id: null,
         accessibility_trusted: true,
@@ -954,11 +953,74 @@ describe("Workbench UI", () => {
       expect(screen.getByText(/Draft Comments \(1\)/)).toBeInTheDocument();
     });
 
-    await user.click(screen.getByRole("button", { name: /Send to Finder/i }));
+    await user.click(screen.getByRole("button", { name: /Send to Ghostty/i }));
     await waitFor(() => {
       expect(screen.getByText("Session mismatch detected")).toBeInTheDocument();
     });
     expect(mockInvoke).not.toHaveBeenCalledWith("dispatch_feedback_cmd", expect.anything());
+  });
+
+  it("targets_viewed_session_harness_instead_of_chrome_when_summoned_from_non_harness_app", async () => {
+    const user = userEvent.setup();
+    const cursorSess: SessionSummary = {
+      ...sessionMain,
+      id: "sess-cursor-1",
+      harness: "cursor",
+      title: "Cursor Feature Review",
+      file_path: "/tmp/cursor/sess-cursor-1.jsonl",
+    };
+    const cursorDraft: Annotation = {
+      ...draftAnnotation,
+      id: "ann-cursor-1",
+      session_id: "sess-cursor-1",
+    };
+    setupMockBackend({
+      sessions: [cursorSess],
+      edges: [],
+      annotationsBySession: {
+        "sess-cursor-1": [cursorDraft],
+      },
+      overlayContext: {
+        summoned_app: {
+          bundle_id: "com.google.Chrome",
+          pid: 777,
+          name: "Google Chrome",
+        },
+        summoned_session_id: null,
+        accessibility_trusted: true,
+      },
+      dispatchResult: {
+        status: "sent",
+        message: "Feedback pasted into Cursor.",
+        target_app: "Cursor",
+        copied_to_clipboard: true,
+        batch_id: "batch-cursor",
+      },
+    });
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByText(/Draft Comments \(1\)/)).toBeInTheDocument();
+    });
+
+    // Must never display "Send to Google Chrome"; displays the viewed session's harness ("Cursor")
+    expect(
+      screen.queryByRole("button", { name: /Google Chrome/i }),
+    ).not.toBeInTheDocument();
+    const sendBtn = screen.getByRole("button", { name: /Send to Cursor/i });
+    await user.click(sendBtn);
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "dispatch_feedback_cmd",
+        expect.objectContaining({
+          session_id: "sess-cursor-1",
+          harness: "cursor",
+          force_paste: false,
+        }),
+      );
+    });
+    expect(screen.queryByText("Session mismatch detected")).not.toBeInTheDocument();
   });
 
   it("loads_ten_sessions_initially_and_appends_next_ten_on_scroll_to_bottom", async () => {
@@ -1320,6 +1382,841 @@ describe("Workbench UI", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     await waitFor(() => {
       expect(screen.queryByTestId("image-lightbox")).not.toBeInTheDocument();
+    });
+  });
+
+  it("preserves_sent_comments_in_sidebar_and_reader_after_dispatch", async () => {
+    const user = userEvent.setup();
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByText(/Draft Comments \(1\)/)).toBeInTheDocument();
+      expect(document.querySelector("mark.nf-highlight")).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /Send to Ghostty/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Draft Comments \(0\)/)).toBeInTheDocument();
+      expect(screen.getByText(/Sent Comments \(1\)/)).toBeInTheDocument();
+    });
+
+    // Sent comment text remains visible in the auto-expanded Sent Comments section
+    expect(screen.getByText("Can we use stateless JWT instead?")).toBeInTheDocument();
+    // Reader preserves an inline sent highlight with checkmark badge
+    await waitFor(() => {
+      const sentMark = document.querySelector("mark.nf-highlight-sent");
+      expect(sentMark).toBeInTheDocument();
+      const sentBadge = document.querySelector("sup.nf-highlight-badge-sent");
+      expect(sentBadge).toHaveTextContent("✓");
+    });
+  });
+
+  it("deletes_created_branch_from_branch_tree_with_inline_confirmation", async () => {
+    const user = userEvent.setup();
+    let liveEdges = [...branchEdges];
+    let liveSessions = [sessionChild, sessionMain];
+    setupMockBackend({
+      sessions: liveSessions,
+      edges: liveEdges,
+      overlayContext: {
+        ...defaultOverlayContext,
+        summoned_session_id: "sess-grpc",
+        summoned_session: sessionChild,
+      },
+      handlers: {
+        list_branch_edges: () => liveEdges,
+        list_sessions: () => liveSessions,
+        list_sessions_page: () => ({
+          sessions: liveSessions,
+          total: liveSessions.length,
+          has_more: false,
+        }),
+        delete_branch_edge_cmd: (args) => {
+          const cid = String(args?.child_session_id ?? "");
+          liveEdges = liveEdges.filter((e) => e.child_session_id !== cid);
+          liveSessions = liveSessions.filter((s) => s.id !== cid);
+          return undefined;
+        },
+      },
+    });
+
+    renderWorkbench();
+
+    // Initially viewing the newest child branch (sessionChild)
+    await waitFor(() => {
+      expect(screen.getByTestId("delete-branch-sess-grpc")).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: /Try gRPC/i }),
+      ).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByTestId("delete-branch-sess-grpc"));
+    const confirmPrompt = screen.getByText("Remove branch from NoteFork?");
+    expect(confirmPrompt).toBeInTheDocument();
+
+    const deleteFileCheckbox = screen.getByRole("checkbox", {
+      name: /Also delete Claude Code local session file/i,
+    });
+    expect(deleteFileCheckbox).not.toBeChecked();
+    await user.click(deleteFileCheckbox);
+    expect(deleteFileCheckbox).toBeChecked();
+
+    await user.click(
+      within(confirmPrompt.parentElement as HTMLElement).getByRole("button", {
+        name: /^Delete$/i,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("delete_branch_edge_cmd", {
+        child_session_id: "sess-grpc",
+        delete_local_file: true,
+        file_path: sessionChild.file_path,
+        harness: "claude",
+      });
+      expect(screen.queryByTestId("delete-branch-sess-grpc")).not.toBeInTheDocument();
+      // Active session switches back to parent (sessionMain) and deleted child disappears
+      expect(
+        screen.getByRole("button", { name: /Auth Refactor/i }),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: /Try gRPC/i }),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it("filters_annotations_by_active_turn_sends_only_scoped_drafts_and_moves_sent_back_to_draft", async () => {
+    const user = userEvent.setup();
+    const twoTurnDetail: SessionDetail = {
+      ...mainDetail,
+      turns: [
+        mainDetail.turns[0],
+        {
+          ...mainDetail.turns[0],
+          id: "turn-2",
+          index: 2,
+          user_text: "Second turn question",
+          assistant_blocks: [
+            {
+              kind: "text",
+              text: "Second turn assistant recommendation.",
+              is_intermediate: false,
+            },
+          ],
+          assistant_markdown: "Second turn assistant recommendation.",
+          native_anchor_id: "uuid-2",
+        },
+      ],
+    };
+    const turn1Draft: Annotation = {
+      ...draftAnnotation,
+      id: "ann-t1-draft",
+      turn_id: "turn-1",
+      body: "Turn 1 draft comment",
+    };
+    const turn1Sent: Annotation = {
+      ...draftAnnotation,
+      id: "ann-t1-sent",
+      turn_id: "turn-1",
+      body: "Turn 1 already sent comment",
+      status: "sent",
+      batch_id: "batch-old",
+      sent_at: "2026-12-22T01:05:00Z",
+    };
+    const turn2Draft: Annotation = {
+      ...draftAnnotation,
+      id: "ann-t2-draft",
+      turn_id: "turn-2",
+      quote: "assistant recommendation",
+      prefix: "Second turn ",
+      suffix: ".",
+      start_offset: 12,
+      end_offset: 36,
+      body: "Turn 2 draft comment",
+    };
+
+    setupMockBackend({
+      annotationsBySession: {
+        "sess-main": [turn1Draft, turn1Sent, turn2Draft],
+      },
+      handlers: {
+        get_session_detail: () => twoTurnDetail,
+      },
+    });
+    renderWorkbench();
+
+    // Defaults to latest turn (Turn #2): shows only Turn #2's draft and hints about other turns
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Turn #2" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      expect(screen.getByText(/Draft Comments \(1\)/)).toBeInTheDocument();
+      expect(screen.getByText("Turn 2 draft comment")).toBeInTheDocument();
+    });
+    expect(screen.queryByText("Turn 1 draft comment")).not.toBeInTheDocument();
+    expect(screen.getByText("1 more draft(s) in other turns")).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /All Turns \(3\)/ })).toBeInTheDocument();
+
+    // Option A: Sending in Turn #2 scope dispatches ONLY Turn #2's draft
+    await user.click(screen.getByRole("button", { name: /Send to Ghostty/i }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "dispatch_feedback_cmd",
+        expect.objectContaining({
+          session_id: "sess-main",
+          annotation_ids: ["ann-t2-draft"],
+        }),
+      );
+    });
+
+    // Turn #2's comment is now under Sent Comments (1); clicking Move to Draft restores it
+    await waitFor(() => {
+      expect(screen.getByText(/Draft Comments \(0\)/)).toBeInTheDocument();
+      expect(screen.getByText(/Sent Comments \(1\)/)).toBeInTheDocument();
+    });
+    await user.click(screen.getByRole("button", { name: "Move to Draft" }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "save_annotation",
+        expect.objectContaining({
+          ann: expect.objectContaining({
+            id: "ann-t2-draft",
+            status: "draft",
+            batch_id: null,
+            sent_at: null,
+          }),
+        }),
+      );
+      expect(screen.getByText(/Draft Comments \(1\)/)).toBeInTheDocument();
+    });
+
+    // Clicking All Turns tab shows drafts and sent comments from all turns
+    await user.click(screen.getByRole("tab", { name: /All Turns \(3\)/ }));
+    await waitFor(() => {
+      expect(screen.getByText(/Draft Comments \(2\)/)).toBeInTheDocument();
+      expect(screen.getByText("Turn 1 draft comment")).toBeInTheDocument();
+      expect(screen.getByText("Turn 2 draft comment")).toBeInTheDocument();
+    });
+  });
+
+  it("keeps_same_harness_antigravity_session_on_fallback_summon_and_avoids_bogus_mismatch_guard", async () => {
+    const user = userEvent.setup();
+    const agyNewest: SessionSummary = {
+      ...sessionMain,
+      id: "agy-newest",
+      harness: "antigravity",
+      title: "AI Coding Tools Feature Discussion",
+      file_path: "/tmp/agy/newest.jsonl",
+      updated_at: "2026-12-23T00:20:00Z",
+    };
+    const agyCopied: SessionSummary = {
+      ...sessionMain,
+      id: "agy-copied",
+      harness: "antigravity",
+      title: "AI Coding Tools Feature Discussion（copied）",
+      file_path: "/tmp/agy/copied.jsonl",
+      updated_at: "2026-12-22T23:46:00Z",
+    };
+    const copiedDraft: Annotation = {
+      ...draftAnnotation,
+      id: "ann-agy-copied",
+      session_id: "agy-copied",
+      body: "test pass",
+    };
+    setupMockBackend({
+      sessions: [agyNewest, agyCopied],
+      edges: [],
+      annotationsBySession: {
+        "agy-newest": [],
+        "agy-copied": [copiedDraft],
+      },
+      overlayContext: {
+        summoned_app: {
+          bundle_id: "com.google.antigravity",
+          pid: 888,
+          name: "Antigravity",
+        },
+        summoned_session_id: null,
+        summoned_session: agyCopied,
+        session_match_exact: false,
+        accessibility_trusted: true,
+      },
+      dispatchResult: {
+        status: "sent",
+        message: "Feedback pasted into Antigravity.",
+        target_app: "Antigravity",
+        copied_to_clipboard: true,
+        batch_id: "batch-agy",
+      },
+    });
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /AI Coding Tools Feature Discussion（copied）/i }),
+      ).toBeInTheDocument();
+    });
+
+    // Summoning Antigravity with a non-exact mtime fallback pointing at agyNewest must NOT yank
+    // the user away from their currently selected Antigravity session (agyCopied)
+    await act(async () => {
+      eventHandlers["overlay-summoned"]?.({
+        payload: {
+          summoned_app: {
+            bundle_id: "com.google.antigravity",
+            pid: 888,
+            name: "Antigravity",
+          },
+          summoned_session_id: null,
+          summoned_session: agyNewest,
+          session_match_exact: false,
+          accessibility_trusted: true,
+        },
+      });
+    });
+
+    expect(
+      screen.getByRole("button", { name: /AI Coding Tools Feature Discussion（copied）/i }),
+    ).toBeInTheDocument();
+
+    // Sending dispatches cleanly to Antigravity without a false Session mismatch detected guard
+    await user.click(screen.getByRole("button", { name: /Send to Antigravity/i }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "dispatch_feedback_cmd",
+        expect.objectContaining({
+          session_id: "agy-copied",
+          harness: "antigravity",
+          force_paste: false,
+        }),
+      );
+    });
+    expect(screen.queryByText("Session mismatch detected")).not.toBeInTheDocument();
+  });
+
+  it("copies_session_id_from_topbar_and_branch_tree", async () => {
+    const user = userEvent.setup();
+    setupMockBackend({
+      handlers: {
+        copy_to_clipboard_cmd: () => undefined,
+      },
+    });
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByTestId("copy-current-session-id")).toBeInTheDocument();
+      expect(screen.getByTestId("copy-branch-id-sess-grpc")).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByTestId("copy-current-session-id"));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("copy_to_clipboard_cmd", {
+        text: "sess-main",
+      });
+      expect(screen.getByText("Copied Session ID: sess-main")).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByTestId("copy-branch-id-sess-grpc"));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("copy_to_clipboard_cmd", {
+        text: "sess-grpc",
+      });
+      expect(screen.getByText("Copied Session ID: sess-grpc")).toBeInTheDocument();
+    });
+  });
+
+  it("locks_session_or_branch_against_cross_harness_summon_and_supports_drag_and_scroll_to_bottom", async () => {
+    const user = userEvent.setup();
+    const codexOther: SessionSummary = {
+      ...sessionMain,
+      id: "codex-other",
+      harness: "codex",
+      title: "Other Codex Session",
+      file_path: "/tmp/codex-other.jsonl",
+      updated_at: "2026-12-23T06:00:00Z",
+    };
+    setupMockBackend({
+      sessions: [sessionMain, sessionChild, codexOther],
+      handlers: {
+        list_bookmarks: () => [],
+        set_locked_session_cmd: () => undefined,
+        start_window_drag_cmd: () => undefined,
+      },
+    });
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByTestId("toggle-lock-session")).toBeInTheDocument();
+      expect(screen.getByTestId("lock-branch-sess-grpc")).toBeInTheDocument();
+    });
+
+    // Dragging on empty header region triggers native window drag when window_draggable is on
+    fireEvent.mouseDown(screen.getByTestId("topbar-header"), { button: 0 });
+    expect(mockInvoke).toHaveBeenCalledWith("start_window_drag_cmd", undefined);
+
+    // Lock current session (sess-main)
+    await user.click(screen.getByTestId("toggle-lock-session"));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("set_locked_session_cmd", {
+        session_id: "sess-main",
+      });
+      expect(screen.getByTestId("toggle-lock-session")).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      );
+    });
+
+    // Summoning from Ghostty running codex-other must NOT switch away while locked
+    await act(async () => {
+      eventHandlers["overlay-summoned"]?.({
+        payload: {
+          summoned_app: {
+            bundle_id: "com.mitchellh.ghostty",
+            pid: 9999,
+            name: "Ghostty",
+          },
+          summoned_session_id: codexOther.id,
+          summoned_session: codexOther,
+          session_match_exact: true,
+          accessibility_trusted: true,
+        },
+      });
+    });
+
+    expect(
+      screen.getByRole("button", { name: /Auth Refactor/i }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /Other Codex Session/i }),
+    ).not.toBeInTheDocument();
+
+    // Unlock and re-summon -> now switches cleanly to codexOther
+    await user.click(screen.getByTestId("toggle-lock-session"));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("set_locked_session_cmd", {
+        session_id: null,
+      });
+    });
+    await act(async () => {
+      eventHandlers["overlay-summoned"]?.({
+        payload: {
+          summoned_app: {
+            bundle_id: "com.mitchellh.ghostty",
+            pid: 9999,
+            name: "Ghostty",
+          },
+          summoned_session_id: codexOther.id,
+          summoned_session: codexOther,
+          session_match_exact: true,
+          accessibility_trusted: true,
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /Other Codex Session/i }),
+      ).toBeInTheDocument();
+    });
+  });
+
+  it("saves_locates_and_deletes_bookmarks_and_shows_scroll_to_bottom_when_scrolled_up", async () => {
+    const user = userEvent.setup();
+    const initialBookmark = {
+      id: "bm-1",
+      session_id: "sess-main",
+      turn_id: "turn-1",
+      quote: "stateless JWT",
+      prefix: "Consider switching to ",
+      suffix: " tokens.",
+      start_offset: 22,
+      end_offset: 35,
+      note: "Important auth decision",
+      created_at: "2026-12-23T05:00:00Z",
+    };
+    let liveBookmarks = [initialBookmark];
+    setupMockBackend({
+      handlers: {
+        list_bookmarks: () => liveBookmarks,
+        save_bookmark: (args) => {
+          const bm = args?.bookmark as typeof initialBookmark;
+          liveBookmarks = [...liveBookmarks.filter((b) => b.id !== bm.id), bm];
+          return undefined;
+        },
+        delete_bookmark: (args) => {
+          const id = String(args?.id ?? "");
+          liveBookmarks = liveBookmarks.filter((b) => b.id !== id);
+          return undefined;
+        },
+      },
+    });
+
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: /Bookmarks \(1\)/ })).toBeInTheDocument();
+      expect(screen.getByTestId("bookmarks-header-badge")).toHaveTextContent("★ 1");
+    });
+
+    // Clicking the ★ 1 header badge switches directly to the Bookmarks tab
+    await user.click(screen.getByTestId("bookmarks-header-badge"));
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: /Bookmarks \(1\)/ })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      expect(screen.getByText("Important auth decision")).toBeInTheDocument();
+    });
+
+    // Switch back to Turn #1, then click the inline ★ bookmark badge in the reader -> switches to Bookmarks tab
+    await user.click(screen.getByRole("tab", { name: "Turn #1" }));
+    await waitFor(() => {
+      expect(screen.queryByText("Important auth decision")).not.toBeInTheDocument();
+    });
+    const inlineBookmarkBadge = document.querySelector(
+      "sup.nf-highlight-badge-bookmark",
+    ) as HTMLElement | null;
+    if (inlineBookmarkBadge) {
+      await user.click(inlineBookmarkBadge);
+      await waitFor(() => {
+        expect(screen.getByRole("tab", { name: /Bookmarks \(1\)/ })).toHaveAttribute(
+          "aria-selected",
+          "true",
+        );
+        expect(screen.getByText("Important auth decision")).toBeInTheDocument();
+      });
+    } else {
+      await user.click(screen.getByRole("tab", { name: /Bookmarks \(1\)/ }));
+    }
+
+    // Clicking scroll container scrolled away from bottom surfaces the Scroll-to-Bottom button
+    const scrollEl = screen.getByTestId("reader-scroll-container");
+    Object.defineProperty(scrollEl, "scrollHeight", { value: 2000, configurable: true });
+    Object.defineProperty(scrollEl, "clientHeight", { value: 600, configurable: true });
+    Object.defineProperty(scrollEl, "scrollTop", { value: 100, writable: true, configurable: true });
+    fireEvent.scroll(scrollEl);
+
+    const scrollBottomBtn = await screen.findByTestId("scroll-to-bottom-btn");
+    expect(scrollBottomBtn).toBeInTheDocument();
+    await user.click(scrollBottomBtn);
+    await waitFor(() => {
+      expect(screen.queryByTestId("scroll-to-bottom-btn")).not.toBeInTheDocument();
+    });
+
+    // Delete bookmark removes it from Bookmarks tab
+    const bookmarkCard = screen.getByText("Important auth decision").closest("div");
+    expect(bookmarkCard).not.toBeNull();
+    const deleteBtn = within(bookmarkCard as HTMLElement).getByRole("button", {
+      name: "Delete",
+    });
+    await user.click(deleteBtn);
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("delete_bookmark", { id: "bm-1" });
+      expect(screen.queryByText("Important auth decision")).not.toBeInTheDocument();
+      expect(screen.getByRole("tab", { name: /Bookmarks \(0\)/ })).toBeInTheDocument();
+    });
+  });
+
+  it("sends_and_copies_only_checked_draft_annotations_in_both_turn_and_all_scopes", async () => {
+    const user = userEvent.setup();
+    const twoTurnDetail: SessionDetail = {
+      ...mainDetail,
+      turns: [
+        mainDetail.turns[0],
+        {
+          ...mainDetail.turns[0],
+          id: "turn-2",
+          index: 2,
+          user_text: "Second turn question",
+          assistant_blocks: [
+            {
+              kind: "text",
+              text: "Second turn alpha and beta recommendations.",
+              is_intermediate: false,
+            },
+          ],
+          assistant_markdown: "Second turn alpha and beta recommendations.",
+          native_anchor_id: "uuid-2",
+        },
+      ],
+    };
+    const t1Draft: Annotation = {
+      ...draftAnnotation,
+      id: "ann-t1",
+      turn_id: "turn-1",
+      quote: "Redis sessions",
+      body: "Turn 1 review comment",
+    };
+    const t2DraftA: Annotation = {
+      ...draftAnnotation,
+      id: "ann-t2-a",
+      turn_id: "turn-2",
+      quote: "alpha",
+      prefix: "Second turn ",
+      suffix: " and beta",
+      start_offset: 12,
+      end_offset: 17,
+      body: "Turn 2 comment A",
+    };
+    const t2DraftB: Annotation = {
+      ...draftAnnotation,
+      id: "ann-t2-b",
+      turn_id: "turn-2",
+      quote: "beta",
+      prefix: "alpha and ",
+      suffix: " recommendations.",
+      start_offset: 22,
+      end_offset: 26,
+      body: "Turn 2 comment B",
+    };
+
+    setupMockBackend({
+      annotationsBySession: {
+        "sess-main": [t1Draft, t2DraftA, t2DraftB],
+      },
+      handlers: {
+        get_session_detail: () => twoTurnDetail,
+        copy_to_clipboard_cmd: () => undefined,
+      },
+    });
+    renderWorkbench();
+
+    // Starts in Current Turn (#2): both Turn #2 drafts are checked by default
+    await waitFor(() => {
+      expect(screen.getByTestId("draft-checkbox-ann-t2-a")).toBeChecked();
+      expect(screen.getByTestId("draft-checkbox-ann-t2-b")).toBeChecked();
+      expect(screen.getByText("2/2 selected")).toBeInTheDocument();
+    });
+
+    // Uncheck ann-t2-b -> Copy Feedback only includes ann-t2-a
+    await user.click(screen.getByTestId("draft-checkbox-ann-t2-b"));
+    expect(screen.getByTestId("draft-checkbox-ann-t2-b")).not.toBeChecked();
+    expect(screen.getByText("1/2 selected")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Copy Feedback" }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "copy_to_clipboard_cmd",
+        expect.objectContaining({
+          text: expect.stringContaining("Turn 2 comment A"),
+        }),
+      );
+    });
+    const lastCopyCall = mockInvoke.mock.calls
+      .filter(([cmd]) => cmd === "copy_to_clipboard_cmd")
+      .pop();
+    expect(String((lastCopyCall?.[1] as { text?: string })?.text ?? "")).not.toContain(
+      "Turn 2 comment B",
+    );
+
+    // Send in Current Turn dispatches ONLY ann-t2-a; ann-t2-b remains a draft
+    await user.click(screen.getByRole("button", { name: /Send to Ghostty/i }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "dispatch_feedback_cmd",
+        expect.objectContaining({
+          session_id: "sess-main",
+          annotation_ids: ["ann-t2-a"],
+        }),
+      );
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("draft-checkbox-ann-t2-b")).not.toBeChecked();
+      expect(screen.getByRole("button", { name: /Send to Ghostty/i })).toBeDisabled();
+    });
+
+    // Switch to All Turns: ann-t1 (checked by default) + ann-t2-b (still unchecked)
+    await user.click(screen.getByRole("tab", { name: /All Turns/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("draft-checkbox-ann-t1")).toBeChecked();
+      expect(screen.getByTestId("draft-checkbox-ann-t2-b")).not.toBeChecked();
+      expect(screen.getByText("1/2 selected")).toBeInTheDocument();
+    });
+
+    // Send in All Turns sends ONLY checked ann-t1
+    await user.click(screen.getByRole("button", { name: /Send to Ghostty/i }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "dispatch_feedback_cmd",
+        expect.objectContaining({
+          session_id: "sess-main",
+          annotation_ids: ["ann-t1"],
+        }),
+      );
+    });
+    expect(screen.getByText("Turn 2 comment B")).toBeInTheDocument();
+
+    // Select all re-checks remaining ann-t2-b and re-enables Send
+    await user.click(screen.getByTestId("draft-select-all"));
+    expect(screen.getByTestId("draft-checkbox-ann-t2-b")).toBeChecked();
+    expect(screen.getByRole("button", { name: /Send to Ghostty/i })).toBeEnabled();
+  });
+
+  it("checks_for_update_downloads_and_restarts_via_topbar_pill_and_supports_command_fallback", async () => {
+    const user = userEvent.setup();
+    let canAutoUpdate = true;
+    setupMockBackend({
+      handlers: {
+        get_app_version_cmd: () => "0.1.0",
+        check_for_update_cmd: () => ({
+          current_version: "0.1.0",
+          latest_version: "0.2.0",
+          has_update: true,
+          release_url: "https://github.com/wenzhang1/notefork/releases/tag/v0.2.0",
+          release_notes: "Bookmarks & Auto-update",
+          asset_name: "NoteFork_0.2.0_aarch64.app.tar.gz",
+          asset_url:
+            "https://github.com/wenzhang1/notefork/releases/download/v0.2.0/NoteFork_0.2.0_aarch64.app.tar.gz",
+          checksums_url:
+            "https://github.com/wenzhang1/notefork/releases/download/v0.2.0/SHA256SUMS.txt",
+          can_auto_update: canAutoUpdate,
+          install_path: canAutoUpdate ? "/Applications/NoteFork.app" : null,
+          install_command:
+            "curl -fsSL https://raw.githubusercontent.com/wenzhang1/notefork/main/scripts/install.sh | bash",
+        }),
+        download_update_cmd: () => ({
+          version: "0.2.0",
+          staged_app_path: "/tmp/notefork-updates/NoteFork.app",
+          target_app_path: "/Applications/NoteFork.app",
+          verified_sha256: true,
+        }),
+        apply_update_and_restart_cmd: () => undefined,
+        copy_to_clipboard_cmd: () => undefined,
+        run_update_in_terminal_cmd: () => undefined,
+      },
+    });
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Settings" })).toBeInTheDocument();
+    });
+
+    // Trigger manual check from Settings modal -> surfaces TopBar Update v0.2.0 pill
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    await user.click(await screen.findByTestId("settings-check-updates"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("update-action-pill")).toHaveTextContent(
+        "Update v0.2.0 →",
+      );
+    });
+
+    // Close Settings and click the blue Update pill -> downloads & becomes "Restart to Update →"
+    await user.click(screen.getByRole("button", { name: "Close" }));
+    await user.click(screen.getByTestId("update-action-pill"));
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "download_update_cmd",
+        expect.objectContaining({
+          version: "0.2.0",
+          asset_name: "NoteFork_0.2.0_aarch64.app.tar.gz",
+        }),
+      );
+      expect(screen.getByTestId("update-action-pill")).toHaveTextContent(
+        "Restart to Update →",
+      );
+    });
+
+    // Clicking "Restart to Update →" invokes apply_update_and_restart_cmd
+    await user.click(screen.getByTestId("update-action-pill"));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("apply_update_and_restart_cmd", undefined);
+    });
+
+    // Fallback mode (dev / read-only install): re-check with can_auto_update=false -> opens fallback popover
+    canAutoUpdate = false;
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    await user.click(await screen.findByTestId("settings-check-updates"));
+    await user.click(screen.getByRole("button", { name: "Close" }));
+
+    await user.click(screen.getByTestId("update-action-pill"));
+    const popover = await screen.findByTestId("update-fallback-popover");
+    expect(popover).toBeInTheDocument();
+
+    await user.click(screen.getByTestId("update-copy-command-btn"));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "copy_to_clipboard_cmd",
+        expect.objectContaining({
+          text: expect.stringContaining("scripts/install.sh"),
+        }),
+      );
+    });
+
+    await user.click(screen.getByTestId("update-run-terminal-btn"));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("run_update_in_terminal_cmd", undefined);
+    });
+  });
+
+  it("handles_tray_menu_events_for_about_settings_and_check_updates", async () => {
+    const user = userEvent.setup();
+    setupMockBackend({
+      handlers: {
+        get_app_version_cmd: () => "0.1.0",
+        open_release_url_cmd: () => undefined,
+        check_for_update_cmd: () => ({
+          current_version: "0.1.0",
+          latest_version: "0.2.0",
+          has_update: true,
+          release_url: "https://github.com/wenzhang1/notefork/releases/tag/v0.2.0",
+          release_notes: "",
+          asset_name: "NoteFork_0.2.0_aarch64.app.tar.gz",
+          asset_url:
+            "https://github.com/wenzhang1/notefork/releases/download/v0.2.0/NoteFork_0.2.0_aarch64.app.tar.gz",
+          checksums_url: null,
+          can_auto_update: true,
+          install_path: "/Applications/NoteFork.app",
+          install_command:
+            "curl -fsSL https://raw.githubusercontent.com/wenzhang1/notefork/main/scripts/install.sh | bash",
+        }),
+      },
+    });
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(eventHandlers["tray-open-about"]).toBeDefined();
+      expect(eventHandlers["tray-open-settings"]).toBeDefined();
+      expect(eventHandlers["tray-check-update"]).toBeDefined();
+    });
+
+    // Tray -> About opens AboutModal with logo, version, and GitHub link
+    await act(async () => {
+      eventHandlers["tray-open-about"]?.({ payload: undefined });
+    });
+    const aboutModal = await screen.findByTestId("about-modal");
+    expect(within(aboutModal).getByAltText("NoteFork")).toBeInTheDocument();
+    expect(within(aboutModal).getByText("v0.1.0")).toBeInTheDocument();
+
+    await user.click(screen.getByTestId("about-github-btn"));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("open_release_url_cmd", {
+        url: "https://github.com/wenzhang1/notefork",
+      });
+    });
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByTestId("about-modal")).not.toBeInTheDocument();
+    });
+
+    // Tray -> Settings opens SettingsModal
+    await act(async () => {
+      eventHandlers["tray-open-settings"]?.({ payload: undefined });
+    });
+    expect(await screen.findByRole("dialog", { name: "Settings" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Close" }));
+
+    // Tray -> Check for Updates triggers update check and surfaces TopBar pill
+    await act(async () => {
+      eventHandlers["tray-check-update"]?.({ payload: undefined });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("update-action-pill")).toHaveTextContent(
+        "Update v0.2.0 →",
+      );
     });
   });
 });

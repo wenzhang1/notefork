@@ -5,11 +5,17 @@ import {
   DEFAULT_FEEDBACK_TEMPLATE_ZH,
   formatFeedbackPrompt,
 } from "../lib/feedbackFormatter";
+import {
+  isClaudeDesktopApp,
+  isCodexDesktopApp,
+  terminalDisplayName,
+} from "../lib/formatters";
 import { tauriApi } from "../lib/tauriApi";
 import type {
   Annotation,
   BranchLaunchResult,
   BranchRequest,
+  FrontmostApp,
   GitCommitInfo,
   SessionDetail,
   SessionSummary,
@@ -25,6 +31,8 @@ export interface BranchModalProps {
   sessionDetail: SessionDetail | null;
   draftAnnotations: Annotation[];
   feedbackTemplate?: string;
+  defaultTerminal?: string;
+  summonedApp?: FrontmostApp | null;
   onClose: () => void;
   onLaunched: (result: BranchLaunchResult) => Promise<void>;
 }
@@ -35,19 +43,27 @@ export function BranchModal({
   sessionDetail,
   draftAnnotations,
   feedbackTemplate,
+  defaultTerminal,
+  summonedApp = null,
   onClose,
   onLaunched,
 }: BranchModalProps) {
   const { lang, t } = useI18n();
   const isAntigravity = session.harness === "antigravity";
   const isCursor = session.harness === "cursor";
+  const isCodex = session.harness === "codex";
   const isHandoffHarness = isAntigravity || isCursor;
+  const terminalName = terminalDisplayName(defaultTerminal);
+  const isMatchingDesktop =
+    (isCodex && isCodexDesktopApp(summonedApp)) ||
+    (session.harness === "claude" && isClaudeDesktopApp(summonedApp));
 
   const [label, setLabel] = useState("");
   const [notes, setNotes] = useState("");
   const [pruningOpen, setPruningOpen] = useState(true);
   const [excludedIds, setExcludedIds] = useState<Set<string>>(() => new Set());
   const [isolateWorktree, setIsolateWorktree] = useState(false);
+  const [openInNewWindow, setOpenInNewWindow] = useState(false);
   const [worktreeBaseMode, setWorktreeBaseMode] = useState<"current" | "commit">("current");
   const [commits, setCommits] = useState<GitCommitInfo[]>([]);
   const [selectedCommitSha, setSelectedCommitSha] = useState("");
@@ -60,13 +76,6 @@ export function BranchModal({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const allTurns = sessionDetail?.turns ?? [targetTurn];
-  const maxTurnIndex = useMemo(
-    () =>
-      allTurns.reduce((max, turn) => Math.max(max, turn.index), targetTurn.index),
-    [allTurns, targetTurn.index],
-  );
-  const isLatestTurn = isAntigravity && targetTurn.index >= maxTurnIndex;
-
   const candidateTurns = useMemo(
     () =>
       allTurns
@@ -87,6 +96,7 @@ export function BranchModal({
   useEffect(() => {
     setExcludedIds(new Set());
     setIsolateWorktree(false);
+    setOpenInNewWindow(false);
     setWorktreeBaseMode("current");
     setErrorMsg(null);
   }, [session.id, targetTurn.id]);
@@ -179,7 +189,7 @@ export function BranchModal({
   }, [isHandoffHarness, candidateTurns, targetTurn.id, excludedIds]);
 
   const handoffCharCount = useMemo(() => {
-    if (!isHandoffHarness || isLatestTurn) {
+    if (!isHandoffHarness) {
       return 0;
     }
     return candidateTurns
@@ -188,7 +198,7 @@ export function BranchModal({
         (sum, turn) => sum + turn.user_text.length + turn.assistant_markdown.length,
         0,
       );
-  }, [isHandoffHarness, isLatestTurn, candidateTurns, excludedIds]);
+  }, [isHandoffHarness, candidateTurns, excludedIds]);
 
   const worktreeDisabled = isHandoffHarness || !isGitRepo;
   const worktreeTooltip = isHandoffHarness
@@ -275,7 +285,10 @@ export function BranchModal({
       isolate_worktree: !worktreeDisabled && isolateWorktree,
       worktree_base: worktreeBase,
       opening_prompt: combinedPrompt.length > 0 ? combinedPrompt : null,
-      is_latest_turn: isLatestTurn,
+      is_latest_turn: false,
+      open_in_new_window: !isHandoffHarness
+        ? (!worktreeDisabled && isolateWorktree) || openInNewWindow
+        : false,
     };
 
     try {
@@ -362,13 +375,17 @@ export function BranchModal({
               </div>
             </div>
 
-            {/* Context pruning (Claude/Codex) or Antigravity handoff selector */}
-            {isLatestTurn ? (
-              <div className="rounded-lg border border-blue-400/40 bg-blue-500/[0.08] px-3 py-2 text-[11.5px] text-blue-900 dark:text-blue-200">
-                {t("branchModal.latestForkHint")}
+            {/* Context Handoff info notice for Cursor & Antigravity */}
+            {isHandoffHarness && (
+              <div className="rounded-lg border border-blue-400/40 bg-blue-500/[0.08] px-3 py-2 text-[11.5px] leading-relaxed text-blue-900 dark:text-blue-200">
+                {t("branchModal.handoffNotice", {
+                  app: isCursor ? "Cursor" : "Antigravity",
+                })}
               </div>
-            ) : (
-              <section className="overflow-hidden rounded-xl border nf-border bg-white/50 dark:bg-neutral-900/40">
+            )}
+
+            {/* Context pruning (Claude/Codex) or Antigravity/Cursor handoff selector */}
+            <section className="overflow-hidden rounded-xl border nf-border bg-white/50 dark:bg-neutral-900/40">
                 <button
                   type="button"
                   aria-expanded={pruningOpen}
@@ -468,7 +485,6 @@ export function BranchModal({
                   </div>
                 )}
               </section>
-            )}
 
             {/* Tier 1 Code Isolation (default OFF) */}
             <section className="rounded-xl border nf-border bg-white/50 p-3 dark:bg-neutral-900/40">
@@ -558,6 +574,46 @@ export function BranchModal({
                 </div>
               )}
             </section>
+
+            {/* Claude Code & Codex launch mode: default pastes `/resume <id>` in current dialog; optional new window */}
+            {!isHandoffHarness && (
+              <section className="rounded-xl border nf-border bg-white/50 p-3 dark:bg-neutral-900/40">
+                <label
+                  className={`flex items-start gap-2 select-none ${
+                    !worktreeDisabled && isolateWorktree
+                      ? "cursor-not-allowed opacity-75"
+                      : "cursor-pointer"
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={(!worktreeDisabled && isolateWorktree) || openInNewWindow}
+                    disabled={!worktreeDisabled && isolateWorktree}
+                    onChange={(e) => setOpenInNewWindow(e.target.checked)}
+                    className="mt-0.5 rounded border-neutral-300 text-blue-600 disabled:cursor-not-allowed"
+                  />
+                  <span className="flex flex-col">
+                    <span className="font-medium text-neutral-800 dark:text-neutral-100">
+                      {t("branchModal.openInNewWindowToggle", {
+                        terminal: terminalName,
+                      })}
+                    </span>
+                    <span className="mt-0.5 text-[11px] text-neutral-500 dark:text-neutral-400">
+                      {!worktreeDisabled && isolateWorktree
+                        ? t("branchModal.openInNewWindowRequiredByWorktree")
+                        : isMatchingDesktop
+                          ? t("branchModal.openInNewWindowDesktopHint", {
+                              app: summonedApp?.name || (isCodex ? "Codex" : "Claude"),
+                              terminal: terminalName,
+                            })
+                          : t("branchModal.openInNewWindowHint", {
+                              harness: isCodex ? "Codex" : "Claude Code",
+                            })}
+                    </span>
+                  </span>
+                </label>
+              </section>
+            )}
 
             {/* Opening prompt + optional draft comment attachment */}
             <section className="space-y-2">

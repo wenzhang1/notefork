@@ -2,6 +2,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   Annotation,
+  Bookmark,
   BranchEdge,
   BranchLaunchResult,
   BranchRequest,
@@ -16,6 +17,8 @@ import type {
   SessionSummary,
   SessionWindow,
   TurnStepsPayload,
+  UpdateCheckResult,
+  UpdateDownloadResult,
   UserPreferences,
   WorktreeView,
 } from "../types/domain";
@@ -126,12 +129,33 @@ export const tauriApi = {
     return invoke<void>("delete_annotation", { id });
   },
 
+  listBookmarks(session_id: string): Promise<Bookmark[]> {
+    return invoke<Bookmark[]>("list_bookmarks", { session_id });
+  },
+
+  saveBookmark(bookmark: Bookmark): Promise<void> {
+    return invoke<void>("save_bookmark", { bookmark });
+  },
+
+  deleteBookmark(id: string): Promise<void> {
+    return invoke<void>("delete_bookmark", { id });
+  },
+
+  setLockedSession(session_id: string | null): Promise<void> {
+    return invoke<void>("set_locked_session_cmd", { session_id });
+  },
+
+  startWindowDrag(): Promise<void> {
+    return invoke<void>("start_window_drag_cmd", undefined);
+  },
+
   dispatchFeedback(
     session_id: string,
     annotation_ids: string[],
     formatted_text: string,
     auto_enter: boolean,
     force_paste: boolean,
+    harness?: HarnessKind,
   ): Promise<DispatchResult> {
     return invoke<DispatchResult>("dispatch_feedback_cmd", {
       session_id,
@@ -139,6 +163,7 @@ export const tauriApi = {
       formatted_text,
       auto_enter,
       force_paste,
+      ...(harness !== undefined ? { harness } : {}),
     });
   },
 
@@ -174,6 +199,25 @@ export const tauriApi = {
       label,
       notes,
     });
+  },
+
+  deleteBranchEdge(
+    child_session_id: string,
+    delete_local_file = false,
+    file_path?: string,
+    harness?: HarnessKind,
+  ): Promise<void> {
+    const payload: Record<string, unknown> = { child_session_id };
+    if (delete_local_file) {
+      payload.delete_local_file = true;
+      if (file_path) {
+        payload.file_path = file_path;
+      }
+      if (harness) {
+        payload.harness = harness;
+      }
+    }
+    return invoke<void>("delete_branch_edge_cmd", payload);
   },
 
   listPendingLinks(): Promise<PendingLink[]> {
@@ -241,6 +285,44 @@ export const tauriApi = {
     return invoke<void>("open_accessibility_settings_cmd", undefined);
   },
 
+  copyToClipboard(text: string): Promise<void> {
+    return invoke<void>("copy_to_clipboard_cmd", { text });
+  },
+
+  getAppVersion(): Promise<string> {
+    return invoke<string>("get_app_version_cmd", undefined);
+  },
+
+  checkForUpdate(): Promise<UpdateCheckResult> {
+    return invoke<UpdateCheckResult>("check_for_update_cmd", undefined);
+  },
+
+  downloadUpdate(
+    version: string,
+    asset_name: string,
+    asset_url: string,
+    checksums_url: string | null,
+  ): Promise<UpdateDownloadResult> {
+    return invoke<UpdateDownloadResult>("download_update_cmd", {
+      version,
+      asset_name,
+      asset_url,
+      checksums_url,
+    });
+  },
+
+  applyUpdateAndRestart(): Promise<void> {
+    return invoke<void>("apply_update_and_restart_cmd", undefined);
+  },
+
+  openReleaseUrl(url: string): Promise<void> {
+    return invoke<void>("open_release_url_cmd", { url });
+  },
+
+  runUpdateInTerminal(): Promise<void> {
+    return invoke<void>("run_update_in_terminal_cmd", undefined);
+  },
+
   onSessionUpdated(
     handler: (event: SessionUpdatedEvent) => void,
   ): Promise<UnlistenFn> {
@@ -260,5 +342,17 @@ export const tauriApi = {
     handler: (event: OverlayContext) => void,
   ): Promise<UnlistenFn> {
     return subscribeEvent<OverlayContext>("overlay-summoned", handler);
+  },
+
+  onTrayOpenAbout(handler: () => void): Promise<UnlistenFn> {
+    return subscribeEvent<void>("tray-open-about", () => handler());
+  },
+
+  onTrayOpenSettings(handler: () => void): Promise<UnlistenFn> {
+    return subscribeEvent<void>("tray-open-settings", () => handler());
+  },
+
+  onTrayCheckUpdate(handler: () => void): Promise<UnlistenFn> {
+    return subscribeEvent<void>("tray-check-update", () => handler());
   },
 };

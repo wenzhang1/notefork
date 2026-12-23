@@ -1,0 +1,80 @@
+name: Bug Report
+description: Report a bug, crash, or unexpected behavior in NoteFork
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug! Please fill in as much detail as possible so we can reproduce and fix it quickly.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the bug.
+      placeholder: Describe what went wrong...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: harness
+    attributes:
+      label: Affected AI Harness
+      description: Which AI coding tool were you using when this occurred?
+      options:
+        - Claude Code
+        - Codex
+        - Antigravity
+        - Cursor / Grok Build
+        - Multiple / General UI
+    validations:
+      required: true
+
+  - type: input
+    id: host_app
+    attributes:
+      label: Host Terminal or Desktop App
+      description: Where were you summoning NoteFork from?
+      placeholder: e.g. Ghostty 1.1, iTerm2, Terminal.app, VS Code, Claude Desktop, Antigravity
+    validations:
+      required: false
+
+  - type: input
+    id: version
+    attributes:
+      label: NoteFork & macOS Version
+      description: Include NoteFork version (or commit SHA) and macOS version + architecture.
+      placeholder: e.g. NoteFork v0.2.0, macOS 15.2 (Apple Silicon)
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Exact steps to reproduce the behavior.
+      value: |
+        1. Open ...
+        2. Press `Option+Space` and ...
+        3. Click ...
+        4. Observe error
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: What did you expect to happen instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Screenshots, Error Messages, or Logs
+      description: Paste any relevant screenshots, toast error text, or terminal logs. Please redact any private paths or tokens.
+      placeholder: Optional screenshots or logs...
+    validations:
+      required: false

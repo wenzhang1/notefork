@@ -305,9 +305,16 @@ pub fn fork_claude_session(
         }
     };
 
-    let new_file_path = projects_root
-        .join(encode_cwd(&target_cwd))
-        .join(format!("{new_session_id}.jsonl"));
+    let target_dir = if new_cwd.is_none() {
+        source_path
+            .parent()
+            .filter(|parent| parent.starts_with(projects_root))
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| projects_root.join(encode_cwd(&target_cwd)))
+    } else {
+        projects_root.join(encode_cwd(&target_cwd))
+    };
+    let new_file_path = target_dir.join(format!("{new_session_id}.jsonl"));
 
     let mut output = String::new();
 

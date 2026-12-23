@@ -1,16 +1,24 @@
 import { useCallback, useEffect, useState } from "react";
 import { useI18n } from "../i18n";
+import { terminalDisplayName } from "../lib/formatters";
 import { tauriApi } from "../lib/tauriApi";
 import type { WorktreeView } from "../types/domain";
 
 export interface WorktreeManagerProps {
+  defaultTerminal?: string;
   onClose: () => void;
   onToast?: (text: string, tone?: "info" | "error") => void;
   onRemoved?: () => Promise<void> | void;
 }
 
-export function WorktreeManager({ onClose, onToast, onRemoved }: WorktreeManagerProps) {
+export function WorktreeManager({
+  defaultTerminal,
+  onClose,
+  onToast,
+  onRemoved,
+}: WorktreeManagerProps) {
   const { t } = useI18n();
+  const terminalName = terminalDisplayName(defaultTerminal);
   const [worktrees, setWorktrees] = useState<WorktreeView[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyPath, setBusyPath] = useState<string | null>(null);
@@ -216,7 +224,7 @@ export function WorktreeManager({ onClose, onToast, onRemoved }: WorktreeManager
                         onClick={() => void handleReveal(record.path, true)}
                         className="rounded-md border nf-border bg-white/80 px-2.5 py-1 text-[11px] font-medium text-neutral-700 transition-colors hover:bg-white disabled:cursor-not-allowed disabled:opacity-45 dark:bg-neutral-800/70 dark:text-neutral-200 dark:hover:bg-neutral-800"
                       >
-                        {t("worktrees.openGhostty")}
+                        {t("worktrees.openGhostty", { terminal: terminalName })}
                       </button>
                       <button
                         type="button"

@@ -14,6 +14,12 @@
   --nf-highlight-active-bg: rgba(251, 191, 36, 0.72);
   --nf-badge-bg: #d97706;
   --nf-badge-fg: #ffffff;
+  --nf-highlight-sent-bg: rgba(16, 185, 129, 0.16);
+  --nf-highlight-sent-bg-hover: rgba(16, 185, 129, 0.28);
+  --nf-highlight-sent-border: rgba(5, 150, 105, 0.45);
+  --nf-highlight-sent-active-bg: rgba(16, 185, 129, 0.34);
+  --nf-badge-sent-bg: #059669;
+  --nf-badge-sent-fg: #ffffff;
   --nf-code-bg: #f4f4f6;
   --nf-code-header: #ebedf0;
   --nf-code-fg: #1f2937;
@@ -33,6 +39,12 @@
     --nf-highlight-active-bg: rgba(245, 158, 11, 0.46);
     --nf-badge-bg: #f59e0b;
     --nf-badge-fg: #18181b;
+    --nf-highlight-sent-bg: rgba(16, 185, 129, 0.16);
+    --nf-highlight-sent-bg-hover: rgba(16, 185, 129, 0.28);
+    --nf-highlight-sent-border: rgba(52, 211, 153, 0.48);
+    --nf-highlight-sent-active-bg: rgba(16, 185, 129, 0.36);
+    --nf-badge-sent-bg: #10b981;
+    --nf-badge-sent-fg: #052e16;
     --nf-code-bg: #111114;
     --nf-code-header: #1c1c21;
     --nf-code-fg: #e4e4e7;
@@ -234,6 +246,34 @@ mark.nf-highlight-active {
   animation: nf-pulse 900ms ease-out 1;
 }
 
+mark.nf-highlight-sent {
+  background-color: var(--nf-highlight-sent-bg);
+  border-bottom: 1.5px dashed var(--nf-highlight-sent-border);
+}
+
+mark.nf-highlight-sent:hover {
+  background-color: var(--nf-highlight-sent-bg-hover);
+}
+
+mark.nf-highlight-sent.nf-highlight-active {
+  background-color: var(--nf-highlight-sent-active-bg);
+  box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.38);
+}
+
+mark.nf-highlight-bookmark {
+  background-color: rgba(59, 130, 246, 0.14);
+  border-bottom: 1.5px solid rgba(59, 130, 246, 0.65);
+}
+
+mark.nf-highlight-bookmark:hover {
+  background-color: rgba(59, 130, 246, 0.24);
+}
+
+mark.nf-highlight-bookmark.nf-highlight-active {
+  background-color: rgba(59, 130, 246, 0.3);
+  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.42);
+}
+
 sup.nf-highlight-badge {
   display: inline-flex;
   align-items: center;
@@ -257,6 +297,16 @@ sup.nf-highlight-badge {
 
 sup.nf-highlight-badge:hover {
   transform: scale(1.1);
+}
+
+sup.nf-highlight-badge-sent {
+  background: var(--nf-badge-sent-bg);
+  color: var(--nf-badge-sent-fg);
+}
+
+sup.nf-highlight-badge-bookmark {
+  background: rgba(59, 130, 246, 0.9);
+  color: #ffffff;
 }
 
 .nf-card-pulse {

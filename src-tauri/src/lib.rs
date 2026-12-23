@@ -4,6 +4,7 @@ pub mod git;
 pub mod macos;
 pub mod models;
 pub mod store;
+pub mod updater;
 pub mod watcher;
 
 use std::collections::HashMap;
@@ -11,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
@@ -20,12 +21,31 @@ use crate::commands::{
     enrich_summaries_with_roots, ensure_initial_scan, parse_session_summary,
     upsert_session_cache_entry, AppState, OverlayState, SessionDetailCache,
 };
-use crate::macos::{ActiveTerminalHint, MacOsDriver, NOTEFORK_BUNDLE_ID};
+use crate::macos::{ActiveTerminalHint, MacOsDriver, WindowFocusHint, NOTEFORK_BUNDLE_ID};
 use crate::models::{FrontmostApp, HarnessKind, OverlayContext, SessionSummary};
 use crate::store::Store;
 use crate::watcher::{SessionIndexer, SessionWatcher, WatchRoots, WatcherEvent};
 
 struct WatcherGuard(#[allow(dead_code)] Mutex<Option<SessionWatcher>>);
+
+pub(crate) struct TrayMenuHandles {
+    check_update_item: Mutex<Option<MenuItem<tauri::Wry>>>,
+}
+
+pub(crate) fn set_tray_update_item_ready(app: &AppHandle, ready: bool) {
+    if let Some(handles) = app.try_state::<TrayMenuHandles>() {
+        if let Ok(guard) = handles.check_update_item.lock() {
+            if let Some(item) = guard.as_ref() {
+                let label = if ready {
+                    "Restart to Update"
+                } else {
+                    "Check for Updates"
+                };
+                let _ = item.set_text(label);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 struct SessionUpdatedEvent {
@@ -74,11 +94,155 @@ fn default_db_path(home: &PathBuf) -> PathBuf {
         .join("state.db")
 }
 
+#[derive(Debug, Clone)]
+struct SummonMatch {
+    session: SessionSummary,
+    is_exact: bool,
+}
+
+fn normalize_title_for_match(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_space = true;
+    for ch in input.chars() {
+        let mapped = match ch {
+            '（' => '(',
+            '）' => ')',
+            '：' => ':',
+            '—' | '–' => '-',
+            c if c.is_whitespace() => ' ',
+            c => c,
+        };
+        if mapped == ' ' {
+            if !prev_space && !out.ends_with('(') {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            // Normalize spacing around parens so `Discussion（copied）` and `Discussion (copied)` match equally.
+            if (mapped == '(' || mapped == ')') && out.ends_with(' ') {
+                out.pop();
+            }
+            for lc in mapped.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn score_texts_against_sessions(
+    summaries: &[SessionSummary],
+    harness: HarnessKind,
+    texts: &[String],
+    require_unique: bool,
+) -> Option<SessionSummary> {
+    if texts.is_empty() {
+        return None;
+    }
+
+    let mut matched_ids: Vec<((u8, usize), &SessionSummary)> = Vec::new();
+    for summary in summaries.iter().filter(|s| s.harness == harness) {
+        let norm_title = normalize_title_for_match(&summary.title);
+        let title_chars = norm_title.chars().count();
+        if title_chars < 4 {
+            continue;
+        }
+        let mut best_tier = 0u8;
+        for text in texts {
+            let tier = if *text == norm_title {
+                3
+            } else if text.contains(&norm_title) {
+                2
+            } else if let Some(prefix) = text
+                .strip_suffix('…')
+                .or_else(|| text.strip_suffix("..."))
+                .map(str::trim)
+            {
+                if prefix.chars().count() >= 10 && norm_title.starts_with(prefix) {
+                    1
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            if tier > best_tier {
+                best_tier = tier;
+            }
+        }
+        if best_tier > 0 {
+            matched_ids.push(((best_tier, title_chars), summary));
+        }
+    }
+
+    if matched_ids.is_empty() {
+        return None;
+    }
+    if require_unique && matched_ids.len() > 1 {
+        return None;
+    }
+    matched_ids
+        .into_iter()
+        .max_by(|(a, _), (b, _)| a.cmp(b))
+        .map(|(_, s)| s.clone())
+}
+
+fn match_session_by_window_hint(
+    summaries: &[SessionSummary],
+    harness: HarnessKind,
+    hint: &WindowFocusHint,
+) -> Option<SessionSummary> {
+    // 1. Focused window title (highest confidence; skip generic app names).
+    if let Some(ref wt) = hint.window_title {
+        let norm = normalize_title_for_match(wt);
+        if norm.chars().count() >= 4
+            && !matches!(
+                norm.as_str(),
+                "antigravity"
+                    | "cursor"
+                    | "grok build"
+                    | "codex"
+                    | "openai codex"
+                    | "claude"
+                    | "claude desktop"
+            )
+        {
+            if let Some(hit) = score_texts_against_sessions(summaries, harness, &[norm], false) {
+                return Some(hit);
+            }
+        }
+    }
+
+    // 2. High-signal active-pane / selected-item texts (excludes unselected sidebar list items).
+    let primary_norm: Vec<String> = hint
+        .primary_texts
+        .iter()
+        .map(|t| normalize_title_for_match(t))
+        .filter(|t| t.chars().count() >= 4)
+        .collect();
+    if let Some(hit) = score_texts_against_sessions(summaries, harness, &primary_norm, false) {
+        return Some(hit);
+    }
+
+    // 3. Fallback to general visible texts ONLY when a single unique session matches
+    //    (prevents unselected sidebar lists containing multiple chats from hijacking the match).
+    let visible_norm: Vec<String> = hint
+        .visible_texts
+        .iter()
+        .map(|t| normalize_title_for_match(t))
+        .filter(|t| t.chars().count() >= 4)
+        .collect();
+    score_texts_against_sessions(summaries, harness, &visible_norm, true)
+}
+
 fn match_summoned_session(
     effective_app: Option<&FrontmostApp>,
     summaries: &[SessionSummary],
     terminal_hint: Option<&ActiveTerminalHint>,
-) -> Option<SessionSummary> {
+    window_hint: Option<&WindowFocusHint>,
+    cursor_active_id: Option<&str>,
+) -> Option<SummonMatch> {
     let app = effective_app?;
     if summaries.is_empty() {
         return None;
@@ -87,29 +251,105 @@ fn match_summoned_session(
     let bid = app.bundle_id.to_ascii_lowercase();
     let name = app.name.to_ascii_lowercase();
     if bid.contains("antigravity") || name.contains("antigravity") {
+        if let Some(wh) = window_hint {
+            if let Some(exact) = match_session_by_window_hint(summaries, HarnessKind::Antigravity, wh)
+            {
+                return Some(SummonMatch {
+                    session: exact,
+                    is_exact: true,
+                });
+            }
+        }
         return summaries
             .iter()
             .find(|s| s.harness == HarnessKind::Antigravity)
-            .cloned();
+            .cloned()
+            .map(|session| SummonMatch {
+                session,
+                is_exact: false,
+            });
     }
     if bid == crate::macos::CURSOR_BUNDLE_ID
         || bid.contains("cursor")
         || name.contains("cursor")
         || name.contains("grok build")
     {
+        if let Some(cid) = cursor_active_id {
+            if let Some(exact) = summaries
+                .iter()
+                .find(|s| s.harness == HarnessKind::Cursor && s.id == cid)
+            {
+                return Some(SummonMatch {
+                    session: exact.clone(),
+                    is_exact: true,
+                });
+            }
+        }
+        if let Some(wh) = window_hint {
+            if let Some(exact) = match_session_by_window_hint(summaries, HarnessKind::Cursor, wh) {
+                return Some(SummonMatch {
+                    session: exact,
+                    is_exact: true,
+                });
+            }
+        }
         return summaries
             .iter()
             .find(|s| s.harness == HarnessKind::Cursor)
-            .cloned();
+            .cloned()
+            .map(|session| SummonMatch {
+                session,
+                is_exact: false,
+            });
     }
-    if bid.contains("ghostty") || name.contains("ghostty") {
+    if crate::macos::is_codex_desktop_app(app) {
+        if let Some(wh) = window_hint {
+            if let Some(exact) = match_session_by_window_hint(summaries, HarnessKind::Codex, wh) {
+                return Some(SummonMatch {
+                    session: exact,
+                    is_exact: true,
+                });
+            }
+        }
+        return summaries
+            .iter()
+            .find(|s| s.harness == HarnessKind::Codex)
+            .cloned()
+            .map(|session| SummonMatch {
+                session,
+                is_exact: false,
+            });
+    }
+    if crate::macos::is_claude_desktop_app(app) {
+        if let Some(wh) = window_hint {
+            if let Some(exact) = match_session_by_window_hint(summaries, HarnessKind::Claude, wh) {
+                return Some(SummonMatch {
+                    session: exact,
+                    is_exact: true,
+                });
+            }
+        }
+        return summaries
+            .iter()
+            .find(|s| s.harness == HarnessKind::Claude)
+            .cloned()
+            .map(|session| SummonMatch {
+                session,
+                is_exact: false,
+            });
+    }
+    if crate::macos::is_terminal_app(app) {
         if let Some(hint) = terminal_hint {
             // 1. Exact session UUID from `codex resume <uuid>`, `claude --resume <id>`, or writer lock
             if let Some(sid) = hint.session_id.as_deref() {
-                if let Some(exact) = summaries.iter().find(|s| {
-                    s.id == sid && hint.harness.is_none_or(|h| s.harness == h)
-                }) {
-                    return Some(exact.clone());
+                if let Some(exact) = summaries
+                    .iter()
+                    .find(|s| s.id == sid && hint.harness.is_none_or(|h| s.harness == h))
+                {
+                    return Some(SummonMatch {
+                        session: exact.clone(),
+                        is_exact: true,
+                    });
                 }
             }
             // 2. Exact harness + cwd match
@@ -118,20 +358,48 @@ fn match_summoned_session(
                     .iter()
                     .find(|s| s.harness == h && s.cwd == cwd)
                 {
-                    return Some(by_cwd.clone());
+                    return Some(SummonMatch {
+                        session: by_cwd.clone(),
+                        is_exact: true,
+                    });
                 }
             }
             // 3. Newest session for the detected harness (Codex vs Claude)
             if let Some(h) = hint.harness {
                 if let Some(by_harness) = summaries.iter().find(|s| s.harness == h) {
-                    return Some(by_harness.clone());
+                    return Some(SummonMatch {
+                        session: by_harness.clone(),
+                        is_exact: true,
+                    });
+                }
+            }
+        }
+        if let Some(wh) = window_hint {
+            if let Some(ref wt) = wh.window_title {
+                let wt_lc = wt.to_ascii_lowercase();
+                if let Some(by_title) = summaries.iter().find(|s| {
+                    matches!(s.harness, HarnessKind::Claude | HarnessKind::Codex)
+                        && !s.cwd.is_empty()
+                        && std::path::Path::new(&s.cwd)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                            .is_some_and(|base| base.len() >= 3 && wt_lc.contains(&base))
+                }) {
+                    return Some(SummonMatch {
+                        session: by_title.clone(),
+                        is_exact: true,
+                    });
                 }
             }
         }
         return summaries
             .iter()
             .find(|s| matches!(s.harness, HarnessKind::Claude | HarnessKind::Codex))
-            .cloned();
+            .cloned()
+            .map(|session| SummonMatch {
+                session,
+                is_exact: false,
+            });
     }
 
     None
@@ -142,7 +410,7 @@ fn match_summoned_session_id(
     effective_app: Option<&FrontmostApp>,
     summaries: &[SessionSummary],
 ) -> Option<String> {
-    match_summoned_session(effective_app, summaries, None).map(|s| s.id)
+    match_summoned_session(effective_app, summaries, None, None, None).map(|m| m.session.id)
 }
 
 fn resolve_summon_state(
@@ -150,17 +418,31 @@ fn resolve_summon_state(
     frontmost: Option<FrontmostApp>,
     cached_summaries: &[SessionSummary],
     terminal_hint: Option<&ActiveTerminalHint>,
-) -> (Option<FrontmostApp>, Option<String>, Option<SessionSummary>) {
+    window_hint: Option<&WindowFocusHint>,
+    cursor_active_id: Option<&str>,
+) -> (Option<FrontmostApp>, Option<String>, Option<SessionSummary>, bool) {
     if let Some(app_info) = frontmost.filter(|a| a.bundle_id != NOTEFORK_BUNDLE_ID) {
         overlay.summoned_app = Some(app_info);
     }
-    let matched = match_summoned_session(overlay.summoned_app.as_ref(), cached_summaries, terminal_hint);
-    overlay.summoned_session_id = matched.as_ref().map(|s| s.id.clone());
-    overlay.summoned_session = matched;
+    let matched = match_summoned_session(
+        overlay.summoned_app.as_ref(),
+        cached_summaries,
+        terminal_hint,
+        window_hint,
+        cursor_active_id,
+    );
+    let is_exact = matched.as_ref().is_some_and(|m| m.is_exact);
+    overlay.session_match_exact = is_exact;
+    overlay.summoned_session_id = matched
+        .as_ref()
+        .filter(|m| m.is_exact)
+        .map(|m| m.session.id.clone());
+    overlay.summoned_session = matched.map(|m| m.session);
     (
         overlay.summoned_app.clone(),
         overlay.summoned_session_id.clone(),
         overlay.summoned_session.clone(),
+        overlay.session_match_exact,
     )
 }
 
@@ -209,9 +491,7 @@ fn toggle_overlay(app: &AppHandle) {
         });
 
     let terminal_hint = effective_app.as_ref().and_then(|app_info| {
-        let bid = app_info.bundle_id.to_ascii_lowercase();
-        let name = app_info.name.to_ascii_lowercase();
-        if bid.contains("ghostty") || name.contains("ghostty") {
+        if crate::macos::is_terminal_app(app_info) {
             Some(
                 state
                     .driver
@@ -223,7 +503,7 @@ fn toggle_overlay(app: &AppHandle) {
     });
 
     // Fast fresh scan (uses stat + summary_by_path mtime cache, ~3-10ms) so newly-started chats
-    // in Antigravity or Ghostty (Codex/Claude) are matched accurately on hotkey summon.
+    // in Antigravity, Cursor, Codex/Claude Desktop, or terminals are matched accurately on hotkey summon.
     let target_harness = effective_app.as_ref().and_then(|app_info| {
         let bid = app_info.bundle_id.to_ascii_lowercase();
         let name = app_info.name.to_ascii_lowercase();
@@ -235,12 +515,31 @@ fn toggle_overlay(app: &AppHandle) {
             || name.contains("grok build")
         {
             Some(HarnessKind::Cursor)
-        } else if bid.contains("ghostty") || name.contains("ghostty") {
+        } else if crate::macos::is_codex_desktop_app(app_info) {
+            Some(HarnessKind::Codex)
+        } else if crate::macos::is_claude_desktop_app(app_info) {
+            Some(HarnessKind::Claude)
+        } else if crate::macos::is_terminal_app(app_info) {
             terminal_hint.as_ref().and_then(|h| h.harness)
         } else {
             None
         }
     });
+
+    let window_hint = effective_app
+        .as_ref()
+        .map(|app_info| state.driver.focused_window_hint(app_info.pid));
+
+    let cursor_active_id = if target_harness == Some(HarnessKind::Cursor) {
+        crate::adapters::cursor::detect_active_cursor_composer(
+            &state.watch_roots.cursor_user_dir,
+            window_hint.as_ref().and_then(|h| h.window_title.as_deref()),
+        )
+    } else {
+        None
+    };
+
+    let dismissed_ids = state.store.list_dismissed_branch_ids().unwrap_or_default();
 
     let mut fresh_candidates = {
         let mut path_cache = state
@@ -249,22 +548,26 @@ fn toggle_overlay(app: &AppHandle) {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let search_id = terminal_hint
             .as_ref()
-            .and_then(|h| h.session_id.as_deref());
-        let mut page = SessionIndexer::scan_page(
+            .and_then(|h| h.session_id.as_deref())
+            .or(cursor_active_id.as_deref())
+            .filter(|id| !dismissed_ids.contains(*id));
+        let mut page = SessionIndexer::scan_page_excluding(
             &state.watch_roots,
             target_harness,
             0,
-            20,
+            25,
             search_id,
+            &dismissed_ids,
             &mut path_cache,
         );
         if page.sessions.is_empty() && search_id.is_some() {
-            page = SessionIndexer::scan_page(
+            page = SessionIndexer::scan_page_excluding(
                 &state.watch_roots,
                 target_harness,
                 0,
-                20,
+                25,
                 None,
+                &dismissed_ids,
                 &mut path_cache,
             );
         }
@@ -284,27 +587,48 @@ fn toggle_overlay(app: &AppHandle) {
     let cached_summaries = if !fresh_candidates.is_empty() {
         fresh_candidates
     } else {
-        state
+        let mut cached = state
             .sessions_cache
             .lock()
             .map(|guard| guard.clone())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if !dismissed_ids.is_empty() {
+            cached.retain(|s| !dismissed_ids.contains(&s.id));
+        }
+        cached
     };
 
-    let (summoned_app_out, summoned_session_id_out, summoned_session_out) = {
+    let (
+        summoned_app_out,
+        summoned_session_id_out,
+        summoned_session_out,
+        session_match_exact_out,
+        needs_initial_position,
+    ) = {
         let mut overlay = match state.overlay.lock() {
             Ok(guard) => guard,
             Err(_) => return,
         };
-        resolve_summon_state(
+        let needs_pos = !overlay.has_positioned;
+        overlay.has_positioned = true;
+        overlay.last_shown_at = Some(std::time::Instant::now());
+        let (a, sid, s, exact) = resolve_summon_state(
             &mut overlay,
             frontmost,
             &cached_summaries,
             terminal_hint.as_ref(),
-        )
+            window_hint.as_ref(),
+            cursor_active_id.as_deref(),
+        );
+        (a, sid, s, exact, needs_pos)
     };
 
-    resize_and_center_overlay(&window);
+    if needs_initial_position {
+        resize_and_center_overlay(&window);
+    } else {
+        let _ = window.set_always_on_top(true);
+        let _ = window.set_visible_on_all_workspaces(true);
+    }
     let _ = window.show();
     let _ = window.set_focus();
 
@@ -312,22 +636,93 @@ fn toggle_overlay(app: &AppHandle) {
         summoned_app: summoned_app_out,
         summoned_session_id: summoned_session_id_out,
         summoned_session: summoned_session_out,
+        session_match_exact: session_match_exact_out,
         accessibility_trusted: state.driver.is_accessibility_trusted(),
     };
     let _ = app.emit("overlay-summoned", ctx);
 }
 
+fn show_overlay_for_action(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let state = app.state::<AppState>();
+    let needs_initial_position = match state.overlay.lock() {
+        Ok(mut overlay) => {
+            let needs_pos = !overlay.has_positioned;
+            overlay.has_positioned = true;
+            overlay.last_shown_at = Some(std::time::Instant::now());
+            needs_pos
+        }
+        Err(_) => false,
+    };
+    if needs_initial_position {
+        resize_and_center_overlay(&window);
+    } else {
+        let _ = window.set_always_on_top(true);
+        let _ = window.set_visible_on_all_workspaces(true);
+    }
+    let _ = window.show();
+    let _ = window.set_focus();
+}
+
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    let about_item = MenuItem::with_id(app, "about", "About NoteFork", true, None::<&str>)?;
+    let check_update_item =
+        MenuItem::with_id(app, "check_update", "Check for Updates", true, None::<&str>)?;
+    let sep1 = PredefinedMenuItem::separator(app)?;
     let open_item = MenuItem::with_id(app, "open", "Open NoteFork", true, None::<&str>)?;
+    let settings_item = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
+    let sep2 = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit NoteFork", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open_item, &quit_item])?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &about_item,
+            &check_update_item,
+            &sep1,
+            &open_item,
+            &settings_item,
+            &sep2,
+            &quit_item,
+        ],
+    )?;
+
+    app.manage(TrayMenuHandles {
+        check_update_item: Mutex::new(Some(check_update_item)),
+    });
 
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)
         .tooltip("NoteFork")
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
+            "about" => {
+                show_overlay_for_action(app);
+                let _ = app.emit("tray-open-about", ());
+            }
+            "check_update" => {
+                let state = app.state::<AppState>();
+                let staged = state
+                    .staged_update
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.take());
+                if let Some(staged_update) = staged {
+                    if crate::updater::spawn_apply_update_helper(&staged_update).is_ok() {
+                        app.exit(0);
+                        return;
+                    }
+                    set_tray_update_item_ready(app, false);
+                }
+                show_overlay_for_action(app);
+                let _ = app.emit("tray-check-update", ());
+            }
             "open" => toggle_overlay(app),
+            "settings" => {
+                show_overlay_for_action(app);
+                let _ = app.emit("tray-open-settings", ());
+            }
             "quit" => app.exit(0),
             _ => {}
         })
@@ -356,7 +751,7 @@ pub fn run() {
     let worktrees_root = default_worktrees_root(&home);
     let db_path = default_db_path(&home);
 
-    let store = Store::open(&db_path).expect("failed to open NoteFork SQLite store");
+    let store = Arc::new(Store::open(&db_path).expect("failed to open NoteFork SQLite store"));
     let prefs = store.get_preferences().unwrap_or_default();
     let driver: Arc<dyn crate::macos::PlatformDriver> = Arc::new(MacOsDriver);
 
@@ -365,7 +760,7 @@ pub fn run() {
     let detail_cache = Arc::new(Mutex::new(SessionDetailCache::default()));
     let initial_scan_done = Arc::new(Mutex::new(false));
     let app_state = AppState {
-        store: Arc::new(store),
+        store: Arc::clone(&store),
         watch_roots: watch_roots.clone(),
         worktrees_root,
         driver,
@@ -373,12 +768,15 @@ pub fn run() {
             summoned_app: None,
             summoned_session_id: None,
             summoned_session: None,
+            session_match_exact: false,
             current_hotkey: Some(prefs.hotkey.clone()),
+            ..OverlayState::default()
         })),
         sessions_cache: Arc::clone(&sessions_cache),
         summary_by_path,
         detail_cache,
         initial_scan_done: Arc::clone(&initial_scan_done),
+        staged_update: Arc::new(Mutex::new(None)),
     };
 
     tauri::Builder::default()
@@ -407,6 +805,9 @@ pub fn run() {
 
             if let Some(window) = app.get_webview_window("main") {
                 resize_and_center_overlay(&window);
+                if let Ok(mut overlay) = app.state::<AppState>().overlay.lock() {
+                    overlay.has_positioned = true;
+                }
             }
 
             setup_tray(&handle)?;
@@ -433,6 +834,7 @@ pub fn run() {
 
             let watcher_handle = handle.clone();
             let watcher_cache = Arc::clone(&sessions_cache);
+            let watcher_store = Arc::clone(&store);
             let watcher_roots = watch_roots.clone();
             let watcher = SessionWatcher::start(watch_roots.clone(), move |event| match event {
                 WatcherEvent::SessionUpdated {
@@ -440,6 +842,13 @@ pub fn run() {
                     session_id,
                     path,
                 } => {
+                    if watcher_store
+                        .list_dismissed_branch_ids()
+                        .unwrap_or_default()
+                        .contains(&session_id)
+                    {
+                        return;
+                    }
                     let is_subagent = match harness {
                         HarnessKind::Codex => {
                             crate::adapters::codex::load_codex_subagent_ids(
@@ -534,9 +943,29 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if window.label() == "main" {
-                if let WindowEvent::CloseRequested { api, .. } = event {
-                    api.prevent_close();
-                    let _ = window.hide();
+                match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                    WindowEvent::Focused(false) => {
+                        let state = window.state::<AppState>();
+                        let within_grace = state
+                            .overlay
+                            .lock()
+                            .ok()
+                            .and_then(|o| o.last_shown_at)
+                            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(350));
+                        let hide_on_blur = state
+                            .store
+                            .get_preferences()
+                            .map(|p| p.hide_on_blur)
+                            .unwrap_or(true);
+                        if hide_on_blur && !within_grace && window.is_visible().unwrap_or(false) {
+                            let _ = window.hide();
+                        }
+                    }
+                    _ => {}
                 }
             }
         })
@@ -550,11 +979,17 @@ pub fn run() {
             commands::list_annotations,
             commands::save_annotation,
             commands::delete_annotation,
+            commands::list_bookmarks,
+            commands::save_bookmark,
+            commands::delete_bookmark,
+            commands::set_locked_session_cmd,
+            commands::start_window_drag_cmd,
             commands::dispatch_feedback_cmd,
             commands::branch_session_cmd,
             commands::return_to_branch_cmd,
             commands::list_branch_edges,
             commands::update_branch_meta_cmd,
+            commands::delete_branch_edge_cmd,
             commands::list_pending_links,
             commands::confirm_pending_link,
             commands::dismiss_pending_link,
@@ -567,6 +1002,13 @@ pub fn run() {
             commands::get_overlay_context,
             commands::hide_overlay_cmd,
             commands::open_accessibility_settings_cmd,
+            commands::copy_to_clipboard_cmd,
+            commands::get_app_version_cmd,
+            commands::check_for_update_cmd,
+            commands::download_update_cmd,
+            commands::apply_update_and_restart_cmd,
+            commands::open_release_url_cmd,
+            commands::run_update_in_terminal_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running NoteFork");
@@ -596,9 +1038,15 @@ mod tests {
 
     #[test]
     fn resolve_summon_state_preserves_app_and_matches_its_harness() {
+        let mut agy_orig = summary("agy-orig", HarnessKind::Antigravity, "2026-12-22T03:00:00Z");
+        agy_orig.title = "AI Coding Tools Feature Discussion".to_string();
+        let mut agy_copy = summary("agy-copy", HarnessKind::Antigravity, "2026-12-22T01:00:00Z");
+        agy_copy.title = "AI Coding Tools Feature Discussion（copied）".to_string();
+
         let cached = vec![
             summary("ghostty-codex", HarnessKind::Codex, "2026-12-22T02:00:00Z"),
-            summary("agy-1", HarnessKind::Antigravity, "2026-12-22T01:00:00Z"),
+            agy_orig,
+            agy_copy,
         ];
 
         let mut overlay = OverlayState {
@@ -609,11 +1057,13 @@ mod tests {
             }),
             summoned_session_id: None,
             summoned_session: None,
+            session_match_exact: false,
             current_hotkey: Some("Option+Space".to_string()),
+            ..OverlayState::default()
         };
 
-        // Frontmost is NoteFork itself: keep preserved Antigravity app and match its session.
-        let (app_out, sid_out, sess_out) = resolve_summon_state(
+        // Without window hint: mtime fallback does NOT falsely lock summoned_session_id
+        let (app_out, sid_out, sess_out, exact_out) = resolve_summon_state(
             &mut overlay,
             Some(FrontmostApp {
                 bundle_id: NOTEFORK_BUNDLE_ID.to_string(),
@@ -622,13 +1072,56 @@ mod tests {
             }),
             &cached,
             None,
+            None,
+            None,
         );
         assert_eq!(app_out.as_ref().map(|a| a.bundle_id.as_str()), Some(ANTIGRAVITY_BUNDLE_ID));
-        assert_eq!(sid_out.as_deref(), Some("agy-1"));
-        assert_eq!(sess_out.as_ref().map(|s| s.id.as_str()), Some("agy-1"));
+        assert_eq!(sid_out, None);
+        assert!(!exact_out);
+        assert_eq!(sess_out.as_ref().map(|s| s.id.as_str()), Some("agy-orig"));
+
+        // With window hint showing the copied chat title: longest match wins ("(copied)" beats base title!)
+        let copy_hint = WindowFocusHint {
+            window_title: Some("AI Coding Tools Feature Discussion (copied) - Antigravity".to_string()),
+            primary_texts: vec![],
+            visible_texts: vec![],
+        };
+        let (_app_c, sid_c, sess_c, exact_c) = resolve_summon_state(
+            &mut overlay,
+            None,
+            &cached,
+            None,
+            Some(&copy_hint),
+            None,
+        );
+        assert!(exact_c);
+        assert_eq!(sid_c.as_deref(), Some("agy-copy"));
+        assert_eq!(sess_c.as_ref().map(|s| s.id.as_str()), Some("agy-copy"));
+
+        // When main pane header shows original title while unselected sidebar lists BOTH original and copied,
+        // primary_texts wins cleanly and does NOT let unselected sidebar "(copied)" hijack the match!
+        let orig_active_hint = WindowFocusHint {
+            window_title: Some("Antigravity".to_string()),
+            primary_texts: vec!["AI Coding Tools Feature Discussion".to_string()],
+            visible_texts: vec![
+                "AI Coding Tools Feature Discussion".to_string(),
+                "AI Coding Tools Feature Discussion (copied)".to_string(),
+            ],
+        };
+        let (_app_o, sid_o, sess_o, exact_o) = resolve_summon_state(
+            &mut overlay,
+            None,
+            &cached,
+            None,
+            Some(&orig_active_hint),
+            None,
+        );
+        assert!(exact_o);
+        assert_eq!(sid_o.as_deref(), Some("agy-orig"));
+        assert_eq!(sess_o.as_ref().map(|s| s.id.as_str()), Some("agy-orig"));
 
         // Switching frontmost to Ghostty updates both app and matched session.
-        let (app_out2, sid_out2, sess_out2) = resolve_summon_state(
+        let (app_out2, sid_out2, sess_out2, exact_out2) = resolve_summon_state(
             &mut overlay,
             Some(FrontmostApp {
                 bundle_id: GHOSTTY_BUNDLE_ID.to_string(),
@@ -636,9 +1129,16 @@ mod tests {
                 name: "Ghostty".to_string(),
             }),
             &cached,
+            Some(&ActiveTerminalHint {
+                harness: Some(HarnessKind::Codex),
+                session_id: Some("ghostty-codex".to_string()),
+                cwd: None,
+            }),
+            None,
             None,
         );
         assert_eq!(app_out2.as_ref().map(|a| a.bundle_id.as_str()), Some(GHOSTTY_BUNDLE_ID));
+        assert!(exact_out2);
         assert_eq!(sid_out2.as_deref(), Some("ghostty-codex"));
         assert_eq!(sess_out2.as_ref().map(|s| s.id.as_str()), Some("ghostty-codex"));
     }
@@ -673,8 +1173,10 @@ mod tests {
             session_id: Some("01a278eb-95d3-7ee2-af0a-805ac2ad95b1".to_string()),
             cwd: None,
         };
-        let matched = match_summoned_session(Some(&ghostty), &list, Some(&exact_hint)).unwrap();
-        assert_eq!(matched.id, "01a278eb-95d3-7ee2-af0a-805ac2ad95b1");
+        let matched =
+            match_summoned_session(Some(&ghostty), &list, Some(&exact_hint), None, None).unwrap();
+        assert!(matched.is_exact);
+        assert_eq!(matched.session.id, "01a278eb-95d3-7ee2-af0a-805ac2ad95b1");
 
         // Without UUID, Codex + cwd hint picks the matching Codex session by cwd!
         let cwd_hint = ActiveTerminalHint {
@@ -682,8 +1184,31 @@ mod tests {
             session_id: None,
             cwd: Some("/workspace/sports".to_string()),
         };
-        let matched_cwd = match_summoned_session(Some(&ghostty), &list, Some(&cwd_hint)).unwrap();
-        assert_eq!(matched_cwd.id, "01a278eb-95d3-7ee2-af0a-805ac2ad95b1");
+        let matched_cwd =
+            match_summoned_session(Some(&ghostty), &list, Some(&cwd_hint), None, None).unwrap();
+        assert!(matched_cwd.is_exact);
+        assert_eq!(matched_cwd.session.id, "01a278eb-95d3-7ee2-af0a-805ac2ad95b1");
+
+        // Cursor active composer ID picks older open chat instead of newest Cursor chat!
+        let cursor_list = vec![
+            summary("cur-newest", HarnessKind::Cursor, "2026-12-22T06:00:00Z"),
+            summary("cur-active", HarnessKind::Cursor, "2026-12-22T04:00:00Z"),
+        ];
+        let cursor_app = FrontmostApp {
+            bundle_id: crate::macos::CURSOR_BUNDLE_ID.to_string(),
+            pid: 101,
+            name: "Grok Build".to_string(),
+        };
+        let matched_cur = match_summoned_session(
+            Some(&cursor_app),
+            &cursor_list,
+            None,
+            None,
+            Some("cur-active"),
+        )
+        .unwrap();
+        assert!(matched_cur.is_exact);
+        assert_eq!(matched_cur.session.id, "cur-active");
     }
 
     #[test]
@@ -720,13 +1245,74 @@ mod tests {
             pid: 5,
             name: "Visual Studio Code".to_string(),
         };
+        let iterm2 = FrontmostApp {
+            bundle_id: crate::macos::ITERM2_BUNDLE_ID.to_string(),
+            pid: 7,
+            name: "iTerm2".to_string(),
+        };
 
         assert_eq!(match_summoned_session_id(Some(&ghostty), &only_agy), None);
         assert_eq!(match_summoned_session_id(Some(&agy), &only_claude), None);
         assert_eq!(match_summoned_session_id(Some(&finder), &both), None);
         assert_eq!(match_summoned_session_id(Some(&chrome), &both), None);
-        assert_eq!(match_summoned_session_id(Some(&vscode), &both), None);
+        assert_eq!(
+            match_summoned_session_id(Some(&vscode), &both).as_deref(),
+            Some("c-1")
+        );
+        assert_eq!(
+            match_summoned_session_id(Some(&iterm2), &both).as_deref(),
+            Some("c-1")
+        );
         assert_eq!(match_summoned_session_id(None, &both), None);
+
+        // Codex Desktop & Claude Desktop match their own harness by window title
+        let mut codex_a = summary("cx-a", HarnessKind::Codex, "2026-12-22T02:00:00Z");
+        codex_a.title = "Refactor payment service".to_string();
+        let mut codex_b = summary("cx-b", HarnessKind::Codex, "2026-12-22T01:00:00Z");
+        codex_b.title = "Fix auth token refresh".to_string();
+        let mut claude_a = summary("cl-a", HarnessKind::Claude, "2026-12-22T02:00:00Z");
+        claude_a.title = "Design GraphQL schema".to_string();
+        let desktop_sessions = vec![codex_a, codex_b, claude_a];
+
+        let codex_desktop = FrontmostApp {
+            bundle_id: crate::macos::CODEX_DESKTOP_BUNDLE_ID.to_string(),
+            pid: 8,
+            name: "Codex".to_string(),
+        };
+        let codex_wh = crate::macos::WindowFocusHint {
+            window_title: Some("Fix auth token refresh".to_string()),
+            ..Default::default()
+        };
+        let codex_hit = match_summoned_session(
+            Some(&codex_desktop),
+            &desktop_sessions,
+            None,
+            Some(&codex_wh),
+            None,
+        )
+        .expect("matches Codex Desktop by window title");
+        assert_eq!(codex_hit.session.id, "cx-b");
+        assert!(codex_hit.is_exact);
+
+        let claude_desktop = FrontmostApp {
+            bundle_id: crate::macos::CLAUDE_DESKTOP_BUNDLE_ID.to_string(),
+            pid: 9,
+            name: "Claude".to_string(),
+        };
+        let claude_wh = crate::macos::WindowFocusHint {
+            window_title: Some("Design GraphQL schema".to_string()),
+            ..Default::default()
+        };
+        let claude_hit = match_summoned_session(
+            Some(&claude_desktop),
+            &desktop_sessions,
+            None,
+            Some(&claude_wh),
+            None,
+        )
+        .expect("matches Claude Desktop by window title");
+        assert_eq!(claude_hit.session.id, "cl-a");
+        assert!(claude_hit.is_exact);
 
         let with_cursor = vec![
             summary("c-1", HarnessKind::Claude, "2026-12-22T02:00:00Z"),

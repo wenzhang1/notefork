@@ -12,17 +12,17 @@ use uuid::Uuid;
 use crate::adapters::{antigravity, claude, codex, cursor, truncate_chars};
 use crate::git;
 use crate::macos::{
-    self, DispatchRequest, PlatformDriver, ANTIGRAVITY_BUNDLE_ID, CURSOR_BUNDLE_ID,
-    GHOSTTY_BUNDLE_ID,
+    self, DispatchRequest, PlatformDriver, TerminalApp, ANTIGRAVITY_BUNDLE_ID, CURSOR_BUNDLE_ID,
 };
 use crate::models::{
-    Annotation, AssistantBlock, BranchEdge, BranchKind, BranchLaunchResult, BranchRequest,
+    Annotation, AssistantBlock, Bookmark, BranchEdge, BranchKind, BranchLaunchResult, BranchRequest,
     DispatchResult, DispatchStatus, FrontmostApp, GitCommitInfo, HarnessKind, OverlayContext,
     PendingLink, ReturnBranchResult, SessionDetail, SessionPage, SessionSummary, SessionWindow,
     Turn, TurnOutlineItem, TurnStepsPayload, UserPreferences, WorktreeBase, WorktreeStatus,
     WorktreeView,
 };
 use crate::store::Store;
+use crate::updater::{self, StagedUpdate, UpdateCheckResult, UpdateDownloadResult};
 use crate::watcher::{SessionIndexer, WatchRoots};
 
 pub const DEFAULT_HANDOFF_CHAR_BUDGET: usize = 12_000;
@@ -55,9 +55,25 @@ impl SessionDetailCache {
         harness: HarnessKind,
         path: &Path,
     ) -> Result<&mut CachedSessionEntry, String> {
-        let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
-        let file_len = meta.len();
-        let mtime = meta.modified().ok();
+        let (file_len, mtime) = if harness == HarnessKind::Cursor {
+            if let Some((db_path, _sid)) = cursor::decode_molten_path(path) {
+                let db_meta = std::fs::metadata(&db_path).map_err(|e| e.to_string())?;
+                let wal_path = PathBuf::from(format!("{}-wal", db_path.to_string_lossy()));
+                let wal_meta = std::fs::metadata(&wal_path).ok();
+                let len = db_meta.len() + wal_meta.as_ref().map_or(0, |m| m.len());
+                let mt = match (db_meta.modified().ok(), wal_meta.and_then(|m| m.modified().ok())) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                (len, mt)
+            } else {
+                let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+                (meta.len(), meta.modified().ok())
+            }
+        } else {
+            let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+            (meta.len(), meta.modified().ok())
+        };
         let key = path.to_path_buf();
 
         let exact_hit = self
@@ -343,7 +359,10 @@ pub struct OverlayState {
     pub summoned_app: Option<FrontmostApp>,
     pub summoned_session_id: Option<String>,
     pub summoned_session: Option<SessionSummary>,
+    pub session_match_exact: bool,
     pub current_hotkey: Option<String>,
+    pub last_shown_at: Option<std::time::Instant>,
+    pub has_positioned: bool,
 }
 
 pub struct AppState {
@@ -356,6 +375,7 @@ pub struct AppState {
     pub summary_by_path: Arc<Mutex<HashMap<PathBuf, (SystemTime, SessionSummary)>>>,
     pub detail_cache: Arc<Mutex<SessionDetailCache>>,
     pub initial_scan_done: Arc<Mutex<bool>>,
+    pub staged_update: Arc<Mutex<Option<StagedUpdate>>>,
 }
 
 pub(crate) fn sort_summaries(summaries: &mut [SessionSummary]) {
@@ -490,7 +510,13 @@ pub(crate) fn enrich_summaries_with_roots(
         .filter_map(|wt| wt.session_id.map(|sid| (sid, wt.path)))
         .collect();
 
+    let dismissed_branches = store.list_dismissed_branch_ids().unwrap_or_default();
+
     for summary in summaries {
+        if dismissed_branches.contains(&summary.id) {
+            summary.branch_parent_id = None;
+            summary.branch_label = None;
+        }
         if summary.harness == HarnessKind::Codex {
             if let Some(meta_title) = codex_titles.get(&summary.id) {
                 if !meta_title.is_empty() {
@@ -563,12 +589,36 @@ pub(crate) fn execute_dispatch_feedback(
     Ok(result)
 }
 
+#[cfg(test)]
 pub(crate) fn execute_branch_session(
     store: &Store,
     watch_roots: &WatchRoots,
     worktrees_root: &Path,
     driver: &dyn PlatformDriver,
     req: BranchRequest,
+    on_before_switch: impl FnOnce(),
+) -> Result<BranchLaunchResult, String> {
+    execute_branch_session_with_host(
+        store,
+        watch_roots,
+        worktrees_root,
+        driver,
+        req,
+        None,
+        TerminalApp::Ghostty,
+        on_before_switch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_branch_session_with_host(
+    store: &Store,
+    watch_roots: &WatchRoots,
+    worktrees_root: &Path,
+    driver: &dyn PlatformDriver,
+    req: BranchRequest,
+    summoned_app: Option<&FrontmostApp>,
+    default_terminal: TerminalApp,
     on_before_switch: impl FnOnce(),
 ) -> Result<BranchLaunchResult, String> {
     let label = {
@@ -634,11 +684,10 @@ pub(crate) fn execute_branch_session(
 
         let copied = driver.set_clipboard(&payload).is_ok();
         let opening_prompt_copied = opening_prompt.is_some() && copied;
-        on_before_switch();
-        let _ = driver.activate_app(CURSOR_BUNDLE_ID);
-
         let trusted = driver.is_accessibility_trusted();
         let pasted = if trusted && copied {
+            on_before_switch();
+            let _ = driver.activate_app(CURSOR_BUNDLE_ID);
             driver.send_cmd_n().is_ok() && driver.send_paste(false).is_ok()
         } else {
             false
@@ -669,6 +718,7 @@ pub(crate) fn execute_branch_session(
             handoff_markdown: Some(payload),
             handoff_exceeds_budget: handoff.exceeds_budget,
             opening_prompt_copied,
+            accessibility_missing: !trusted,
             message,
         });
     }
@@ -676,71 +726,6 @@ pub(crate) fn execute_branch_session(
     if req.harness == HarnessKind::Antigravity {
         if req.isolate_worktree {
             return Err("Worktree isolation is not supported for Antigravity in V1.".to_string());
-        }
-
-        if req.is_latest_turn {
-            let auto_enter = store
-                .get_preferences()
-                .map(|p| p.auto_enter)
-                .unwrap_or(false);
-            let copied_fork = driver.set_clipboard("/fork").is_ok();
-            on_before_switch();
-            let _ = driver.activate_app(ANTIGRAVITY_BUNDLE_ID);
-
-            let trusted = driver.is_accessibility_trusted();
-            let mut opening_prompt_copied = false;
-            let mut opening_prompt_clipboard_failed = false;
-            let pasted = if trusted && copied_fork {
-                driver.send_paste(auto_enter).is_ok()
-            } else {
-                false
-            };
-
-            if let Some(prompt) = opening_prompt {
-                if pasted {
-                    #[cfg(not(test))]
-                    std::thread::sleep(std::time::Duration::from_millis(120));
-                    if driver.set_clipboard(prompt).is_ok() {
-                        opening_prompt_copied = true;
-                    } else {
-                        opening_prompt_clipboard_failed = true;
-                    }
-                }
-            }
-
-            let message = if !trusted {
-                if copied_fork {
-                    "Accessibility permission is missing. /fork was copied to clipboard — switch to Antigravity and press Cmd+V."
-                        .to_string()
-                } else {
-                    "Accessibility permission is missing and failed to copy /fork to clipboard — switch to Antigravity and type /fork manually."
-                        .to_string()
-                }
-            } else if pasted && opening_prompt_copied {
-                "Pasted /fork into Antigravity. Opening prompt copied — press Cmd+V once the forked chat opens."
-                    .to_string()
-            } else if pasted && opening_prompt_clipboard_failed {
-                "Pasted /fork into Antigravity, but failed to copy the opening prompt to clipboard."
-                    .to_string()
-            } else if pasted {
-                "Pasted /fork into Antigravity.".to_string()
-            } else if copied_fork {
-                "Copied /fork to clipboard and switched to Antigravity.".to_string()
-            } else {
-                "Switched to Antigravity, but failed to copy /fork to clipboard — type /fork manually."
-                    .to_string()
-            };
-
-            return Ok(BranchLaunchResult {
-                new_session_id: None,
-                branch_edge: None,
-                pending_link: None,
-                worktree: None,
-                handoff_markdown: None,
-                handoff_exceeds_budget: false,
-                opening_prompt_copied,
-                message,
-            });
         }
 
         let (_summary, turns) =
@@ -786,11 +771,10 @@ pub(crate) fn execute_branch_session(
 
         let copied = driver.set_clipboard(&payload).is_ok();
         let opening_prompt_copied = opening_prompt.is_some() && copied;
-        on_before_switch();
-        let _ = driver.activate_app(ANTIGRAVITY_BUNDLE_ID);
-
         let trusted = driver.is_accessibility_trusted();
         let pasted = if trusted && copied {
+            on_before_switch();
+            let _ = driver.activate_app(ANTIGRAVITY_BUNDLE_ID);
             driver.send_cmd_n().is_ok() && driver.send_paste(false).is_ok()
         } else {
             false
@@ -821,6 +805,7 @@ pub(crate) fn execute_branch_session(
             handoff_markdown: Some(payload),
             handoff_exceeds_budget: handoff.exceeds_budget,
             opening_prompt_copied,
+            accessibility_missing: !trusted,
             message,
         });
     }
@@ -890,6 +875,108 @@ pub(crate) fn execute_branch_session(
     };
     store.insert_branch_edge(&edge).map_err(|e| e.to_string())?;
 
+    // Claude Code & Codex default to pasting `/resume <session_id>` into the active terminal
+    // dialog (whichever compatible terminal summoned NoteFork, or the configured default terminal),
+    // unless:
+    // - the user explicitly chooses a new terminal window,
+    // - git worktree isolation is enabled (requires a new working directory), or
+    // - NoteFork was summoned from Codex Desktop / Claude Desktop GUI (which do not support CLI
+    //   `/resume` slash-paste; copy the new session ID and activate the Desktop app instead).
+    let open_in_new_window = req.isolate_worktree || req.open_in_new_window;
+    let is_matching_desktop = summoned_app.is_some_and(|app| {
+        (req.harness == HarnessKind::Codex && macos::is_codex_desktop_app(app))
+            || (req.harness == HarnessKind::Claude && macos::is_claude_desktop_app(app))
+    });
+
+    if !open_in_new_window && is_matching_desktop {
+        let desktop = summoned_app.expect("checked is_matching_desktop");
+        let copied = driver.set_clipboard(&forked.new_session_id).is_ok();
+        on_before_switch();
+        let _ = driver.activate_app(&desktop.bundle_id);
+        let message = if copied {
+            format!(
+                "Forked branch ready. Copied session ID `{}` — switch to it in {} (or enable 'Open in a new terminal window' to launch via CLI).",
+                forked.new_session_id, desktop.name
+            )
+        } else {
+            format!(
+                "Forked branch `{}` created, but failed to copy session ID to clipboard.",
+                forked.new_session_id
+            )
+        };
+        return Ok(BranchLaunchResult {
+            new_session_id: Some(forked.new_session_id),
+            branch_edge: Some(edge),
+            pending_link: None,
+            worktree: created_worktree,
+            handoff_markdown: None,
+            handoff_exceeds_budget: false,
+            opening_prompt_copied: false,
+            accessibility_missing: false,
+            message,
+        });
+    }
+
+    if !open_in_new_window {
+        let target_app = summoned_app
+            .filter(|app| macos::is_terminal_app(app))
+            .cloned()
+            .unwrap_or_else(|| default_terminal.as_frontmost_app());
+        let cli_name = match req.harness {
+            HarnessKind::Codex => "Codex",
+            HarnessKind::Claude => "Claude Code",
+            HarnessKind::Antigravity | HarnessKind::Cursor => unreachable!(),
+        };
+        let resume_slash = format!("/resume {}", forked.new_session_id);
+        let copied = driver.set_clipboard(&resume_slash).is_ok();
+        let trusted = driver.is_accessibility_trusted();
+        let pasted = if trusted && copied {
+            on_before_switch();
+            let _ = driver.activate_app(&target_app.bundle_id);
+            driver.send_paste(false).is_ok()
+        } else {
+            false
+        };
+
+        let message = if !trusted {
+            if copied {
+                format!(
+                    "Accessibility permission is missing. Copied `{resume_slash}` to clipboard — paste it into {cli_name}."
+                )
+            } else {
+                format!(
+                    "Accessibility permission is missing and failed to copy `{resume_slash}` to clipboard."
+                )
+            }
+        } else if pasted {
+            format!(
+                "Forked branch ready. Pasted `{resume_slash}` into {cli_name} ({}) — press Enter to switch.",
+                target_app.name
+            )
+        } else if copied {
+            format!(
+                "Forked branch ready. Copied `{resume_slash}` to clipboard — paste it into {cli_name}."
+            )
+        } else {
+            format!(
+                "Forked branch `{}` created, but failed to copy `{resume_slash}` to clipboard.",
+                forked.new_session_id
+            )
+        };
+
+        return Ok(BranchLaunchResult {
+            new_session_id: Some(forked.new_session_id),
+            branch_edge: Some(edge),
+            pending_link: None,
+            worktree: created_worktree,
+            handoff_markdown: None,
+            handoff_exceeds_budget: false,
+            opening_prompt_copied: false,
+            accessibility_missing: !trusted,
+            message,
+        });
+    }
+
     let resume_cmd = macos::build_shell_resume_command(req.harness, &forked.new_session_id)
         .map_err(|e| e.to_string())?;
 
@@ -906,17 +993,20 @@ pub(crate) fn execute_branch_session(
 
     on_before_switch();
     driver
-        .spawn_ghostty(&forked.target_cwd, &resume_cmd)
+        .spawn_terminal(default_terminal, &forked.target_cwd, &resume_cmd)
         .map_err(|e| e.to_string())?;
 
+    let term_name = default_terminal.display_name();
     let message = if opening_prompt_copied {
-        "Branch launched in Ghostty. Opening prompt copied — press Cmd+V once the session loads."
-            .to_string()
+        format!(
+            "Branch launched in {term_name}. Opening prompt copied — press Cmd+V once the session loads."
+        )
     } else if clipboard_failed {
-        "Branch launched in Ghostty, but failed to copy the opening prompt to clipboard."
-            .to_string()
+        format!(
+            "Branch launched in {term_name}, but failed to copy the opening prompt to clipboard."
+        )
     } else {
-        "Branch launched in Ghostty.".to_string()
+        format!("Branch launched in {term_name}.")
     };
 
     Ok(BranchLaunchResult {
@@ -927,16 +1017,41 @@ pub(crate) fn execute_branch_session(
         handoff_markdown: None,
         handoff_exceeds_budget: false,
         opening_prompt_copied,
+        accessibility_missing: false,
         message,
     })
 }
 
+#[cfg(test)]
 pub(crate) fn execute_return_to_branch(
     driver: &dyn PlatformDriver,
     harness: HarnessKind,
     session_id: String,
     cwd: String,
     title: String,
+    on_before_switch: impl FnOnce(),
+) -> Result<ReturnBranchResult, String> {
+    execute_return_to_branch_with_host(
+        driver,
+        harness,
+        session_id,
+        cwd,
+        title,
+        None,
+        TerminalApp::Ghostty,
+        on_before_switch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_return_to_branch_with_host(
+    driver: &dyn PlatformDriver,
+    harness: HarnessKind,
+    session_id: String,
+    cwd: String,
+    title: String,
+    summoned_app: Option<&FrontmostApp>,
+    default_terminal: TerminalApp,
     on_before_switch: impl FnOnce(),
 ) -> Result<ReturnBranchResult, String> {
     if harness == HarnessKind::Cursor {
@@ -1002,19 +1117,54 @@ pub(crate) fn execute_return_to_branch(
         });
     }
 
+    let is_matching_desktop = summoned_app.is_some_and(|app| {
+        (harness == HarnessKind::Codex && macos::is_codex_desktop_app(app))
+            || (harness == HarnessKind::Claude && macos::is_claude_desktop_app(app))
+    });
+    if is_matching_desktop {
+        let desktop = summoned_app.expect("checked is_matching_desktop");
+        let copied = driver.set_clipboard(&session_id).is_ok();
+        on_before_switch();
+        driver
+            .activate_app(&desktop.bundle_id)
+            .map_err(|e| e.to_string())?;
+        let (copied_identifier, message) = if copied {
+            (
+                Some(session_id),
+                format!("Switched to {} and copied session ID to clipboard.", desktop.name),
+            )
+        } else {
+            (
+                None,
+                format!("Switched to {}, but failed to copy session ID to clipboard.", desktop.name),
+            )
+        };
+        return Ok(ReturnBranchResult {
+            already_running: false,
+            activated_app: desktop.name.clone(),
+            copied_identifier,
+            message,
+        });
+    }
+
+    let active_terminal = summoned_app
+        .filter(|app| macos::is_terminal_app(app))
+        .cloned()
+        .unwrap_or_else(|| default_terminal.as_frontmost_app());
     let cmdlines = driver.list_running_cmdlines().map_err(|e| e.to_string())?;
     if macos::is_session_running(&cmdlines, harness, &session_id) {
         on_before_switch();
         driver
-            .activate_app(GHOSTTY_BUNDLE_ID)
+            .activate_app(&active_terminal.bundle_id)
             .map_err(|e| e.to_string())?;
         return Ok(ReturnBranchResult {
             already_running: true,
-            activated_app: "Ghostty".to_string(),
+            activated_app: active_terminal.name.clone(),
             copied_identifier: None,
-            message:
-                "This branch session is already running in Ghostty — switched to Ghostty to avoid duplicate writers."
-                    .to_string(),
+            message: format!(
+                "This branch session is already running in {} — switched to {} to avoid duplicate writers.",
+                active_terminal.name, active_terminal.name
+            ),
         });
     }
 
@@ -1022,14 +1172,15 @@ pub(crate) fn execute_return_to_branch(
         macos::build_shell_resume_command(harness, &session_id).map_err(|e| e.to_string())?;
     on_before_switch();
     driver
-        .spawn_ghostty(&cwd, &resume_cmd)
+        .spawn_terminal(default_terminal, &cwd, &resume_cmd)
         .map_err(|e| e.to_string())?;
 
+    let term_name = default_terminal.display_name();
     Ok(ReturnBranchResult {
         already_running: false,
-        activated_app: "Ghostty".to_string(),
+        activated_app: term_name.to_string(),
         copied_identifier: None,
-        message: "Launched branch session in Ghostty.".to_string(),
+        message: format!("Launched branch session in {term_name}."),
     })
 }
 
@@ -1055,10 +1206,14 @@ pub(crate) fn list_sessions_from_cache(
     initial_scan_done: &Mutex<bool>,
 ) -> Vec<SessionSummary> {
     ensure_initial_scan(watch_roots, sessions_cache, initial_scan_done);
+    let dismissed_ids = store.list_dismissed_branch_ids().unwrap_or_default();
     let mut summaries = sessions_cache
         .lock()
         .map(|guard| guard.clone())
         .unwrap_or_default();
+    if !dismissed_ids.is_empty() {
+        summaries.retain(|s| !dismissed_ids.contains(&s.id));
+    }
     enrich_summaries_with_roots(
         store,
         &mut summaries,
@@ -1108,15 +1263,17 @@ pub async fn list_sessions_page(
     let sessions_cache = Arc::clone(&state.sessions_cache);
     let summary_by_path = Arc::clone(&state.summary_by_path);
     tauri::async_runtime::spawn_blocking(move || {
+        let dismissed_ids = store.list_dismissed_branch_ids().unwrap_or_default();
         let mut path_cache = summary_by_path
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut page = SessionIndexer::scan_page(
+        let mut page = SessionIndexer::scan_page_excluding(
             &watch_roots,
             harness,
             offset,
             limit,
             search.as_deref(),
+            &dismissed_ids,
             &mut path_cache,
         );
         drop(path_cache);
@@ -1348,6 +1505,57 @@ pub fn delete_annotation(id: String, state: State<'_, AppState>) -> Result<(), S
     state.store.delete_annotation(&id).map_err(|e| e.to_string())
 }
 
+#[tauri::command(rename_all = "snake_case")]
+pub fn list_bookmarks(
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<Bookmark>, String> {
+    state
+        .store
+        .list_bookmarks(&session_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn save_bookmark(bookmark: Bookmark, state: State<'_, AppState>) -> Result<(), String> {
+    state
+        .store
+        .upsert_bookmark(&bookmark)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn delete_bookmark(id: String, state: State<'_, AppState>) -> Result<(), String> {
+    state.store.delete_bookmark(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn set_locked_session_cmd(
+    session_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state
+        .store
+        .set_locked_session_id(session_id.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn start_window_drag_cmd(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let draggable = state
+        .store
+        .get_preferences()
+        .map(|p| p.window_draggable)
+        .unwrap_or(true);
+    if !draggable {
+        return Ok(());
+    }
+    window.start_dragging().map_err(|e| e.to_string())
+}
+
 #[tauri::command(async, rename_all = "snake_case")]
 pub async fn dispatch_feedback_cmd(
     session_id: String,
@@ -1355,16 +1563,44 @@ pub async fn dispatch_feedback_cmd(
     formatted_text: String,
     auto_enter: bool,
     force_paste: bool,
+    harness: Option<HarnessKind>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<DispatchResult, String> {
-    let (summoned_app, summoned_session_id) = {
+    let (raw_summoned_app, raw_summoned_session_id) = {
         let overlay = state.overlay.lock().map_err(|_| "overlay mutex poisoned")?;
         (
             overlay.summoned_app.clone(),
             overlay.summoned_session_id.clone(),
         )
     };
+
+    let viewed_harness = harness.or_else(|| {
+        state
+            .sessions_cache
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .iter()
+                    .find(|s| s.id == session_id)
+                    .map(|s| s.harness)
+            })
+    });
+
+    let default_terminal = state
+        .store
+        .get_preferences()
+        .map(|p| TerminalApp::from_pref(&p.default_terminal))
+        .unwrap_or(TerminalApp::Ghostty);
+
+    let (summoned_app, summoned_session_id) = macos::resolve_dispatch_target_with_terminal(
+        viewed_harness,
+        raw_summoned_app,
+        raw_summoned_session_id,
+        &session_id,
+        default_terminal,
+    );
 
     let req = DispatchRequest {
         viewed_session_id: session_id,
@@ -1398,13 +1634,25 @@ pub async fn branch_session_cmd(
     let driver = Arc::clone(&state.driver);
     let sessions_cache = Arc::clone(&state.sessions_cache);
     let initial_scan_done = Arc::clone(&state.initial_scan_done);
+    let summoned_app = state
+        .overlay
+        .lock()
+        .ok()
+        .and_then(|o| o.summoned_app.clone());
+    let default_terminal = state
+        .store
+        .get_preferences()
+        .map(|p| TerminalApp::from_pref(&p.default_terminal))
+        .unwrap_or(TerminalApp::Ghostty);
     tauri::async_runtime::spawn_blocking(move || {
-        let result = execute_branch_session(
+        let result = execute_branch_session_with_host(
             &store,
             &watch_roots,
             &worktrees_root,
             driver.as_ref(),
             req,
+            summoned_app.as_ref(),
+            default_terminal,
             || hide_main_window(&app),
         )?;
         // Refresh cache with the newly forked session so list_sessions sees it immediately.
@@ -1432,10 +1680,29 @@ pub async fn return_to_branch_cmd(
     state: State<'_, AppState>,
 ) -> Result<ReturnBranchResult, String> {
     let driver = Arc::clone(&state.driver);
+    let summoned_app = state
+        .overlay
+        .lock()
+        .ok()
+        .and_then(|o| o.summoned_app.clone());
+    let default_terminal = state
+        .store
+        .get_preferences()
+        .map(|p| TerminalApp::from_pref(&p.default_terminal))
+        .unwrap_or(TerminalApp::Ghostty);
     tauri::async_runtime::spawn_blocking(move || {
-        execute_return_to_branch(driver.as_ref(), harness, session_id, cwd, title, || {
-            hide_main_window(&app);
-        })
+        execute_return_to_branch_with_host(
+            driver.as_ref(),
+            harness,
+            session_id,
+            cwd,
+            title,
+            summoned_app.as_ref(),
+            default_terminal,
+            || {
+                hide_main_window(&app);
+            },
+        )
     })
     .await
     .map_err(|e| format!("return_to_branch_cmd task failed: {e}"))?
@@ -1457,6 +1724,129 @@ pub fn update_branch_meta_cmd(
         .store
         .update_branch_meta(&child_session_id, &label, &notes)
         .map_err(|e| e.to_string())
+}
+
+pub(crate) fn remove_local_session_file_if_allowed(
+    watch_roots: &WatchRoots,
+    harness: HarnessKind,
+    file_path: &Path,
+) -> Result<bool, String> {
+    let allowed_root = match harness {
+        HarnessKind::Codex => &watch_roots.codex_sessions,
+        HarnessKind::Claude => &watch_roots.claude_projects,
+        HarnessKind::Antigravity | HarnessKind::Cursor => return Ok(false),
+    };
+
+    if !file_path.exists() {
+        return Ok(false);
+    }
+
+    let canonical_root = std::fs::canonicalize(allowed_root)
+        .map_err(|e| format!("Failed to resolve session root: {e}"))?;
+    let canonical_file = std::fs::canonicalize(file_path)
+        .map_err(|e| format!("Failed to resolve session file: {e}"))?;
+
+    let is_jsonl = canonical_file
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"));
+
+    if !canonical_file.starts_with(&canonical_root) || !canonical_file.is_file() || !is_jsonl {
+        return Err("Refusing to delete file outside Claude/Codex session directories.".to_string());
+    }
+
+    match std::fs::remove_file(&canonical_file) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!("Failed to delete local session file: {err}")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_delete_branch_edge(
+    store: &Store,
+    watch_roots: &WatchRoots,
+    sessions_cache: &Mutex<Vec<SessionSummary>>,
+    summary_by_path: Option<&Mutex<HashMap<PathBuf, (SystemTime, SessionSummary)>>>,
+    detail_cache: Option<&Mutex<SessionDetailCache>>,
+    overlay: &Mutex<OverlayState>,
+    child_session_id: &str,
+    delete_local_file: bool,
+    file_path_hint: Option<&str>,
+    harness_hint: Option<HarnessKind>,
+) -> Result<(), String> {
+    let cached_target = sessions_cache.lock().ok().and_then(|guard| {
+        guard
+            .iter()
+            .find(|s| s.id == child_session_id)
+            .map(|s| (s.harness, s.file_path.clone()))
+    });
+
+    if delete_local_file {
+        let target_harness = harness_hint.or_else(|| cached_target.as_ref().map(|(h, _)| *h));
+        let target_path = file_path_hint
+            .filter(|p| !p.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| cached_target.as_ref().map(|(_, p)| PathBuf::from(p)));
+
+        if let (Some(harness), Some(path)) = (target_harness, target_path) {
+            remove_local_session_file_if_allowed(watch_roots, harness, &path)?;
+            if let Some(path_cache) = summary_by_path {
+                if let Ok(mut guard) = path_cache.lock() {
+                    guard.remove(&path);
+                }
+            }
+            if let Some(details) = detail_cache {
+                if let Ok(mut guard) = details.lock() {
+                    guard.entries.remove(&path);
+                }
+            }
+        }
+    }
+
+    store
+        .delete_branch_edge(child_session_id)
+        .map_err(|e| e.to_string())?;
+    if let Ok(mut guard) = sessions_cache.lock() {
+        guard.retain(|s| s.id != child_session_id);
+    }
+    if let Ok(mut ov) = overlay.lock() {
+        if ov.summoned_session_id.as_deref() == Some(child_session_id) {
+            ov.summoned_session_id = None;
+            ov.session_match_exact = false;
+        }
+        if ov
+            .summoned_session
+            .as_ref()
+            .is_some_and(|s| s.id == child_session_id)
+        {
+            ov.summoned_session = None;
+            ov.session_match_exact = false;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn delete_branch_edge_cmd(
+    child_session_id: String,
+    delete_local_file: Option<bool>,
+    file_path: Option<String>,
+    harness: Option<HarnessKind>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    execute_delete_branch_edge(
+        &state.store,
+        &state.watch_roots,
+        &state.sessions_cache,
+        Some(&state.summary_by_path),
+        Some(&state.detail_cache),
+        &state.overlay,
+        &child_session_id,
+        delete_local_file.unwrap_or(false),
+        file_path.as_deref(),
+        harness,
+    )
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1581,11 +1971,16 @@ pub async fn reveal_worktree_cmd(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let driver = Arc::clone(&state.driver);
+    let default_terminal = state
+        .store
+        .get_preferences()
+        .map(|p| TerminalApp::from_pref(&p.default_terminal))
+        .unwrap_or(TerminalApp::Ghostty);
     tauri::async_runtime::spawn_blocking(move || {
         if open_in_ghostty {
             hide_main_window(&app);
             driver
-                .spawn_ghostty(&wt_path, "")
+                .spawn_terminal(default_terminal, &wt_path, "")
                 .map_err(|e| e.to_string())
         } else {
             driver.reveal_in_finder(&wt_path).map_err(|e| e.to_string())
@@ -1658,6 +2053,7 @@ pub fn get_overlay_context(state: State<'_, AppState>) -> Result<OverlayContext,
         summoned_app: overlay.summoned_app.clone(),
         summoned_session_id: overlay.summoned_session_id.clone(),
         summoned_session: overlay.summoned_session.clone(),
+        session_match_exact: overlay.session_match_exact,
         accessibility_trusted: state.driver.is_accessibility_trusted(),
     })
 }
@@ -1683,6 +2079,105 @@ pub fn open_accessibility_settings_cmd(state: State<'_, AppState>) -> Result<(),
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command(rename_all = "snake_case")]
+pub fn copy_to_clipboard_cmd(text: String, state: State<'_, AppState>) -> Result<(), String> {
+    state.driver.set_clipboard(&text).map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn get_app_version_cmd() -> String {
+    updater::current_app_version().to_string()
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub async fn check_for_update_cmd() -> Result<UpdateCheckResult, String> {
+    tauri::async_runtime::spawn_blocking(updater::check_for_update)
+        .await
+        .map_err(|e| format!("check_for_update task failed: {e}"))?
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub async fn download_update_cmd(
+    version: String,
+    asset_name: String,
+    asset_url: String,
+    checksums_url: Option<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<UpdateDownloadResult, String> {
+    let staged_slot = Arc::clone(&state.staged_update);
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let verified_sha256 = checksums_url.is_some();
+        let staged = updater::download_and_stage_update(
+            &version,
+            &asset_name,
+            &asset_url,
+            checksums_url.as_deref(),
+        )?;
+        let result = UpdateDownloadResult {
+            version: staged.version.clone(),
+            staged_app_path: staged.staged_app_path.to_string_lossy().into_owned(),
+            target_app_path: staged.target_app_path.to_string_lossy().into_owned(),
+            verified_sha256,
+        };
+        if let Ok(mut guard) = staged_slot.lock() {
+            *guard = Some(staged);
+        }
+        Ok::<UpdateDownloadResult, String>(result)
+    })
+    .await
+    .map_err(|e| format!("download_update task failed: {e}"))??;
+
+    crate::set_tray_update_item_ready(&app, true);
+    Ok(result)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn apply_update_and_restart_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let staged = state
+        .staged_update
+        .lock()
+        .map_err(|_| "staged_update mutex poisoned".to_string())?
+        .take()
+        .ok_or_else(|| "No downloaded update is staged. Download an update first.".to_string())?;
+    if let Err(err) = updater::spawn_apply_update_helper(&staged) {
+        crate::set_tray_update_item_ready(&app, false);
+        return Err(err);
+    }
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn open_release_url_cmd(url: String) -> Result<(), String> {
+    updater::open_release_url(&url)
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub async fn run_update_in_terminal_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let driver = Arc::clone(&state.driver);
+    let default_terminal = state
+        .store
+        .get_preferences()
+        .map(|p| TerminalApp::from_pref(&p.default_terminal))
+        .unwrap_or(TerminalApp::Ghostty);
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
+    tauri::async_runtime::spawn_blocking(move || {
+        hide_main_window(&app);
+        driver
+            .spawn_terminal(default_terminal, &home, updater::INSTALL_COMMAND)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("run_update_in_terminal task failed: {e}"))?
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -1692,6 +2187,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+    use crate::macos::GHOSTTY_BUNDLE_ID;
     use crate::models::AnnotationStatus;
 
     #[derive(Default)]
@@ -1820,8 +2316,10 @@ mod tests {
             || hid = true,
         )
         .unwrap();
-        assert!(hid);
+        assert!(!hid);
+        assert!(untrusted.state.lock().unwrap().activated.is_empty());
         assert_eq!(res.status, DispatchStatus::AccessibilityMissing);
+        assert!(res.copied_to_clipboard);
         assert!(res.batch_id.is_none());
         assert_eq!(store.list_annotations("s1", false).unwrap().len(), 1);
 
@@ -1850,6 +2348,7 @@ mod tests {
         assert_eq!(mismatch.status, DispatchStatus::SessionMismatch);
         assert_eq!(store.list_annotations("s1", false).unwrap().len(), 1);
 
+        let mut hid_sent = false;
         let sent = execute_dispatch_feedback(
             &store,
             &trusted,
@@ -1866,9 +2365,10 @@ mod tests {
                 force_paste: false,
             },
             &["a1".to_string()],
-            || {},
+            || hid_sent = true,
         )
         .unwrap();
+        assert!(hid_sent);
         assert_eq!(sent.status, DispatchStatus::Sent);
         assert!(sent.batch_id.is_some());
         assert!(store.list_annotations("s1", false).unwrap().is_empty());
@@ -1999,6 +2499,7 @@ mod tests {
                 worktree_base: None,
                 opening_prompt: Some("Explore option B".to_string()),
                 is_latest_turn: true,
+                open_in_new_window: true,
             },
             || {},
         )
@@ -2059,12 +2560,14 @@ mod tests {
                 worktree_base: None,
                 opening_prompt: None,
                 is_latest_turn: false,
+                open_in_new_window: false,
             },
             || {},
         )
         .is_err());
 
-        // Antigravity historical turn creates a pending link, calls Cmd+N + Cmd+V (no auto-enter).
+        // Antigravity (even on latest turn) uses Context Handoff (same as Cursor, no /fork),
+        // creates a pending link, and calls Cmd+N + Cmd+V (no auto-enter).
         let ag_handoff = execute_branch_session(
             &store,
             &watch_roots,
@@ -2075,22 +2578,24 @@ mod tests {
                 source_session_id: "conv-1".to_string(),
                 source_file_path: ag_file.to_string_lossy().into_owned(),
                 source_cwd: "".to_string(),
-                target_turn_id: "step-0".to_string(),
-                target_turn_index: 1,
-                target_anchor_id: "step-1".to_string(),
+                target_turn_id: "step-2".to_string(),
+                target_turn_index: 2,
+                target_anchor_id: "step-3".to_string(),
                 label: "agy-branch".to_string(),
-                notes: "from turn 1".to_string(),
+                notes: "from latest turn".to_string(),
                 excluded_turn_ids: Vec::new(),
-                selected_turn_ids: vec!["step-0".to_string()],
+                selected_turn_ids: vec!["step-0".to_string(), "step-2".to_string()],
                 isolate_worktree: false,
                 worktree_base: None,
                 opening_prompt: None,
-                is_latest_turn: false,
+                is_latest_turn: true,
+                open_in_new_window: false,
             },
             || {},
         )
         .unwrap();
         assert!(ag_handoff.pending_link.is_some());
+        assert!(ag_handoff.handoff_markdown.is_some());
         assert_eq!(store.list_pending_links().unwrap().len(), 1);
         let st = driver.state.lock().unwrap();
         assert_eq!(st.cmd_n, 1);
@@ -2165,6 +2670,7 @@ mod tests {
                 worktree_base: None,
                 opening_prompt: Some("Explore option C".to_string()),
                 is_latest_turn: true,
+                open_in_new_window: true,
             },
             || {},
         )
@@ -2347,6 +2853,7 @@ mod tests {
                 worktree_base: None,
                 opening_prompt: None,
                 is_latest_turn: true,
+                open_in_new_window: false,
             },
             || {},
         )
@@ -2375,6 +2882,7 @@ mod tests {
                 worktree_base: None,
                 opening_prompt: Some("Start".to_string()),
                 is_latest_turn: false,
+                open_in_new_window: false,
             },
             || {},
         )
@@ -2819,5 +3327,613 @@ mod tests {
         let secret = dir.path().join("notes.txt");
         fs::write(&secret, b"secret").unwrap();
         assert!(read_local_image_sync(secret.to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn cursor_handoff_keeps_window_open_when_accessibility_missing_and_delete_hides_synthetic_branch(
+    ) {
+        let dir = tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let cursor_file = dir.path().join("cursor-parent.jsonl");
+        let lines = [
+            json!({
+                "role": "user",
+                "message": { "content": [{ "type": "text", "text": "<user_query>Inspect branch</user_query>" }] }
+            }),
+            json!({
+                "role": "assistant",
+                "message": { "content": [{ "type": "text", "text": "Current branch is main." }] }
+            }),
+        ];
+        fs::write(
+            &cursor_file,
+            lines
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+
+        let watch_roots = WatchRoots {
+            claude_projects: dir.path().join("claude"),
+            codex_sessions: dir.path().join("codex"),
+            antigravity_brain: dir.path().join("agy"),
+            cursor_projects: dir.path().join("cursor"),
+            cursor_user_dir: dir.path().join("cursor-user"),
+        };
+        let untrusted = StubDriver::new(false);
+        let mut hid = false;
+        let res = execute_branch_session(
+            &store,
+            &watch_roots,
+            dir.path(),
+            &untrusted,
+            BranchRequest {
+                harness: HarnessKind::Cursor,
+                source_session_id: "cursor-parent".into(),
+                source_file_path: cursor_file.to_string_lossy().to_string(),
+                source_cwd: dir.path().to_string_lossy().to_string(),
+                target_turn_id: "turn-1".into(),
+                target_turn_index: 1,
+                target_anchor_id: "turn-1".into(),
+                label: "测试分支".into(),
+                notes: "".into(),
+                excluded_turn_ids: vec![],
+                selected_turn_ids: vec!["turn-1".into()],
+                isolate_worktree: false,
+                worktree_base: None,
+                opening_prompt: None,
+                is_latest_turn: true,
+                open_in_new_window: false,
+            },
+            || hid = true,
+        )
+        .unwrap();
+
+        assert!(!hid, "window must stay visible when Accessibility is missing");
+        assert!(untrusted.state.lock().unwrap().activated.is_empty());
+        assert!(!untrusted.state.lock().unwrap().clipboard.is_empty());
+        assert!(res.accessibility_missing);
+        assert!(res.handoff_markdown.is_some());
+        assert!(res.pending_link.is_some());
+
+        // Dismissing a branch suppresses synthetic branch_parent_id during enrichment
+        store.delete_branch_edge("codex-child").unwrap();
+        let mut summaries = vec![SessionSummary {
+            id: "codex-child".into(),
+            harness: HarnessKind::Codex,
+            title: "Child".into(),
+            cwd: "/tmp".into(),
+            file_path: "/tmp/codex-child.jsonl".into(),
+            updated_at: "2026-12-22T12:00:00Z".into(),
+            turn_count: 1,
+            last_context_tokens: None,
+            last_cache_read_tokens: None,
+            branch_parent_id: Some("codex-root".into()),
+            branch_label: Some("old-fork".into()),
+            worktree_path: None,
+        }];
+        enrich_summaries_with_roots(&store, &mut summaries, None, None, None);
+        assert!(summaries[0].branch_parent_id.is_none());
+        assert!(summaries[0].branch_label.is_none());
+    }
+
+    #[test]
+    fn deleting_codex_branch_hides_it_from_cache_list_and_overlay() {
+        let store = Store::open_in_memory().unwrap();
+        let parent = SessionSummary {
+            id: "019d0000-2222-7000-8000-000000000001".into(),
+            harness: HarnessKind::Codex,
+            title: "Parent Codex".into(),
+            cwd: "/Users/dev/repo".into(),
+            file_path: "/tmp/rollout-2026-12-23T01-00-00-019d0000-2222-7000-8000-000000000001.jsonl"
+                .into(),
+            updated_at: "2026-12-23T01:00:00Z".into(),
+            turn_count: 2,
+            last_context_tokens: None,
+            last_cache_read_tokens: None,
+            branch_parent_id: None,
+            branch_label: None,
+            worktree_path: None,
+        };
+        let child = SessionSummary {
+            id: "019d0000-2222-7000-8000-000000000002".into(),
+            harness: HarnessKind::Codex,
+            title: "Deleted Fork".into(),
+            cwd: "/Users/dev/repo".into(),
+            file_path: "/tmp/rollout-2026-12-23T02-00-00-019d0000-2222-7000-8000-000000000002.jsonl"
+                .into(),
+            updated_at: "2026-12-23T02:00:00Z".into(),
+            turn_count: 2,
+            last_context_tokens: None,
+            last_cache_read_tokens: None,
+            branch_parent_id: Some(parent.id.clone()),
+            branch_label: Some("fork-1".into()),
+            worktree_path: None,
+        };
+        store
+            .insert_branch_edge(&BranchEdge {
+                child_session_id: child.id.clone(),
+                parent_session_id: parent.id.clone(),
+                parent_turn_id: "turn-2".into(),
+                parent_turn_index: 2,
+                harness: HarnessKind::Codex,
+                branch_kind: BranchKind::NativeFork,
+                label: "fork-1".into(),
+                notes: "".into(),
+                worktree_path: None,
+                git_base_ref: None,
+                created_at: "2026-12-23T02:00:00Z".into(),
+            })
+            .unwrap();
+
+        let sessions_cache = Mutex::new(vec![child.clone(), parent.clone()]);
+        let initial_scan_done = Mutex::new(true);
+        let overlay = Mutex::new(OverlayState {
+            summoned_app: None,
+            summoned_session_id: Some(child.id.clone()),
+            summoned_session: Some(child.clone()),
+            session_match_exact: true,
+            current_hotkey: None,
+            ..OverlayState::default()
+        });
+
+        execute_delete_branch_edge(
+            &store,
+            &WatchRoots::default(),
+            &sessions_cache,
+            None,
+            None,
+            &overlay,
+            &child.id,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let visible = list_sessions_from_cache(
+            &store,
+            &WatchRoots::default(),
+            &sessions_cache,
+            &initial_scan_done,
+        );
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, parent.id);
+
+        let ov = overlay.lock().unwrap();
+        assert!(ov.summoned_session_id.is_none());
+        assert!(ov.summoned_session.is_none());
+        assert!(!ov.session_match_exact);
+    }
+
+    #[test]
+    fn delete_branch_optionally_removes_codex_jsonl_and_blocks_outside_or_external_files() {
+        let dir = tempdir().unwrap();
+        let codex_dir = dir.path().join(".codex/sessions/2026/12/23");
+        let agy_dir = dir.path().join(".gemini/antigravity/brain/conv-1");
+        fs::create_dir_all(&codex_dir).unwrap();
+        fs::create_dir_all(&agy_dir).unwrap();
+
+        let keep_file = codex_dir.join("rollout-2026-12-23T01-00-00-keep.jsonl");
+        let remove_file = codex_dir.join("rollout-2026-12-23T02-00-00-remove.jsonl");
+        let outside_file = dir.path().join("outside.jsonl");
+        let agy_file = agy_dir.join("transcript.jsonl");
+        fs::write(&keep_file, "{}\n").unwrap();
+        fs::write(&remove_file, "{}\n").unwrap();
+        fs::write(&outside_file, "{}\n").unwrap();
+        fs::write(&agy_file, "{}\n").unwrap();
+
+        let roots = WatchRoots {
+            codex_sessions: dir.path().join(".codex/sessions"),
+            antigravity_brain: dir.path().join(".gemini/antigravity/brain"),
+            ..WatchRoots::default()
+        };
+        let store = Store::open_in_memory().unwrap();
+        let sessions_cache = Mutex::new(Vec::new());
+        let overlay = Mutex::new(OverlayState::default());
+
+        // delete_local_file = false keeps the Codex file intact
+        execute_delete_branch_edge(
+            &store,
+            &roots,
+            &sessions_cache,
+            None,
+            None,
+            &overlay,
+            "keep-id",
+            false,
+            Some(keep_file.to_str().unwrap()),
+            Some(HarnessKind::Codex),
+        )
+        .unwrap();
+        assert!(keep_file.exists());
+
+        // delete_local_file = true removes a Codex JSONL inside codex_sessions
+        execute_delete_branch_edge(
+            &store,
+            &roots,
+            &sessions_cache,
+            None,
+            None,
+            &overlay,
+            "remove-id",
+            true,
+            Some(remove_file.to_str().unwrap()),
+            Some(HarnessKind::Codex),
+        )
+        .unwrap();
+        assert!(!remove_file.exists());
+
+        // Antigravity/Cursor files are never deleted even if delete_local_file = true
+        execute_delete_branch_edge(
+            &store,
+            &roots,
+            &sessions_cache,
+            None,
+            None,
+            &overlay,
+            "conv-1",
+            true,
+            Some(agy_file.to_str().unwrap()),
+            Some(HarnessKind::Antigravity),
+        )
+        .unwrap();
+        assert!(agy_file.exists());
+
+        // Refuses to delete files outside the allowed Codex/Claude watch root
+        let err = execute_delete_branch_edge(
+            &store,
+            &roots,
+            &sessions_cache,
+            None,
+            None,
+            &overlay,
+            "evil-id",
+            true,
+            Some(outside_file.to_str().unwrap()),
+            Some(HarnessKind::Codex),
+        );
+        assert!(err.is_err());
+        assert!(outside_file.exists());
+    }
+
+    #[test]
+    fn codex_fork_pastes_slash_resume_by_default_and_spawns_window_when_requested() {
+        let dir = tempdir().unwrap();
+        let codex_dir = dir.path().join(".codex/sessions/2026/12/23");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let src_id = "019d0000-3333-7000-8000-000000000001";
+        let src_file = codex_dir.join(format!("rollout-2026-12-23T01-00-00-{src_id}.jsonl"));
+        let lines = [
+            json!({
+                "timestamp": "2026-12-23T01:00:00Z",
+                "type": "session_meta",
+                "payload": { "id": src_id, "cwd": "/tmp/repo" }
+            }),
+            json!({
+                "timestamp": "2026-12-23T01:00:01Z",
+                "type": "event_msg",
+                "payload": { "type": "task_started", "turn_id": "t-1" }
+            }),
+            json!({
+                "timestamp": "2026-12-23T01:00:02Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": "Inspect PR" }]
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-23T01:00:03Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": "PR looks good." }]
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-23T01:00:04Z",
+                "type": "event_msg",
+                "payload": { "type": "task_complete", "turn_id": "t-1" }
+            }),
+        ];
+        fs::write(
+            &src_file,
+            lines
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let roots = WatchRoots {
+            codex_sessions: dir.path().join(".codex/sessions"),
+            ..WatchRoots::default()
+        };
+        let store = Store::open_in_memory().unwrap();
+
+        // 1. Default (open_in_new_window = false): pastes `/resume <new_id>` in Ghostty without spawning a new window.
+        let driver = StubDriver::new(true);
+        let mut hid = false;
+        let inline_res = execute_branch_session(
+            &store,
+            &roots,
+            dir.path(),
+            &driver,
+            BranchRequest {
+                harness: HarnessKind::Codex,
+                source_session_id: src_id.into(),
+                source_file_path: src_file.to_string_lossy().into_owned(),
+                source_cwd: "/tmp/repo".into(),
+                target_turn_id: "t-1".into(),
+                target_turn_index: 1,
+                target_anchor_id: "t-1".into(),
+                label: "inline-resume".into(),
+                notes: "".into(),
+                excluded_turn_ids: vec![],
+                selected_turn_ids: vec![],
+                isolate_worktree: false,
+                worktree_base: None,
+                opening_prompt: None,
+                is_latest_turn: true,
+                open_in_new_window: false,
+            },
+            || hid = true,
+        )
+        .unwrap();
+        let new_id = inline_res.new_session_id.expect("new codex session id");
+        assert!(hid);
+        assert!(!inline_res.accessibility_missing);
+        {
+            let st = driver.state.lock().unwrap();
+            assert!(st.ghostty_spawns.is_empty(), "must not spawn new Ghostty window");
+            assert_eq!(st.clipboard, vec![format!("/resume {new_id}")]);
+            assert_eq!(st.activated, vec![GHOSTTY_BUNDLE_ID.to_string()]);
+            assert_eq!(st.pastes, vec![false]);
+        }
+
+        // 2. Explicit new window (open_in_new_window = true): spawns Ghostty with `codex resume`.
+        let driver_new_win = StubDriver::new(true);
+        let new_win_res = execute_branch_session(
+            &store,
+            &roots,
+            dir.path(),
+            &driver_new_win,
+            BranchRequest {
+                harness: HarnessKind::Codex,
+                source_session_id: src_id.into(),
+                source_file_path: src_file.to_string_lossy().into_owned(),
+                source_cwd: "/tmp/repo".into(),
+                target_turn_id: "t-1".into(),
+                target_turn_index: 1,
+                target_anchor_id: "t-1".into(),
+                label: "new-win-fork".into(),
+                notes: "".into(),
+                excluded_turn_ids: vec![],
+                selected_turn_ids: vec![],
+                isolate_worktree: false,
+                worktree_base: None,
+                opening_prompt: None,
+                is_latest_turn: true,
+                open_in_new_window: true,
+            },
+            || {},
+        )
+        .unwrap();
+        let new_win_id = new_win_res.new_session_id.expect("new window session id");
+        {
+            let st = driver_new_win.state.lock().unwrap();
+            assert_eq!(st.ghostty_spawns.len(), 1);
+            assert!(st.ghostty_spawns[0].1.contains(&new_win_id));
+            assert!(st.pastes.is_empty());
+        }
+
+        // 3. Inline mode with missing Accessibility keeps NoteFork open and copies `/resume <id>`.
+        let untrusted = StubDriver::new(false);
+        let mut hid_untrusted = false;
+        let untrusted_res = execute_branch_session(
+            &store,
+            &roots,
+            dir.path(),
+            &untrusted,
+            BranchRequest {
+                harness: HarnessKind::Codex,
+                source_session_id: src_id.into(),
+                source_file_path: src_file.to_string_lossy().into_owned(),
+                source_cwd: "/tmp/repo".into(),
+                target_turn_id: "t-1".into(),
+                target_turn_index: 1,
+                target_anchor_id: "t-1".into(),
+                label: "untrusted-inline".into(),
+                notes: "".into(),
+                excluded_turn_ids: vec![],
+                selected_turn_ids: vec![],
+                isolate_worktree: false,
+                worktree_base: None,
+                opening_prompt: None,
+                is_latest_turn: true,
+                open_in_new_window: false,
+            },
+            || hid_untrusted = true,
+        )
+        .unwrap();
+        let untrusted_id = untrusted_res.new_session_id.unwrap();
+        assert!(!hid_untrusted);
+        assert!(untrusted_res.accessibility_missing);
+        assert_eq!(
+            untrusted.state.lock().unwrap().clipboard,
+            vec![format!("/resume {untrusted_id}")]
+        );
+
+        // 4. Claude Code also defaults to pasting `/resume <new_id>` when open_in_new_window = false.
+        let claude_dir = dir.path().join(".claude/projects/-tmp-repo");
+        fs::create_dir_all(&claude_dir).unwrap();
+        let claude_file = claude_dir.join("claude-orig.jsonl");
+        fs::write(
+            &claude_file,
+            [
+                json!({
+                    "type": "user",
+                    "uuid": "u1",
+                    "parentUuid": null,
+                    "sessionId": "claude-orig",
+                    "cwd": "/tmp/repo",
+                    "timestamp": "2026-12-23T01:00:00Z",
+                    "message": { "role": "user", "content": "Inspect PR" }
+                }),
+                json!({
+                    "type": "assistant",
+                    "uuid": "a1",
+                    "parentUuid": "u1",
+                    "sessionId": "claude-orig",
+                    "cwd": "/tmp/repo",
+                    "timestamp": "2026-12-23T01:00:02Z",
+                    "message": { "role": "assistant", "content": [{ "type": "text", "text": "Looks good." }] }
+                }),
+            ]
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let claude_roots = WatchRoots {
+            claude_projects: dir.path().join(".claude/projects"),
+            ..WatchRoots::default()
+        };
+        let claude_driver = StubDriver::new(true);
+        let claude_res = execute_branch_session(
+            &store,
+            &claude_roots,
+            dir.path(),
+            &claude_driver,
+            BranchRequest {
+                harness: HarnessKind::Claude,
+                source_session_id: "claude-orig".into(),
+                source_file_path: claude_file.to_string_lossy().into_owned(),
+                source_cwd: "/tmp/repo".into(),
+                target_turn_id: "u1".into(),
+                target_turn_index: 1,
+                target_anchor_id: "a1".into(),
+                label: "claude-inline".into(),
+                notes: "".into(),
+                excluded_turn_ids: vec![],
+                selected_turn_ids: vec![],
+                isolate_worktree: false,
+                worktree_base: None,
+                opening_prompt: None,
+                is_latest_turn: true,
+                open_in_new_window: false,
+            },
+            || {},
+        )
+        .unwrap();
+        let claude_new_id = claude_res.new_session_id.expect("new claude session id");
+        assert!(claude_res.message.contains("Claude Code"));
+        {
+            let st = claude_driver.state.lock().unwrap();
+            assert!(st.ghostty_spawns.is_empty());
+            assert_eq!(st.clipboard, vec![format!("/resume {claude_new_id}")]);
+            assert_eq!(st.activated, vec![crate::macos::GHOSTTY_BUNDLE_ID.to_string()]);
+            assert_eq!(st.pastes, vec![false]);
+        }
+
+        // 5. Summoned from iTerm2 -> inline `/resume` activates iTerm2 (not Ghostty).
+        let iterm2 = FrontmostApp {
+            bundle_id: crate::macos::ITERM2_BUNDLE_ID.to_string(),
+            pid: 700,
+            name: "iTerm2".to_string(),
+        };
+        let iterm_driver = StubDriver::new(true);
+        let iterm_res = execute_branch_session_with_host(
+            &store,
+            &roots,
+            dir.path(),
+            &iterm_driver,
+            BranchRequest {
+                harness: HarnessKind::Codex,
+                source_session_id: src_id.into(),
+                source_file_path: src_file.to_string_lossy().into_owned(),
+                source_cwd: "/tmp/repo".into(),
+                target_turn_id: "t-1".into(),
+                target_turn_index: 1,
+                target_anchor_id: "t-1".into(),
+                label: "iterm-inline".into(),
+                notes: "".into(),
+                excluded_turn_ids: vec![],
+                selected_turn_ids: vec![],
+                isolate_worktree: false,
+                worktree_base: None,
+                opening_prompt: None,
+                is_latest_turn: true,
+                open_in_new_window: false,
+            },
+            Some(&iterm2),
+            TerminalApp::Ghostty,
+            || {},
+        )
+        .unwrap();
+        let iterm_new_id = iterm_res.new_session_id.unwrap();
+        {
+            let st = iterm_driver.state.lock().unwrap();
+            assert_eq!(st.activated, vec![crate::macos::ITERM2_BUNDLE_ID.to_string()]);
+            assert_eq!(st.clipboard, vec![format!("/resume {iterm_new_id}")]);
+            assert_eq!(st.pastes, vec![false]);
+        }
+
+        // 6. Summoned from Codex Desktop -> copies session ID and activates Codex Desktop
+        // without pasting CLI `/resume`.
+        let codex_desktop = FrontmostApp {
+            bundle_id: crate::macos::CODEX_DESKTOP_BUNDLE_ID.to_string(),
+            pid: 701,
+            name: "Codex".to_string(),
+        };
+        let desktop_driver = StubDriver::new(true);
+        let desktop_res = execute_branch_session_with_host(
+            &store,
+            &roots,
+            dir.path(),
+            &desktop_driver,
+            BranchRequest {
+                harness: HarnessKind::Codex,
+                source_session_id: src_id.into(),
+                source_file_path: src_file.to_string_lossy().into_owned(),
+                source_cwd: "/tmp/repo".into(),
+                target_turn_id: "t-1".into(),
+                target_turn_index: 1,
+                target_anchor_id: "t-1".into(),
+                label: "desktop-fork".into(),
+                notes: "".into(),
+                excluded_turn_ids: vec![],
+                selected_turn_ids: vec![],
+                isolate_worktree: false,
+                worktree_base: None,
+                opening_prompt: None,
+                is_latest_turn: true,
+                open_in_new_window: false,
+            },
+            Some(&codex_desktop),
+            TerminalApp::ITerm2,
+            || {},
+        )
+        .unwrap();
+        let desktop_new_id = desktop_res.new_session_id.unwrap();
+        {
+            let st = desktop_driver.state.lock().unwrap();
+            assert_eq!(
+                st.activated,
+                vec![crate::macos::CODEX_DESKTOP_BUNDLE_ID.to_string()]
+            );
+            assert_eq!(st.clipboard, vec![desktop_new_id]);
+            assert!(st.pastes.is_empty());
+            assert!(st.ghostty_spawns.is_empty());
+        }
     }
 }

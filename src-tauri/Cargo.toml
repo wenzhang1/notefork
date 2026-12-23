@@ -1,12 +1,12 @@
 [package]
 name = "notefork"
-version = "0.1.0"
+version = "0.2.0"
 description = "NoteFork — macOS companion overlay for inline commenting and non-destructive branching"
 edition = "2021"
 
 [lib]
 name = "notefork_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

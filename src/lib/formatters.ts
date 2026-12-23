@@ -1,4 +1,10 @@
-import type { Annotation, HarnessKind } from "../types/domain";
+import type {
+  Annotation,
+  FrontmostApp,
+  HarnessKind,
+  OverlayContext,
+  SessionSummary,
+} from "../types/domain";
 
 const SUBSCRIPT_DIGITS = ["₀", "₁", "₂", "₃", "₄", "₅", "₆", "₇", "₈", "₉"];
 
@@ -86,6 +92,174 @@ export function harnessDotClass(harness: HarnessKind): string {
     case "cursor":
       return "bg-violet-500";
   }
+}
+
+export function normalizeDefaultTerminal(
+  raw: string | null | undefined,
+): "ghostty" | "iterm2" | "terminal" {
+  const normalized = (raw ?? "").trim().toLowerCase();
+  if (normalized === "iterm2" || normalized === "iterm") {
+    return "iterm2";
+  }
+  if (
+    normalized === "terminal" ||
+    normalized === "terminal.app" ||
+    normalized === "apple_terminal"
+  ) {
+    return "terminal";
+  }
+  return "ghostty";
+}
+
+export function terminalDisplayName(raw: string | null | undefined): string {
+  switch (normalizeDefaultTerminal(raw)) {
+    case "iterm2":
+      return "iTerm2";
+    case "terminal":
+      return "Terminal";
+    case "ghostty":
+      return "Ghostty";
+  }
+}
+
+export function isTerminalApp(app: FrontmostApp | null | undefined): boolean {
+  if (!app) {
+    return false;
+  }
+  const bid = app.bundle_id.toLowerCase();
+  const name = app.name.toLowerCase();
+  return (
+    bid.includes("ghostty") ||
+    name.includes("ghostty") ||
+    bid === "com.googlecode.iterm2" ||
+    bid.includes("iterm") ||
+    name.includes("iterm") ||
+    bid === "com.apple.terminal" ||
+    name === "terminal" ||
+    bid.includes("dev.warp") ||
+    name === "warp" ||
+    bid.includes("wezterm") ||
+    name.includes("wezterm") ||
+    bid.includes("kovidgoyal.kitty") ||
+    name === "kitty" ||
+    bid.includes("alacritty") ||
+    name.includes("alacritty") ||
+    bid.includes("microsoft.vscode") ||
+    name.includes("visual studio code") ||
+    name === "code"
+  );
+}
+
+export function isCodexDesktopApp(app: FrontmostApp | null | undefined): boolean {
+  if (!app) {
+    return false;
+  }
+  const bid = app.bundle_id.toLowerCase();
+  const name = app.name.toLowerCase();
+  return (
+    bid === "com.openai.codex" ||
+    bid.includes("openai.codex") ||
+    name === "codex" ||
+    name.includes("codex desktop")
+  );
+}
+
+export function isClaudeDesktopApp(app: FrontmostApp | null | undefined): boolean {
+  if (!app) {
+    return false;
+  }
+  const bid = app.bundle_id.toLowerCase();
+  const name = app.name.toLowerCase();
+  return (
+    bid === "com.anthropic.claudefordesktop" ||
+    bid.includes("anthropic.claude") ||
+    name === "claude" ||
+    name.includes("claude desktop")
+  );
+}
+
+export function isGuiChatHost(app: FrontmostApp | null | undefined): boolean {
+  if (!app) {
+    return false;
+  }
+  const bid = app.bundle_id.toLowerCase();
+  const name = app.name.toLowerCase();
+  return (
+    bid.includes("antigravity") ||
+    name.includes("antigravity") ||
+    bid === "com.todesktop.230313mzl4w4u92" ||
+    bid.includes("cursor") ||
+    name.includes("cursor") ||
+    name.includes("grok build") ||
+    isCodexDesktopApp(app) ||
+    isClaudeDesktopApp(app)
+  );
+}
+
+export function appMatchesHarness(
+  app: FrontmostApp | null | undefined,
+  harness: HarnessKind,
+): boolean {
+  if (!app) {
+    return false;
+  }
+  const bid = app.bundle_id.toLowerCase();
+  const name = app.name.toLowerCase();
+  switch (harness) {
+    case "antigravity":
+      return bid.includes("antigravity") || name.includes("antigravity");
+    case "cursor":
+      return (
+        bid === "com.todesktop.230313mzl4w4u92" ||
+        bid.includes("cursor") ||
+        name.includes("cursor") ||
+        name.includes("grok build")
+      );
+    case "claude":
+      return isTerminalApp(app) || isClaudeDesktopApp(app);
+    case "codex":
+      return isTerminalApp(app) || isCodexDesktopApp(app);
+  }
+}
+
+export function defaultHostAppName(
+  harness: HarnessKind,
+  defaultTerminal?: string | null,
+): string {
+  switch (harness) {
+    case "antigravity":
+      return "Antigravity";
+    case "cursor":
+      return "Cursor";
+    case "claude":
+    case "codex":
+      return terminalDisplayName(defaultTerminal);
+  }
+}
+
+export function resolveDispatchTarget(
+  selectedSession: SessionSummary | null,
+  overlayContext: OverlayContext | null,
+  defaultTerminal?: string | null,
+): { targetAppName: string | null; matchesSummonedHarness: boolean } {
+  if (!selectedSession) {
+    return {
+      targetAppName: overlayContext?.summoned_app?.name ?? null,
+      matchesSummonedHarness: Boolean(overlayContext?.summoned_app),
+    };
+  }
+  if (appMatchesHarness(overlayContext?.summoned_app, selectedSession.harness)) {
+    return {
+      targetAppName:
+        overlayContext?.summoned_app?.name ??
+        defaultHostAppName(selectedSession.harness, defaultTerminal),
+      matchesSummonedHarness: true,
+    };
+  }
+  return {
+    targetAppName: defaultHostAppName(selectedSession.harness, defaultTerminal),
+    matchesSummonedHarness: false,
+  };
 }
 
 export function summarizeTurnPrompt(userText: string, maxLen = 54): string {
