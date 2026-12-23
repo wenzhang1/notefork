@@ -1,0 +1,145 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (e.g. v0.1.0); defaults to ref name"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build macOS (${{ matrix.arch }})
+    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            target: x86_64-apple-darwin
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Tauri app bundle (${{ matrix.target }})
+        env:
+          # Optional Apple Developer ID signing & notarization secrets (no-op when unset)
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: pnpm tauri build --target ${{ matrix.target }}
+
+      - name: Stage release artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./package.json').version")
+          BUNDLE_DIR="src-tauri/target/${{ matrix.target }}/release/bundle"
+          OUT_DIR="release-artifacts/${{ matrix.arch }}"
+          mkdir -p "$OUT_DIR"
+
+          # Copy DMG installer
+          DMG_FILE=$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name "*.dmg" | head -n 1)
+          if [ -n "$DMG_FILE" ]; then
+            cp "$DMG_FILE" "$OUT_DIR/NoteFork_${VERSION}_${{ matrix.arch }}.dmg"
+          fi
+
+          # Package standalone .app.tar.gz for fast curl install.sh installation
+          APP_DIR="$BUNDLE_DIR/macos/NoteFork.app"
+          if [ ! -d "$APP_DIR" ]; then
+            echo "Error: $APP_DIR not found" >&2
+            exit 1
+          fi
+          tar -czf "$OUT_DIR/NoteFork_${VERSION}_${{ matrix.arch }}.app.tar.gz" -C "$BUNDLE_DIR/macos" NoteFork.app
+
+          ls -lh "$OUT_DIR"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notefork-macos-${{ matrix.arch }}
+          path: release-artifacts/${{ matrix.arch }}/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-macos
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: artifacts
+        run: |
+          sha256sum NoteFork_* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag || github.ref_name }}"
+          NOTES=$(cat <<'EOF'
+          ## Install on macOS
+
+          ### One-line install (recommended)
+          ```bash
+          curl -fsSL https://raw.githubusercontent.com/wenzhang1/notefork/main/scripts/install.sh | bash
+          ```
+
+          ### Manual DMG install
+          Download `NoteFork_*_aarch64.dmg` (Apple Silicon) or `NoteFork_*_x86_64.dmg` (Intel) below, drag **NoteFork** to `/Applications`, and if macOS Gatekeeper warns on first launch (unsigned build), run:
+          ```bash
+          xattr -cr /Applications/NoteFork.app
+          ```
+
+          > Remember to grant **Accessibility** permission in *System Settings → Privacy & Security → Accessibility* for auto-paste into Ghostty / Antigravity.
+          EOF
+          )
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/* --clobber
+          else
+            gh release create "$TAG" artifacts/* \
+              --title "NoteFork $TAG" \
+              --notes "$NOTES" \
+              --generate-notes
+          fi
