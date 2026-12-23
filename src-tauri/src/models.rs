@@ -406,5 +406,7 @@ pub struct OverlayContext {
     pub summoned_session_id: Option<String>,
     #[serde(default)]
     pub summoned_session: Option<SessionSummary>,
+    #[serde(default)]
+    pub session_match_exact: bool,
     pub accessibility_trusted: bool,
 }

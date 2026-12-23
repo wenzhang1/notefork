@@ -343,6 +343,7 @@ pub struct OverlayState {
     pub summoned_app: Option<FrontmostApp>,
     pub summoned_session_id: Option<String>,
     pub summoned_session: Option<SessionSummary>,
+    pub session_match_exact: bool,
     pub current_hotkey: Option<String>,
 }
 
@@ -682,71 +683,6 @@ pub(crate) fn execute_branch_session(
     if req.harness == HarnessKind::Antigravity {
         if req.isolate_worktree {
             return Err("Worktree isolation is not supported for Antigravity in V1.".to_string());
-        }
-
-        if req.is_latest_turn {
-            let auto_enter = store
-                .get_preferences()
-                .map(|p| p.auto_enter)
-                .unwrap_or(false);
-            let copied_fork = driver.set_clipboard("/fork").is_ok();
-            let trusted = driver.is_accessibility_trusted();
-            let mut opening_prompt_copied = false;
-            let mut opening_prompt_clipboard_failed = false;
-            let pasted = if trusted && copied_fork {
-                on_before_switch();
-                let _ = driver.activate_app(ANTIGRAVITY_BUNDLE_ID);
-                driver.send_paste(auto_enter).is_ok()
-            } else {
-                false
-            };
-
-            if let Some(prompt) = opening_prompt {
-                if pasted {
-                    #[cfg(not(test))]
-                    std::thread::sleep(std::time::Duration::from_millis(120));
-                    if driver.set_clipboard(prompt).is_ok() {
-                        opening_prompt_copied = true;
-                    } else {
-                        opening_prompt_clipboard_failed = true;
-                    }
-                }
-            }
-
-            let message = if !trusted {
-                if copied_fork {
-                    "Accessibility permission is missing. /fork was copied to clipboard — switch to Antigravity and press Cmd+V."
-                        .to_string()
-                } else {
-                    "Accessibility permission is missing and failed to copy /fork to clipboard — switch to Antigravity and type /fork manually."
-                        .to_string()
-                }
-            } else if pasted && opening_prompt_copied {
-                "Pasted /fork into Antigravity. Opening prompt copied — press Cmd+V once the forked chat opens."
-                    .to_string()
-            } else if pasted && opening_prompt_clipboard_failed {
-                "Pasted /fork into Antigravity, but failed to copy the opening prompt to clipboard."
-                    .to_string()
-            } else if pasted {
-                "Pasted /fork into Antigravity.".to_string()
-            } else if copied_fork {
-                "Copied /fork to clipboard and switched to Antigravity.".to_string()
-            } else {
-                "Switched to Antigravity, but failed to copy /fork to clipboard — type /fork manually."
-                    .to_string()
-            };
-
-            return Ok(BranchLaunchResult {
-                new_session_id: None,
-                branch_edge: None,
-                pending_link: None,
-                worktree: None,
-                handoff_markdown: None,
-                handoff_exceeds_budget: false,
-                opening_prompt_copied,
-                accessibility_missing: !trusted,
-                message,
-            });
         }
 
         let (_summary, turns) =
@@ -1697,6 +1633,7 @@ pub fn get_overlay_context(state: State<'_, AppState>) -> Result<OverlayContext,
         summoned_app: overlay.summoned_app.clone(),
         summoned_session_id: overlay.summoned_session_id.clone(),
         summoned_session: overlay.summoned_session.clone(),
+        session_match_exact: overlay.session_match_exact,
         accessibility_trusted: state.driver.is_accessibility_trusted(),
     })
 }
@@ -2107,7 +2044,8 @@ mod tests {
         )
         .is_err());
 
-        // Antigravity historical turn creates a pending link, calls Cmd+N + Cmd+V (no auto-enter).
+        // Antigravity (even on latest turn) uses Context Handoff (same as Cursor, no /fork),
+        // creates a pending link, and calls Cmd+N + Cmd+V (no auto-enter).
         let ag_handoff = execute_branch_session(
             &store,
             &watch_roots,
@@ -2118,22 +2056,23 @@ mod tests {
                 source_session_id: "conv-1".to_string(),
                 source_file_path: ag_file.to_string_lossy().into_owned(),
                 source_cwd: "".to_string(),
-                target_turn_id: "step-0".to_string(),
-                target_turn_index: 1,
-                target_anchor_id: "step-1".to_string(),
+                target_turn_id: "step-2".to_string(),
+                target_turn_index: 2,
+                target_anchor_id: "step-3".to_string(),
                 label: "agy-branch".to_string(),
-                notes: "from turn 1".to_string(),
+                notes: "from latest turn".to_string(),
                 excluded_turn_ids: Vec::new(),
-                selected_turn_ids: vec!["step-0".to_string()],
+                selected_turn_ids: vec!["step-0".to_string(), "step-2".to_string()],
                 isolate_worktree: false,
                 worktree_base: None,
                 opening_prompt: None,
-                is_latest_turn: false,
+                is_latest_turn: true,
             },
             || {},
         )
         .unwrap();
         assert!(ag_handoff.pending_link.is_some());
+        assert!(ag_handoff.handoff_markdown.is_some());
         assert_eq!(store.list_pending_links().unwrap().len(), 1);
         let st = driver.state.lock().unwrap();
         assert_eq!(st.cmd_n, 1);

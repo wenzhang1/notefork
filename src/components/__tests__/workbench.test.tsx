@@ -1575,4 +1575,99 @@ describe("Workbench UI", () => {
       expect(screen.getByText("Turn 2 draft comment")).toBeInTheDocument();
     });
   });
+
+  it("keeps_same_harness_antigravity_session_on_fallback_summon_and_avoids_bogus_mismatch_guard", async () => {
+    const user = userEvent.setup();
+    const agyNewest: SessionSummary = {
+      ...sessionMain,
+      id: "agy-newest",
+      harness: "antigravity",
+      title: "AI Coding Tools Feature Discussion",
+      file_path: "/tmp/agy/newest.jsonl",
+      updated_at: "2026-12-23T00:20:00Z",
+    };
+    const agyCopied: SessionSummary = {
+      ...sessionMain,
+      id: "agy-copied",
+      harness: "antigravity",
+      title: "AI Coding Tools Feature Discussion（copied）",
+      file_path: "/tmp/agy/copied.jsonl",
+      updated_at: "2026-12-22T23:46:00Z",
+    };
+    const copiedDraft: Annotation = {
+      ...draftAnnotation,
+      id: "ann-agy-copied",
+      session_id: "agy-copied",
+      body: "test pass",
+    };
+    setupMockBackend({
+      sessions: [agyNewest, agyCopied],
+      edges: [],
+      annotationsBySession: {
+        "agy-newest": [],
+        "agy-copied": [copiedDraft],
+      },
+      overlayContext: {
+        summoned_app: {
+          bundle_id: "com.google.antigravity",
+          pid: 888,
+          name: "Antigravity",
+        },
+        summoned_session_id: null,
+        summoned_session: agyCopied,
+        session_match_exact: false,
+        accessibility_trusted: true,
+      },
+      dispatchResult: {
+        status: "sent",
+        message: "Feedback pasted into Antigravity.",
+        target_app: "Antigravity",
+        copied_to_clipboard: true,
+        batch_id: "batch-agy",
+      },
+    });
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /AI Coding Tools Feature Discussion（copied）/i }),
+      ).toBeInTheDocument();
+    });
+
+    // Summoning Antigravity with a non-exact mtime fallback pointing at agyNewest must NOT yank
+    // the user away from their currently selected Antigravity session (agyCopied)
+    await act(async () => {
+      eventHandlers["overlay-summoned"]?.({
+        payload: {
+          summoned_app: {
+            bundle_id: "com.google.antigravity",
+            pid: 888,
+            name: "Antigravity",
+          },
+          summoned_session_id: null,
+          summoned_session: agyNewest,
+          session_match_exact: false,
+          accessibility_trusted: true,
+        },
+      });
+    });
+
+    expect(
+      screen.getByRole("button", { name: /AI Coding Tools Feature Discussion（copied）/i }),
+    ).toBeInTheDocument();
+
+    // Sending dispatches cleanly to Antigravity without a false Session mismatch detected guard
+    await user.click(screen.getByRole("button", { name: /Send to Antigravity/i }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "dispatch_feedback_cmd",
+        expect.objectContaining({
+          session_id: "agy-copied",
+          harness: "antigravity",
+          force_paste: false,
+        }),
+      );
+    });
+    expect(screen.queryByText("Session mismatch detected")).not.toBeInTheDocument();
+  });
 });

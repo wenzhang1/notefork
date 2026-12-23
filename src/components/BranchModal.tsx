@@ -60,13 +60,6 @@ export function BranchModal({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const allTurns = sessionDetail?.turns ?? [targetTurn];
-  const maxTurnIndex = useMemo(
-    () =>
-      allTurns.reduce((max, turn) => Math.max(max, turn.index), targetTurn.index),
-    [allTurns, targetTurn.index],
-  );
-  const isLatestTurn = isAntigravity && targetTurn.index >= maxTurnIndex;
-
   const candidateTurns = useMemo(
     () =>
       allTurns
@@ -179,7 +172,7 @@ export function BranchModal({
   }, [isHandoffHarness, candidateTurns, targetTurn.id, excludedIds]);
 
   const handoffCharCount = useMemo(() => {
-    if (!isHandoffHarness || isLatestTurn) {
+    if (!isHandoffHarness) {
       return 0;
     }
     return candidateTurns
@@ -188,7 +181,7 @@ export function BranchModal({
         (sum, turn) => sum + turn.user_text.length + turn.assistant_markdown.length,
         0,
       );
-  }, [isHandoffHarness, isLatestTurn, candidateTurns, excludedIds]);
+  }, [isHandoffHarness, candidateTurns, excludedIds]);
 
   const worktreeDisabled = isHandoffHarness || !isGitRepo;
   const worktreeTooltip = isHandoffHarness
@@ -275,7 +268,7 @@ export function BranchModal({
       isolate_worktree: !worktreeDisabled && isolateWorktree,
       worktree_base: worktreeBase,
       opening_prompt: combinedPrompt.length > 0 ? combinedPrompt : null,
-      is_latest_turn: isLatestTurn,
+      is_latest_turn: false,
     };
 
     try {
@@ -363,7 +356,7 @@ export function BranchModal({
             </div>
 
             {/* Context Handoff info notice for Cursor & Antigravity */}
-            {isHandoffHarness && !isLatestTurn && (
+            {isHandoffHarness && (
               <div className="rounded-lg border border-blue-400/40 bg-blue-500/[0.08] px-3 py-2 text-[11.5px] leading-relaxed text-blue-900 dark:text-blue-200">
                 {t("branchModal.handoffNotice", {
                   app: isCursor ? "Cursor" : "Antigravity",
@@ -372,12 +365,7 @@ export function BranchModal({
             )}
 
             {/* Context pruning (Claude/Codex) or Antigravity/Cursor handoff selector */}
-            {isLatestTurn ? (
-              <div className="rounded-lg border border-blue-400/40 bg-blue-500/[0.08] px-3 py-2 text-[11.5px] text-blue-900 dark:text-blue-200">
-                {t("branchModal.latestForkHint")}
-              </div>
-            ) : (
-              <section className="overflow-hidden rounded-xl border nf-border bg-white/50 dark:bg-neutral-900/40">
+            <section className="overflow-hidden rounded-xl border nf-border bg-white/50 dark:bg-neutral-900/40">
                 <button
                   type="button"
                   aria-expanded={pruningOpen}
@@ -477,7 +465,6 @@ export function BranchModal({
                   </div>
                 )}
               </section>
-            )}
 
             {/* Tier 1 Code Isolation (default OFF) */}
             <section className="rounded-xl border nf-border bg-white/50 p-3 dark:bg-neutral-900/40">

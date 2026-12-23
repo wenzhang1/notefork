@@ -790,10 +790,19 @@ export function App({
         }
         setOverlayContext(ctx);
 
-        // Immediately switch to the detected active session (Antigravity chat or Ghostty Codex/Claude)
-        // even if the user previously filtered the picker to another harness.
+        // Switch to the detected active session when:
+        //  1) we positively identified the exact session in the focused window (session_match_exact), OR
+        //  2) the user is currently viewing a different harness (or no session).
+        // If detection was only an mtime fallback guess and the user is already viewing a session
+        // of the same harness, keep the user's current selection instead of yanking them away.
         const directTarget = ctx.summoned_session ?? null;
-        if (directTarget && !popoverOpenRef.current) {
+        const shouldAutoSwitch =
+          Boolean(directTarget) &&
+          !popoverOpenRef.current &&
+          (ctx.session_match_exact !== false ||
+            !selectedSessionRef.current ||
+            selectedSessionRef.current.harness !== directTarget?.harness);
+        if (directTarget && shouldAutoSwitch) {
           if (
             harnessFilterRef.current !== "all" &&
             harnessFilterRef.current !== directTarget.harness
@@ -837,7 +846,7 @@ export function App({
           setBranchEdges(freshEdges);
           setPendingLinks(freshLinks);
           if (!popoverOpenRef.current) {
-            if (directTarget) {
+            if (directTarget && shouldAutoSwitch) {
               const refreshed =
                 freshSessions.find((s) => s.id === directTarget.id) ??
                 directTarget;
@@ -1313,10 +1322,14 @@ export function App({
         overlayContext,
       );
       const summonedId = overlayContext?.summoned_session_id;
+      const isGuiChatHarness =
+        selectedSession.harness === "antigravity" ||
+        selectedSession.harness === "cursor";
       if (
         !forcePaste &&
         matchesSummonedHarness &&
-        ((summonedId && selectedSession.id !== summonedId) || !summonedId)
+        ((summonedId && selectedSession.id !== summonedId) ||
+          (!summonedId && !isGuiChatHarness))
       ) {
         setMismatchPending(true);
         return;

@@ -76,6 +76,110 @@ fn read_workspace_folder(cursor_user_dir: &Path, workspace_id: &str) -> Option<S
         .and_then(decode_file_uri)
 }
 
+fn read_workspace_active_composer(db_path: &Path) -> Option<String> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(25));
+    let raw: String = conn
+        .query_row(
+            "SELECT value FROM ItemTable WHERE key = 'composer.composerData'",
+            [],
+            |row| row.get(0),
+        )
+        .ok()?;
+    let parsed: Value = serde_json::from_str(&raw).ok()?;
+    for key in ["lastFocusedComposerIds", "selectedComposerIds"] {
+        if let Some(arr) = parsed.get(key).and_then(Value::as_array) {
+            for item in arr {
+                if let Some(id) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    return Some(id.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Detect the currently focused Cursor / Grok Build composer session ID from
+/// `workspaceStorage/*/state.vscdb` (`composer.composerData.lastFocusedComposerIds`).
+/// When `window_title_hint` matches a workspace folder name, that workspace is prioritized;
+/// otherwise the most recently updated non-empty workspace DB is used.
+pub fn detect_active_cursor_composer(
+    cursor_user_dir: &Path,
+    window_title_hint: Option<&str>,
+) -> Option<String> {
+    let ws_root = cursor_user_dir.join("workspaceStorage");
+    let entries = fs::read_dir(&ws_root).ok()?;
+    let title_lower = window_title_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    struct WsCandidate {
+        db_path: PathBuf,
+        title_matched: bool,
+        is_empty_window: bool,
+        mtime: SystemTime,
+    }
+
+    let mut candidates = Vec::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let db_path = dir.join("state.vscdb");
+        if !db_path.is_file() {
+            continue;
+        }
+        let wid = entry.file_name().to_string_lossy().into_owned();
+        let is_empty_window = wid == "empty-window";
+        let db_mtime = fs::metadata(&db_path)
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let wal_mtime = fs::metadata(dir.join("state.vscdb-wal"))
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let mtime = db_mtime.max(wal_mtime);
+
+        let title_matched = if let Some(ref title_lc) = title_lower {
+            read_workspace_folder(cursor_user_dir, &wid)
+                .and_then(|folder| {
+                    Path::new(&folder)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                })
+                .is_some_and(|base| !base.is_empty() && title_lc.contains(&base))
+        } else {
+            false
+        };
+
+        candidates.push(WsCandidate {
+            db_path,
+            title_matched,
+            is_empty_window,
+            mtime,
+        });
+    }
+
+    candidates.sort_by(|a, b| {
+        b.title_matched
+            .cmp(&a.title_matched)
+            .then_with(|| a.is_empty_window.cmp(&b.is_empty_window))
+            .then_with(|| b.mtime.cmp(&a.mtime))
+    });
+
+    for cand in candidates {
+        if let Some(composer_id) = read_workspace_active_composer(&cand.db_path) {
+            return Some(composer_id);
+        }
+    }
+    None
+}
+
 /// Reads Cursor / Grok Build composer titles, workspace paths, timestamps, and subagent flags
 /// from `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` (strictly read-only,
 /// cached by `(state.vscdb, state.vscdb-wal)` stamps so repeated lookups cost ~0ms).
@@ -840,6 +944,26 @@ mod tests {
 
         assert_eq!(load_cursor_context_tokens(&user_dir, "comp-main"), Some(23288));
         assert_eq!(load_cursor_context_tokens(&user_dir, "missing"), None);
+
+        // detect_active_cursor_composer reads workspaceStorage/*/state.vscdb lastFocusedComposerIds
+        let ws_db = user_dir
+            .join("workspaceStorage")
+            .join("ws-hash-1")
+            .join("state.vscdb");
+        let ws_conn = Connection::open(&ws_db).unwrap();
+        ws_conn
+            .execute_batch(
+                "CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);
+                 INSERT INTO ItemTable VALUES (
+                   'composer.composerData',
+                   '{\"selectedComposerIds\":[\"comp-old\"],\"lastFocusedComposerIds\":[\"comp-main\",\"comp-old\"]}'
+                 );",
+            )
+            .unwrap();
+        assert_eq!(
+            detect_active_cursor_composer(&user_dir, Some("note fork - Cursor")).as_deref(),
+            Some("comp-main")
+        );
     }
 
     #[test]

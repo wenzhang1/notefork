@@ -65,6 +65,12 @@ pub struct ActiveTerminalHint {
     pub cwd: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WindowFocusHint {
+    pub window_title: Option<String>,
+    pub visible_texts: Vec<String>,
+}
+
 pub trait PlatformDriver: Send + Sync {
     fn frontmost_app(&self) -> Option<FrontmostApp>;
     fn is_accessibility_trusted(&self) -> bool;
@@ -83,6 +89,9 @@ pub trait PlatformDriver: Send + Sync {
     ) -> ActiveTerminalHint {
         ActiveTerminalHint::default()
     }
+    fn focused_window_hint(&self, _pid: i32) -> WindowFocusHint {
+        WindowFocusHint::default()
+    }
 }
 
 pub struct MacOsDriver;
@@ -91,6 +100,12 @@ pub struct MacOsDriver;
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXIsProcessTrusted() -> bool;
+    fn AXUIElementCreateApplication(pid: i32) -> *const std::ffi::c_void;
+    fn AXUIElementCopyAttributeValue(
+        element: *const std::ffi::c_void,
+        attribute: *const std::ffi::c_void,
+        value: *mut *const std::ffi::c_void,
+    ) -> i32;
 }
 
 #[cfg(target_os = "macos")]
@@ -109,6 +124,212 @@ extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     fn CFRelease(cf: *const std::ffi::c_void);
+    fn CFRetain(cf: *const std::ffi::c_void) -> *const std::ffi::c_void;
+    fn CFGetTypeID(cf: *const std::ffi::c_void) -> usize;
+    fn CFStringGetTypeID() -> usize;
+    fn CFArrayGetTypeID() -> usize;
+    fn CFStringCreateWithBytes(
+        alloc: *const std::ffi::c_void,
+        bytes: *const u8,
+        num_bytes: isize,
+        encoding: u32,
+        is_external_representation: u8,
+    ) -> *const std::ffi::c_void;
+    fn CFStringGetLength(the_string: *const std::ffi::c_void) -> isize;
+    fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
+    fn CFStringGetCString(
+        the_string: *const std::ffi::c_void,
+        buffer: *mut u8,
+        buffer_size: isize,
+        encoding: u32,
+    ) -> u8;
+    fn CFArrayGetCount(the_array: *const std::ffi::c_void) -> isize;
+    fn CFArrayGetValueAtIndex(
+        the_array: *const std::ffi::c_void,
+        idx: isize,
+    ) -> *const std::ffi::c_void;
+}
+
+#[cfg(target_os = "macos")]
+const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+#[cfg(target_os = "macos")]
+struct CfRef(*const std::ffi::c_void);
+
+#[cfg(target_os = "macos")]
+impl CfRef {
+    fn from_owned(ptr: *const std::ffi::c_void) -> Option<Self> {
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self(ptr))
+        }
+    }
+
+    fn from_borrowed(ptr: *const std::ffi::c_void) -> Option<Self> {
+        if ptr.is_null() {
+            None
+        } else {
+            unsafe { Some(Self(CFRetain(ptr))) }
+        }
+    }
+
+    fn from_str(s: &str) -> Option<Self> {
+        let ptr = unsafe {
+            CFStringCreateWithBytes(
+                std::ptr::null(),
+                s.as_ptr(),
+                s.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            )
+        };
+        Self::from_owned(ptr)
+    }
+
+    fn as_rust_string(&self) -> Option<String> {
+        unsafe {
+            if CFGetTypeID(self.0) != CFStringGetTypeID() {
+                return None;
+            }
+            let len = CFStringGetLength(self.0);
+            if len <= 0 {
+                return Some(String::new());
+            }
+            let max_size = CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) + 1;
+            if max_size <= 0 || max_size > 64 * 1024 {
+                return None;
+            }
+            let mut buf = vec![0u8; max_size as usize];
+            if CFStringGetCString(
+                self.0,
+                buf.as_mut_ptr(),
+                max_size,
+                K_CF_STRING_ENCODING_UTF8,
+            ) == 0
+            {
+                return None;
+            }
+            let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            String::from_utf8(buf[..nul].to_vec()).ok()
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for CfRef {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CFRelease(self.0) };
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn ax_copy_attr(elem: &CfRef, attr: &CfRef) -> Option<CfRef> {
+    let mut out: *const std::ffi::c_void = std::ptr::null();
+    let err = unsafe { AXUIElementCopyAttributeValue(elem.0, attr.0, &mut out) };
+    if err == 0 {
+        CfRef::from_owned(out)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_focused_window_hint_macos(pid: i32) -> WindowFocusHint {
+    use std::collections::{HashSet, VecDeque};
+
+    if pid <= 0 || !unsafe { AXIsProcessTrusted() } {
+        return WindowFocusHint::default();
+    }
+    let Some(app_elem) = CfRef::from_owned(unsafe { AXUIElementCreateApplication(pid) }) else {
+        return WindowFocusHint::default();
+    };
+    let Some(k_focused_win) = CfRef::from_str("AXFocusedWindow") else {
+        return WindowFocusHint::default();
+    };
+    let Some(k_main_win) = CfRef::from_str("AXMainWindow") else {
+        return WindowFocusHint::default();
+    };
+    let Some(k_title) = CfRef::from_str("AXTitle") else {
+        return WindowFocusHint::default();
+    };
+    let Some(k_value) = CfRef::from_str("AXValue") else {
+        return WindowFocusHint::default();
+    };
+    let Some(k_desc) = CfRef::from_str("AXDescription") else {
+        return WindowFocusHint::default();
+    };
+    let Some(k_children) = CfRef::from_str("AXChildren") else {
+        return WindowFocusHint::default();
+    };
+
+    let Some(win_elem) =
+        ax_copy_attr(&app_elem, &k_focused_win).or_else(|| ax_copy_attr(&app_elem, &k_main_win))
+    else {
+        return WindowFocusHint::default();
+    };
+
+    let window_title = ax_copy_attr(&win_elem, &k_title)
+        .and_then(|v| v.as_rust_string())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut visible_texts = Vec::new();
+    let mut seen = HashSet::new();
+    let mut queue: VecDeque<(CfRef, u8)> = VecDeque::new();
+    queue.push_back((win_elem, 0));
+
+    const MAX_NODES: usize = 320;
+    const MAX_DEPTH: u8 = 10;
+    const MAX_TEXTS: usize = 120;
+    let mut visited = 0usize;
+
+    while let Some((node, depth)) = queue.pop_front() {
+        if visited >= MAX_NODES || visible_texts.len() >= MAX_TEXTS {
+            break;
+        }
+        visited += 1;
+
+        if depth > 0 {
+            for attr in [&k_title, &k_value, &k_desc] {
+                if let Some(val) = ax_copy_attr(&node, attr).and_then(|v| v.as_rust_string()) {
+                    let trimmed = val.trim();
+                    let char_len = trimmed.chars().count();
+                    if (2..=200).contains(&char_len) && seen.insert(trimmed.to_string()) {
+                        visible_texts.push(trimmed.to_string());
+                        if visible_texts.len() >= MAX_TEXTS {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if depth >= MAX_DEPTH {
+            continue;
+        }
+        if let Some(children) = ax_copy_attr(&node, &k_children) {
+            unsafe {
+                if CFGetTypeID(children.0) == CFArrayGetTypeID() {
+                    let count = CFArrayGetCount(children.0).min(64);
+                    for i in 0..count {
+                        if let Some(child) =
+                            CfRef::from_borrowed(CFArrayGetValueAtIndex(children.0, i))
+                        {
+                            queue.push_back((child, depth + 1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    WindowFocusHint {
+        window_title,
+        visible_texts,
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -252,6 +473,10 @@ if (!app) {
         codex_sessions_root: &std::path::Path,
     ) -> ActiveTerminalHint {
         detect_ghostty_active_session_hint(pid, codex_sessions_root)
+    }
+
+    fn focused_window_hint(&self, pid: i32) -> WindowFocusHint {
+        read_focused_window_hint_macos(pid)
     }
 }
 
@@ -777,6 +1002,13 @@ pub fn resolve_dispatch_target(
     };
     if let Some(app) = summoned_app.as_ref() {
         if app_matches_harness(app, harness) {
+            // For GUI chat apps (Antigravity / Cursor), only enforce mismatch guard when we
+            // positively identified the exact open chat (summoned_session_id is Some).
+            if summoned_session_id.is_none()
+                && matches!(harness, HarnessKind::Antigravity | HarnessKind::Cursor)
+            {
+                return (summoned_app, Some(viewed_session_id.to_string()));
+            }
             return (summoned_app, summoned_session_id);
         }
     }
@@ -1366,5 +1598,17 @@ mod tests {
         );
         assert_eq!(target.as_ref().map(|a| a.name.as_str()), Some("Grok Build"));
         assert_eq!(sid.as_deref(), Some("cur-1"));
+
+        // Summoned from Antigravity with non-exact match (summoned_session_id == None) ->
+        // does NOT trigger bogus session mismatch guard when sending to viewed Antigravity chat
+        let agy = FrontmostApp {
+            bundle_id: ANTIGRAVITY_BUNDLE_ID.to_string(),
+            pid: 503,
+            name: "Antigravity".to_string(),
+        };
+        let (target, sid) =
+            resolve_dispatch_target(Some(HarnessKind::Antigravity), Some(agy), None, "agy-copied");
+        assert_eq!(target.as_ref().map(|a| a.name.as_str()), Some("Antigravity"));
+        assert_eq!(sid.as_deref(), Some("agy-copied"));
     }
 }

@@ -20,7 +20,7 @@ use crate::commands::{
     enrich_summaries_with_roots, ensure_initial_scan, parse_session_summary,
     upsert_session_cache_entry, AppState, OverlayState, SessionDetailCache,
 };
-use crate::macos::{ActiveTerminalHint, MacOsDriver, NOTEFORK_BUNDLE_ID};
+use crate::macos::{ActiveTerminalHint, MacOsDriver, WindowFocusHint, NOTEFORK_BUNDLE_ID};
 use crate::models::{FrontmostApp, HarnessKind, OverlayContext, SessionSummary};
 use crate::store::Store;
 use crate::watcher::{SessionIndexer, SessionWatcher, WatchRoots, WatcherEvent};
@@ -74,11 +74,102 @@ fn default_db_path(home: &PathBuf) -> PathBuf {
         .join("state.db")
 }
 
+#[derive(Debug, Clone)]
+struct SummonMatch {
+    session: SessionSummary,
+    is_exact: bool,
+}
+
+fn normalize_title_for_match(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_space = true;
+    for ch in input.chars() {
+        let mapped = match ch {
+            '（' => '(',
+            '）' => ')',
+            '：' => ':',
+            '—' | '–' => '-',
+            c if c.is_whitespace() => ' ',
+            c => c,
+        };
+        if mapped == ' ' {
+            if !prev_space && !out.ends_with('(') {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            // Normalize spacing around parens so `Discussion（copied）` and `Discussion (copied)` match equally.
+            if (mapped == '(' || mapped == ')') && out.ends_with(' ') {
+                out.pop();
+            }
+            for lc in mapped.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn match_session_by_window_hint(
+    summaries: &[SessionSummary],
+    harness: HarnessKind,
+    hint: &WindowFocusHint,
+) -> Option<SessionSummary> {
+    let mut candidate_texts: Vec<(bool, String)> = Vec::new();
+    if let Some(ref title) = hint.window_title {
+        let norm = normalize_title_for_match(title);
+        if norm.chars().count() >= 3 {
+            candidate_texts.push((true, norm));
+        }
+    }
+    for text in &hint.visible_texts {
+        let norm = normalize_title_for_match(text);
+        if norm.chars().count() >= 4 {
+            candidate_texts.push((false, norm));
+        }
+    }
+    if candidate_texts.is_empty() {
+        return None;
+    }
+
+    // Score each session of `harness`:
+    //   1. Exact normalized match against window_title or visible text
+    //   2. Longest session title contained in window_title / visible text (so "(copied)" beats base title!)
+    let mut best: Option<((u8, usize), &SessionSummary)> = None;
+    for summary in summaries.iter().filter(|s| s.harness == harness) {
+        let norm_title = normalize_title_for_match(&summary.title);
+        let title_chars = norm_title.chars().count();
+        if title_chars < 4 {
+            continue;
+        }
+        for (is_win_title, text) in &candidate_texts {
+            let tier = if *text == norm_title {
+                if *is_win_title { 4 } else { 3 }
+            } else if text.contains(&norm_title) {
+                if *is_win_title { 2 } else { 1 }
+            } else {
+                0
+            };
+            if tier == 0 {
+                continue;
+            }
+            let score = (tier, title_chars);
+            if best.is_none_or(|(best_score, _)| score > best_score) {
+                best = Some((score, summary));
+            }
+        }
+    }
+    best.map(|(_, s)| s.clone())
+}
+
 fn match_summoned_session(
     effective_app: Option<&FrontmostApp>,
     summaries: &[SessionSummary],
     terminal_hint: Option<&ActiveTerminalHint>,
-) -> Option<SessionSummary> {
+    window_hint: Option<&WindowFocusHint>,
+    cursor_active_id: Option<&str>,
+) -> Option<SummonMatch> {
     let app = effective_app?;
     if summaries.is_empty() {
         return None;
@@ -87,29 +178,69 @@ fn match_summoned_session(
     let bid = app.bundle_id.to_ascii_lowercase();
     let name = app.name.to_ascii_lowercase();
     if bid.contains("antigravity") || name.contains("antigravity") {
+        if let Some(wh) = window_hint {
+            if let Some(exact) = match_session_by_window_hint(summaries, HarnessKind::Antigravity, wh)
+            {
+                return Some(SummonMatch {
+                    session: exact,
+                    is_exact: true,
+                });
+            }
+        }
         return summaries
             .iter()
             .find(|s| s.harness == HarnessKind::Antigravity)
-            .cloned();
+            .cloned()
+            .map(|session| SummonMatch {
+                session,
+                is_exact: false,
+            });
     }
     if bid == crate::macos::CURSOR_BUNDLE_ID
         || bid.contains("cursor")
         || name.contains("cursor")
         || name.contains("grok build")
     {
+        if let Some(cid) = cursor_active_id {
+            if let Some(exact) = summaries
+                .iter()
+                .find(|s| s.harness == HarnessKind::Cursor && s.id == cid)
+            {
+                return Some(SummonMatch {
+                    session: exact.clone(),
+                    is_exact: true,
+                });
+            }
+        }
+        if let Some(wh) = window_hint {
+            if let Some(exact) = match_session_by_window_hint(summaries, HarnessKind::Cursor, wh) {
+                return Some(SummonMatch {
+                    session: exact,
+                    is_exact: true,
+                });
+            }
+        }
         return summaries
             .iter()
             .find(|s| s.harness == HarnessKind::Cursor)
-            .cloned();
+            .cloned()
+            .map(|session| SummonMatch {
+                session,
+                is_exact: false,
+            });
     }
     if bid.contains("ghostty") || name.contains("ghostty") {
         if let Some(hint) = terminal_hint {
             // 1. Exact session UUID from `codex resume <uuid>`, `claude --resume <id>`, or writer lock
             if let Some(sid) = hint.session_id.as_deref() {
-                if let Some(exact) = summaries.iter().find(|s| {
-                    s.id == sid && hint.harness.is_none_or(|h| s.harness == h)
-                }) {
-                    return Some(exact.clone());
+                if let Some(exact) = summaries
+                    .iter()
+                    .find(|s| s.id == sid && hint.harness.is_none_or(|h| s.harness == h))
+                {
+                    return Some(SummonMatch {
+                        session: exact.clone(),
+                        is_exact: true,
+                    });
                 }
             }
             // 2. Exact harness + cwd match
@@ -118,20 +249,48 @@ fn match_summoned_session(
                     .iter()
                     .find(|s| s.harness == h && s.cwd == cwd)
                 {
-                    return Some(by_cwd.clone());
+                    return Some(SummonMatch {
+                        session: by_cwd.clone(),
+                        is_exact: true,
+                    });
                 }
             }
             // 3. Newest session for the detected harness (Codex vs Claude)
             if let Some(h) = hint.harness {
                 if let Some(by_harness) = summaries.iter().find(|s| s.harness == h) {
-                    return Some(by_harness.clone());
+                    return Some(SummonMatch {
+                        session: by_harness.clone(),
+                        is_exact: true,
+                    });
+                }
+            }
+        }
+        if let Some(wh) = window_hint {
+            if let Some(ref wt) = wh.window_title {
+                let wt_lc = wt.to_ascii_lowercase();
+                if let Some(by_title) = summaries.iter().find(|s| {
+                    matches!(s.harness, HarnessKind::Claude | HarnessKind::Codex)
+                        && !s.cwd.is_empty()
+                        && std::path::Path::new(&s.cwd)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                            .is_some_and(|base| base.len() >= 3 && wt_lc.contains(&base))
+                }) {
+                    return Some(SummonMatch {
+                        session: by_title.clone(),
+                        is_exact: true,
+                    });
                 }
             }
         }
         return summaries
             .iter()
             .find(|s| matches!(s.harness, HarnessKind::Claude | HarnessKind::Codex))
-            .cloned();
+            .cloned()
+            .map(|session| SummonMatch {
+                session,
+                is_exact: false,
+            });
     }
 
     None
@@ -142,7 +301,7 @@ fn match_summoned_session_id(
     effective_app: Option<&FrontmostApp>,
     summaries: &[SessionSummary],
 ) -> Option<String> {
-    match_summoned_session(effective_app, summaries, None).map(|s| s.id)
+    match_summoned_session(effective_app, summaries, None, None, None).map(|m| m.session.id)
 }
 
 fn resolve_summon_state(
@@ -150,17 +309,31 @@ fn resolve_summon_state(
     frontmost: Option<FrontmostApp>,
     cached_summaries: &[SessionSummary],
     terminal_hint: Option<&ActiveTerminalHint>,
-) -> (Option<FrontmostApp>, Option<String>, Option<SessionSummary>) {
+    window_hint: Option<&WindowFocusHint>,
+    cursor_active_id: Option<&str>,
+) -> (Option<FrontmostApp>, Option<String>, Option<SessionSummary>, bool) {
     if let Some(app_info) = frontmost.filter(|a| a.bundle_id != NOTEFORK_BUNDLE_ID) {
         overlay.summoned_app = Some(app_info);
     }
-    let matched = match_summoned_session(overlay.summoned_app.as_ref(), cached_summaries, terminal_hint);
-    overlay.summoned_session_id = matched.as_ref().map(|s| s.id.clone());
-    overlay.summoned_session = matched;
+    let matched = match_summoned_session(
+        overlay.summoned_app.as_ref(),
+        cached_summaries,
+        terminal_hint,
+        window_hint,
+        cursor_active_id,
+    );
+    let is_exact = matched.as_ref().is_some_and(|m| m.is_exact);
+    overlay.session_match_exact = is_exact;
+    overlay.summoned_session_id = matched
+        .as_ref()
+        .filter(|m| m.is_exact)
+        .map(|m| m.session.id.clone());
+    overlay.summoned_session = matched.map(|m| m.session);
     (
         overlay.summoned_app.clone(),
         overlay.summoned_session_id.clone(),
         overlay.summoned_session.clone(),
+        overlay.session_match_exact,
     )
 }
 
@@ -242,6 +415,19 @@ fn toggle_overlay(app: &AppHandle) {
         }
     });
 
+    let window_hint = effective_app
+        .as_ref()
+        .map(|app_info| state.driver.focused_window_hint(app_info.pid));
+
+    let cursor_active_id = if target_harness == Some(HarnessKind::Cursor) {
+        crate::adapters::cursor::detect_active_cursor_composer(
+            &state.watch_roots.cursor_user_dir,
+            window_hint.as_ref().and_then(|h| h.window_title.as_deref()),
+        )
+    } else {
+        None
+    };
+
     let mut fresh_candidates = {
         let mut path_cache = state
             .summary_by_path
@@ -249,12 +435,13 @@ fn toggle_overlay(app: &AppHandle) {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let search_id = terminal_hint
             .as_ref()
-            .and_then(|h| h.session_id.as_deref());
+            .and_then(|h| h.session_id.as_deref())
+            .or(cursor_active_id.as_deref());
         let mut page = SessionIndexer::scan_page(
             &state.watch_roots,
             target_harness,
             0,
-            20,
+            25,
             search_id,
             &mut path_cache,
         );
@@ -263,7 +450,7 @@ fn toggle_overlay(app: &AppHandle) {
                 &state.watch_roots,
                 target_harness,
                 0,
-                20,
+                25,
                 None,
                 &mut path_cache,
             );
@@ -291,7 +478,7 @@ fn toggle_overlay(app: &AppHandle) {
             .unwrap_or_default()
     };
 
-    let (summoned_app_out, summoned_session_id_out, summoned_session_out) = {
+    let (summoned_app_out, summoned_session_id_out, summoned_session_out, session_match_exact_out) = {
         let mut overlay = match state.overlay.lock() {
             Ok(guard) => guard,
             Err(_) => return,
@@ -301,6 +488,8 @@ fn toggle_overlay(app: &AppHandle) {
             frontmost,
             &cached_summaries,
             terminal_hint.as_ref(),
+            window_hint.as_ref(),
+            cursor_active_id.as_deref(),
         )
     };
 
@@ -312,6 +501,7 @@ fn toggle_overlay(app: &AppHandle) {
         summoned_app: summoned_app_out,
         summoned_session_id: summoned_session_id_out,
         summoned_session: summoned_session_out,
+        session_match_exact: session_match_exact_out,
         accessibility_trusted: state.driver.is_accessibility_trusted(),
     };
     let _ = app.emit("overlay-summoned", ctx);
@@ -373,6 +563,7 @@ pub fn run() {
             summoned_app: None,
             summoned_session_id: None,
             summoned_session: None,
+            session_match_exact: false,
             current_hotkey: Some(prefs.hotkey.clone()),
         })),
         sessions_cache: Arc::clone(&sessions_cache),
@@ -597,9 +788,15 @@ mod tests {
 
     #[test]
     fn resolve_summon_state_preserves_app_and_matches_its_harness() {
+        let mut agy_orig = summary("agy-orig", HarnessKind::Antigravity, "2026-12-22T03:00:00Z");
+        agy_orig.title = "AI Coding Tools Feature Discussion".to_string();
+        let mut agy_copy = summary("agy-copy", HarnessKind::Antigravity, "2026-12-22T01:00:00Z");
+        agy_copy.title = "AI Coding Tools Feature Discussion（copied）".to_string();
+
         let cached = vec![
             summary("ghostty-codex", HarnessKind::Codex, "2026-12-22T02:00:00Z"),
-            summary("agy-1", HarnessKind::Antigravity, "2026-12-22T01:00:00Z"),
+            agy_orig,
+            agy_copy,
         ];
 
         let mut overlay = OverlayState {
@@ -610,11 +807,12 @@ mod tests {
             }),
             summoned_session_id: None,
             summoned_session: None,
+            session_match_exact: false,
             current_hotkey: Some("Option+Space".to_string()),
         };
 
-        // Frontmost is NoteFork itself: keep preserved Antigravity app and match its session.
-        let (app_out, sid_out, sess_out) = resolve_summon_state(
+        // Without window hint: mtime fallback does NOT falsely lock summoned_session_id
+        let (app_out, sid_out, sess_out, exact_out) = resolve_summon_state(
             &mut overlay,
             Some(FrontmostApp {
                 bundle_id: NOTEFORK_BUNDLE_ID.to_string(),
@@ -623,13 +821,33 @@ mod tests {
             }),
             &cached,
             None,
+            None,
+            None,
         );
         assert_eq!(app_out.as_ref().map(|a| a.bundle_id.as_str()), Some(ANTIGRAVITY_BUNDLE_ID));
-        assert_eq!(sid_out.as_deref(), Some("agy-1"));
-        assert_eq!(sess_out.as_ref().map(|s| s.id.as_str()), Some("agy-1"));
+        assert_eq!(sid_out, None);
+        assert!(!exact_out);
+        assert_eq!(sess_out.as_ref().map(|s| s.id.as_str()), Some("agy-orig"));
+
+        // With window hint showing the copied chat title: longest match wins ("(copied)" beats base title!)
+        let copy_hint = WindowFocusHint {
+            window_title: Some("AI Coding Tools Feature Discussion (copied) - Antigravity".to_string()),
+            visible_texts: vec![],
+        };
+        let (_app_c, sid_c, sess_c, exact_c) = resolve_summon_state(
+            &mut overlay,
+            None,
+            &cached,
+            None,
+            Some(&copy_hint),
+            None,
+        );
+        assert!(exact_c);
+        assert_eq!(sid_c.as_deref(), Some("agy-copy"));
+        assert_eq!(sess_c.as_ref().map(|s| s.id.as_str()), Some("agy-copy"));
 
         // Switching frontmost to Ghostty updates both app and matched session.
-        let (app_out2, sid_out2, sess_out2) = resolve_summon_state(
+        let (app_out2, sid_out2, sess_out2, exact_out2) = resolve_summon_state(
             &mut overlay,
             Some(FrontmostApp {
                 bundle_id: GHOSTTY_BUNDLE_ID.to_string(),
@@ -637,9 +855,16 @@ mod tests {
                 name: "Ghostty".to_string(),
             }),
             &cached,
+            Some(&ActiveTerminalHint {
+                harness: Some(HarnessKind::Codex),
+                session_id: Some("ghostty-codex".to_string()),
+                cwd: None,
+            }),
+            None,
             None,
         );
         assert_eq!(app_out2.as_ref().map(|a| a.bundle_id.as_str()), Some(GHOSTTY_BUNDLE_ID));
+        assert!(exact_out2);
         assert_eq!(sid_out2.as_deref(), Some("ghostty-codex"));
         assert_eq!(sess_out2.as_ref().map(|s| s.id.as_str()), Some("ghostty-codex"));
     }
@@ -674,8 +899,10 @@ mod tests {
             session_id: Some("01a278eb-95d3-7ee2-af0a-805ac2ad95b1".to_string()),
             cwd: None,
         };
-        let matched = match_summoned_session(Some(&ghostty), &list, Some(&exact_hint)).unwrap();
-        assert_eq!(matched.id, "01a278eb-95d3-7ee2-af0a-805ac2ad95b1");
+        let matched =
+            match_summoned_session(Some(&ghostty), &list, Some(&exact_hint), None, None).unwrap();
+        assert!(matched.is_exact);
+        assert_eq!(matched.session.id, "01a278eb-95d3-7ee2-af0a-805ac2ad95b1");
 
         // Without UUID, Codex + cwd hint picks the matching Codex session by cwd!
         let cwd_hint = ActiveTerminalHint {
@@ -683,8 +910,31 @@ mod tests {
             session_id: None,
             cwd: Some("/workspace/sports".to_string()),
         };
-        let matched_cwd = match_summoned_session(Some(&ghostty), &list, Some(&cwd_hint)).unwrap();
-        assert_eq!(matched_cwd.id, "01a278eb-95d3-7ee2-af0a-805ac2ad95b1");
+        let matched_cwd =
+            match_summoned_session(Some(&ghostty), &list, Some(&cwd_hint), None, None).unwrap();
+        assert!(matched_cwd.is_exact);
+        assert_eq!(matched_cwd.session.id, "01a278eb-95d3-7ee2-af0a-805ac2ad95b1");
+
+        // Cursor active composer ID picks older open chat instead of newest Cursor chat!
+        let cursor_list = vec![
+            summary("cur-newest", HarnessKind::Cursor, "2026-12-22T06:00:00Z"),
+            summary("cur-active", HarnessKind::Cursor, "2026-12-22T04:00:00Z"),
+        ];
+        let cursor_app = FrontmostApp {
+            bundle_id: crate::macos::CURSOR_BUNDLE_ID.to_string(),
+            pid: 101,
+            name: "Grok Build".to_string(),
+        };
+        let matched_cur = match_summoned_session(
+            Some(&cursor_app),
+            &cursor_list,
+            None,
+            None,
+            Some("cur-active"),
+        )
+        .unwrap();
+        assert!(matched_cur.is_exact);
+        assert_eq!(matched_cur.session.id, "cur-active");
     }
 
     #[test]
