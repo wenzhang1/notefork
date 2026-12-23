@@ -1,0 +1,2646 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+use chrono::Utc;
+use tauri::{AppHandle, Manager, State};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
+use uuid::Uuid;
+
+use crate::adapters::{antigravity, claude, codex, truncate_chars};
+use crate::git;
+use crate::macos::{
+    self, DispatchRequest, PlatformDriver, ANTIGRAVITY_BUNDLE_ID, GHOSTTY_BUNDLE_ID,
+};
+use crate::models::{
+    Annotation, AssistantBlock, BranchEdge, BranchKind, BranchLaunchResult, BranchRequest,
+    DispatchResult, DispatchStatus, FrontmostApp, GitCommitInfo, HarnessKind, OverlayContext,
+    PendingLink, ReturnBranchResult, SessionDetail, SessionPage, SessionSummary, SessionWindow,
+    Turn, TurnOutlineItem, TurnStepsPayload, UserPreferences, WorktreeBase, WorktreeStatus,
+    WorktreeView,
+};
+use crate::store::Store;
+use crate::watcher::{SessionIndexer, WatchRoots};
+
+pub const DEFAULT_HANDOFF_CHAR_BUDGET: usize = 12_000;
+pub const RECENT_COMMITS_LIMIT: usize = 20;
+const DETAIL_CACHE_CAPACITY: usize = 12;
+const OUTLINE_PREVIEW_MAX_CHARS: usize = 160;
+
+#[derive(Debug, Clone)]
+pub struct CachedSessionEntry {
+    pub harness: HarnessKind,
+    pub file_len: u64,
+    pub mtime: Option<SystemTime>,
+    pub summary: SessionSummary,
+    pub turns: Vec<Turn>,
+    pub codex_indexed: Option<codex::CodexIndexedSession>,
+    pub loaded_steps: HashMap<String, TurnStepsPayload>,
+    pub last_used_seq: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct SessionDetailCache {
+    pub entries: HashMap<PathBuf, CachedSessionEntry>,
+    pub git_roots: HashMap<String, Option<String>>,
+    pub seq: u64,
+}
+
+impl SessionDetailCache {
+    pub fn load_or_refresh(
+        &mut self,
+        harness: HarnessKind,
+        path: &Path,
+    ) -> Result<&mut CachedSessionEntry, String> {
+        let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+        let file_len = meta.len();
+        let mtime = meta.modified().ok();
+        let key = path.to_path_buf();
+
+        let exact_hit = self
+            .entries
+            .get(&key)
+            .is_some_and(|e| e.harness == harness && e.file_len == file_len && e.mtime == mtime);
+
+        if exact_hit {
+            self.seq += 1;
+            let seq = self.seq;
+            let entry = self.entries.get_mut(&key).expect("checked exact_hit");
+            entry.last_used_seq = seq;
+            return Ok(entry);
+        }
+
+        // Fast incremental tail append for Codex rollouts when the file only grew.
+        if harness == HarnessKind::Codex {
+            let prev_indexed = self
+                .entries
+                .get(&key)
+                .filter(|e| e.harness == HarnessKind::Codex)
+                .and_then(|e| e.codex_indexed.as_ref())
+                .filter(|idx| file_len >= idx.parsed_offset)
+                .cloned();
+
+            let indexed = codex::parse_codex_indexed_incremental(path, prev_indexed.as_ref())
+                .map_err(|e| e.to_string())?;
+            let summary = indexed.summary.clone();
+            let turns = indexed.turns.clone();
+            let mut loaded_steps = self
+                .entries
+                .get(&key)
+                .map(|e| e.loaded_steps.clone())
+                .unwrap_or_default();
+            // Invalidate the last turn's cached lazy steps since new records may have appended to it.
+            if let Some(last_turn) = turns.last() {
+                loaded_steps.remove(&last_turn.id);
+            }
+            return Ok(self.insert_entry(
+                key,
+                CachedSessionEntry {
+                    harness,
+                    file_len,
+                    mtime,
+                    summary,
+                    turns,
+                    codex_indexed: Some(indexed),
+                    loaded_steps,
+                    last_used_seq: 0,
+                },
+            ));
+        }
+
+        let (summary, turns) = match harness {
+            HarnessKind::Claude => claude::parse_claude_session(path),
+            HarnessKind::Antigravity => antigravity::parse_antigravity_session(path),
+            HarnessKind::Codex => unreachable!(),
+        }
+        .map_err(|e| e.to_string())?;
+
+        Ok(self.insert_entry(
+            key,
+            CachedSessionEntry {
+                harness,
+                file_len,
+                mtime,
+                summary,
+                turns,
+                codex_indexed: None,
+                loaded_steps: HashMap::new(),
+                last_used_seq: 0,
+            },
+        ))
+    }
+
+    fn insert_entry(
+        &mut self,
+        key: PathBuf,
+        mut entry: CachedSessionEntry,
+    ) -> &mut CachedSessionEntry {
+        if !self.entries.contains_key(&key) && self.entries.len() >= DETAIL_CACHE_CAPACITY {
+            if let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_used_seq)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&evict_key);
+            }
+        }
+        self.seq += 1;
+        entry.last_used_seq = self.seq;
+        self.entries.insert(key.clone(), entry);
+        self.entries.get_mut(&key).expect("just inserted")
+    }
+
+    pub fn cached_git_root(&mut self, cwd: &str) -> Option<String> {
+        if cwd.is_empty() {
+            return None;
+        }
+        if let Some(cached) = self.git_roots.get(cwd) {
+            return cached.clone();
+        }
+        let detected = git::detect_repo_root(Path::new(cwd))
+            .map(|p| p.to_string_lossy().into_owned());
+        self.git_roots.insert(cwd.to_string(), detected.clone());
+        detected
+    }
+}
+
+pub(crate) fn strip_turn_steps_for_window(turn: &Turn) -> Turn {
+    let thinking_count = turn
+        .thinking_count
+        .max(usize::from(turn.thinking.is_some()));
+    let tool_call_count = turn.tool_call_count.max(turn.tool_calls.len());
+    let has_steps = thinking_count > 0 || tool_call_count > 0;
+    if !has_steps {
+        return turn.clone();
+    }
+
+    let text_blocks: Vec<AssistantBlock> = turn
+        .assistant_blocks
+        .iter()
+        .filter(|b| matches!(b, AssistantBlock::Text { .. }))
+        .cloned()
+        .collect();
+
+    Turn {
+        assistant_blocks: text_blocks,
+        thinking: None,
+        tool_calls: Vec::new(),
+        thinking_count,
+        tool_call_count,
+        steps_lazy: true,
+        ..turn.clone()
+    }
+}
+
+pub(crate) fn build_session_window(
+    cache: &mut SessionDetailCache,
+    store: &Store,
+    harness: HarnessKind,
+    path: &Path,
+    end_exclusive: Option<usize>,
+    limit: usize,
+    focus_turn_index: Option<usize>,
+) -> Result<SessionWindow, String> {
+    let (mut summary, total_turns, window_start, window_end, outline, turns) = {
+        let entry = cache.load_or_refresh(harness, path)?;
+        let total = entry.turns.len();
+        let eff_limit = limit.clamp(1, 200);
+
+        let (window_start, window_end) = if total == 0 {
+            (0, 0)
+        } else if let Some(focus_1based) = focus_turn_index {
+            let pos = entry
+                .turns
+                .iter()
+                .position(|t| t.index == focus_1based)
+                .unwrap_or_else(|| total.saturating_sub(1));
+            let half = eff_limit / 2;
+            let end = (pos + eff_limit - half).min(total);
+            let start = end.saturating_sub(eff_limit);
+            (start, end)
+        } else if let Some(end_req) = end_exclusive {
+            let end = end_req.min(total);
+            let start = end.saturating_sub(eff_limit);
+            (start, end)
+        } else {
+            let end = total;
+            let start = end.saturating_sub(eff_limit);
+            (start, end)
+        };
+
+        let outline: Vec<TurnOutlineItem> = entry
+            .turns
+            .iter()
+            .map(|t| TurnOutlineItem {
+                id: t.id.clone(),
+                index: t.index,
+                user_text: truncate_chars(&t.user_text, OUTLINE_PREVIEW_MAX_CHARS),
+                headings: t.headings.clone(),
+                timestamp: t.timestamp.clone(),
+                last_context_tokens: t.last_context_tokens,
+                last_cache_read_tokens: t.last_cache_read_tokens,
+                total_output_tokens: t.total_output_tokens,
+                is_before_compaction: t.is_before_compaction,
+                is_truncated: t.is_truncated,
+                native_anchor_id: t.native_anchor_id.clone(),
+                thinking_count: t.thinking_count.max(usize::from(t.thinking.is_some())),
+                tool_call_count: t.tool_call_count.max(t.tool_calls.len()),
+            })
+            .collect();
+
+        let turns: Vec<Turn> = entry.turns[window_start..window_end]
+            .iter()
+            .map(strip_turn_steps_for_window)
+            .collect();
+
+        (
+            entry.summary.clone(),
+            total,
+            window_start,
+            window_end,
+            outline,
+            turns,
+        )
+    };
+
+    enrich_summaries(store, std::slice::from_mut(&mut summary));
+    let git_repo_root = cache.cached_git_root(&summary.cwd);
+
+    Ok(SessionWindow {
+        summary,
+        total_turns,
+        window_start,
+        window_end,
+        has_earlier: window_start > 0,
+        has_later: window_end < total_turns,
+        outline,
+        turns,
+        is_git_repo: git_repo_root.is_some(),
+        git_repo_root,
+    })
+}
+
+pub(crate) fn load_turn_steps_cached(
+    cache: &mut SessionDetailCache,
+    harness: HarnessKind,
+    path: &Path,
+    turn_id: &str,
+) -> Result<TurnStepsPayload, String> {
+    let entry = cache.load_or_refresh(harness, path)?;
+    if let Some(cached) = entry.loaded_steps.get(turn_id) {
+        return Ok(cached.clone());
+    }
+
+    let Some(turn_pos) = entry.turns.iter().position(|t| t.id == turn_id) else {
+        return Ok(TurnStepsPayload {
+            turn_id: turn_id.to_string(),
+            thinkings: Vec::new(),
+            tool_calls: Vec::new(),
+        });
+    };
+
+    let payload = if let Some(indexed) = entry.codex_indexed.as_ref().filter(|i| i.steps_lazy) {
+        let (byte_start, byte_end) = indexed
+            .turn_byte_ranges
+            .get(turn_pos)
+            .copied()
+            .unwrap_or((0, 0));
+        codex::parse_codex_turn_steps(path, turn_id, byte_start, byte_end)
+            .map_err(|e| e.to_string())?
+    } else {
+        let turn = &entry.turns[turn_pos];
+        let mut thinkings: Vec<String> = turn
+            .assistant_blocks
+            .iter()
+            .filter_map(|b| match b {
+                AssistantBlock::Thinking { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        if thinkings.is_empty() {
+            if let Some(t) = turn.thinking.as_ref().filter(|s| !s.is_empty()) {
+                thinkings.push(t.clone());
+            }
+        }
+        TurnStepsPayload {
+            turn_id: turn_id.to_string(),
+            thinkings,
+            tool_calls: turn.tool_calls.clone(),
+        }
+    };
+
+    entry.loaded_steps.insert(turn_id.to_string(), payload.clone());
+    Ok(payload)
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct OverlayState {
+    pub summoned_app: Option<FrontmostApp>,
+    pub summoned_session_id: Option<String>,
+    pub summoned_session: Option<SessionSummary>,
+    pub current_hotkey: Option<String>,
+}
+
+pub struct AppState {
+    pub store: Arc<Store>,
+    pub watch_roots: WatchRoots,
+    pub worktrees_root: PathBuf,
+    pub driver: Arc<dyn PlatformDriver>,
+    pub overlay: Arc<Mutex<OverlayState>>,
+    pub sessions_cache: Arc<Mutex<Vec<SessionSummary>>>,
+    pub summary_by_path: Arc<Mutex<HashMap<PathBuf, (SystemTime, SessionSummary)>>>,
+    pub detail_cache: Arc<Mutex<SessionDetailCache>>,
+    pub initial_scan_done: Arc<Mutex<bool>>,
+}
+
+pub(crate) fn sort_summaries(summaries: &mut [SessionSummary]) {
+    summaries.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
+pub(crate) fn upsert_session_cache_entry(
+    cache: &Mutex<Vec<SessionSummary>>,
+    summary: SessionSummary,
+) {
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(existing) = guard
+            .iter_mut()
+            .find(|s| s.id == summary.id && s.harness == summary.harness)
+        {
+            *existing = summary;
+        } else {
+            guard.push(summary);
+        }
+        sort_summaries(&mut guard);
+    }
+}
+
+pub(crate) fn merge_sessions_cache(
+    cache: &Mutex<Vec<SessionSummary>>,
+    scanned: Vec<SessionSummary>,
+) {
+    if let Ok(mut guard) = cache.lock() {
+        for incoming in scanned {
+            match guard
+                .iter_mut()
+                .find(|s| s.id == incoming.id && s.harness == incoming.harness)
+            {
+                Some(existing) if existing.updated_at >= incoming.updated_at => {}
+                Some(existing) => *existing = incoming,
+                None => guard.push(incoming),
+            }
+        }
+        sort_summaries(&mut guard);
+    }
+}
+
+pub(crate) fn parse_session_summary(harness: HarnessKind, path: &Path) -> Option<SessionSummary> {
+    crate::adapters::parse_summary_fast(harness, path).ok()
+}
+
+pub(crate) fn hide_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+    }
+}
+
+pub(crate) fn normalize_shortcut(hotkey: &str) -> Result<Shortcut, String> {
+    let trimmed = hotkey.trim();
+    if trimmed.is_empty() {
+        return Err("Hotkey cannot be empty.".to_string());
+    }
+    let mut parts = Vec::new();
+    for raw in trimmed.split('+') {
+        let token = raw.trim();
+        if token.is_empty() {
+            return Err(format!("Invalid hotkey format: {hotkey}"));
+        }
+        let mapped = match token.to_ascii_lowercase().as_str() {
+            "option" | "opt" | "alt" | "⌥" => "Alt",
+            "command" | "cmd" | "super" | "meta" | "⌘" => "Super",
+            "control" | "ctrl" | "⌃" => "Control",
+            "shift" | "⇧" => "Shift",
+            "spacebar" | "space" => "Space",
+            _ => token,
+        };
+        parts.push(mapped);
+    }
+    let normalized = parts.join("+");
+    Shortcut::from_str(&normalized)
+        .map_err(|err| format!("Invalid hotkey '{hotkey}' (normalized '{normalized}'): {err}"))
+}
+
+fn enrich_summaries(store: &Store, summaries: &mut [SessionSummary]) {
+    enrich_summaries_with_roots(store, summaries, None, None);
+}
+
+pub(crate) fn enrich_summaries_with_roots(
+    store: &Store,
+    summaries: &mut [SessionSummary],
+    codex_sessions_root: Option<&Path>,
+    antigravity_brain_root: Option<&Path>,
+) {
+    let codex_titles = if summaries.iter().any(|s| s.harness == HarnessKind::Codex) {
+        codex_sessions_root
+            .map(codex::load_codex_metadata_titles)
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
+    let agy_meta = if summaries
+        .iter()
+        .any(|s| s.harness == HarnessKind::Antigravity)
+    {
+        antigravity_brain_root
+            .map(antigravity::load_antigravity_metadata)
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
+    let edge_map: HashMap<String, BranchEdge> = store
+        .list_branch_edges()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|edge| (edge.child_session_id.clone(), edge))
+        .collect();
+
+    let worktree_map: HashMap<String, String> = store
+        .list_worktrees()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|wt| wt.session_id.map(|sid| (sid, wt.path)))
+        .collect();
+
+    for summary in summaries {
+        if summary.harness == HarnessKind::Codex {
+            if let Some(meta_title) = codex_titles.get(&summary.id) {
+                if !meta_title.is_empty() {
+                    summary.title = meta_title.clone();
+                }
+            }
+        } else if summary.harness == HarnessKind::Antigravity {
+            if let Some(meta) = agy_meta.get(&summary.id) {
+                if let Some(ref title) = meta.title {
+                    if !title.is_empty() {
+                        summary.title = title.clone();
+                    }
+                }
+                if summary.cwd.is_empty() {
+                    if let Some(ref cwd) = meta.cwd {
+                        summary.cwd = cwd.clone();
+                    }
+                }
+            }
+        }
+        if let Some(edge) = edge_map.get(&summary.id) {
+            summary.branch_parent_id = Some(edge.parent_session_id.clone());
+            summary.branch_label = Some(edge.label.clone());
+            if edge.worktree_path.is_some() {
+                summary.worktree_path = edge.worktree_path.clone();
+            }
+        }
+        if summary.worktree_path.is_none() {
+            if let Some(wt_path) = worktree_map.get(&summary.id) {
+                summary.worktree_path = Some(wt_path.clone());
+            }
+        }
+    }
+}
+
+pub(crate) fn execute_dispatch_feedback(
+    store: &Store,
+    driver: &dyn PlatformDriver,
+    req: DispatchRequest,
+    annotation_ids: &[String],
+    on_before_switch: impl FnOnce(),
+) -> Result<DispatchResult, String> {
+    let mut result = macos::dispatch_feedback_with_hook(driver, req, on_before_switch);
+    if result.status == DispatchStatus::Sent {
+        let batch_id = Uuid::new_v4().to_string();
+        let sent_at = Utc::now().to_rfc3339();
+        store
+            .mark_annotations_sent(annotation_ids, &batch_id, &sent_at)
+            .map_err(|e| e.to_string())?;
+        result.batch_id = Some(batch_id);
+    }
+    Ok(result)
+}
+
+pub(crate) fn execute_branch_session(
+    store: &Store,
+    watch_roots: &WatchRoots,
+    worktrees_root: &Path,
+    driver: &dyn PlatformDriver,
+    req: BranchRequest,
+    on_before_switch: impl FnOnce(),
+) -> Result<BranchLaunchResult, String> {
+    let label = {
+        let trimmed = req.label.trim();
+        if trimmed.is_empty() {
+            format!("Branch from #{}", req.target_turn_index)
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let opening_prompt = req
+        .opening_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let now = Utc::now().to_rfc3339();
+
+    if req.harness == HarnessKind::Antigravity {
+        if req.isolate_worktree {
+            return Err("Worktree isolation is not supported for Antigravity in V1.".to_string());
+        }
+
+        if req.is_latest_turn {
+            let auto_enter = store
+                .get_preferences()
+                .map(|p| p.auto_enter)
+                .unwrap_or(false);
+            let copied_fork = driver.set_clipboard("/fork").is_ok();
+            on_before_switch();
+            let _ = driver.activate_app(ANTIGRAVITY_BUNDLE_ID);
+
+            let trusted = driver.is_accessibility_trusted();
+            let mut opening_prompt_copied = false;
+            let mut opening_prompt_clipboard_failed = false;
+            let pasted = if trusted && copied_fork {
+                driver.send_paste(auto_enter).is_ok()
+            } else {
+                false
+            };
+
+            if let Some(prompt) = opening_prompt {
+                if pasted {
+                    #[cfg(not(test))]
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                    if driver.set_clipboard(prompt).is_ok() {
+                        opening_prompt_copied = true;
+                    } else {
+                        opening_prompt_clipboard_failed = true;
+                    }
+                }
+            }
+
+            let message = if !trusted {
+                if copied_fork {
+                    "Accessibility permission is missing. /fork was copied to clipboard — switch to Antigravity and press Cmd+V."
+                        .to_string()
+                } else {
+                    "Accessibility permission is missing and failed to copy /fork to clipboard — switch to Antigravity and type /fork manually."
+                        .to_string()
+                }
+            } else if pasted && opening_prompt_copied {
+                "Pasted /fork into Antigravity. Opening prompt copied — press Cmd+V once the forked chat opens."
+                    .to_string()
+            } else if pasted && opening_prompt_clipboard_failed {
+                "Pasted /fork into Antigravity, but failed to copy the opening prompt to clipboard."
+                    .to_string()
+            } else if pasted {
+                "Pasted /fork into Antigravity.".to_string()
+            } else if copied_fork {
+                "Copied /fork to clipboard and switched to Antigravity.".to_string()
+            } else {
+                "Switched to Antigravity, but failed to copy /fork to clipboard — type /fork manually."
+                    .to_string()
+            };
+
+            return Ok(BranchLaunchResult {
+                new_session_id: None,
+                branch_edge: None,
+                pending_link: None,
+                worktree: None,
+                handoff_markdown: None,
+                handoff_exceeds_budget: false,
+                opening_prompt_copied,
+                message,
+            });
+        }
+
+        let (_summary, turns) =
+            antigravity::parse_antigravity_session(Path::new(&req.source_file_path))
+                .map_err(|e| e.to_string())?;
+        let selected_ids: Vec<String> = if req.selected_turn_ids.is_empty() {
+            turns
+                .iter()
+                .filter(|t| t.index <= req.target_turn_index)
+                .map(|t| t.id.clone())
+                .collect()
+        } else {
+            req.selected_turn_ids.clone()
+        };
+
+        let handoff = antigravity::build_antigravity_handoff(
+            &turns,
+            &selected_ids,
+            DEFAULT_HANDOFF_CHAR_BUDGET,
+        );
+        let payload = match opening_prompt {
+            Some(prompt) if handoff.markdown.is_empty() => {
+                format!("## Opening Prompt\n{prompt}")
+            }
+            Some(prompt) => format!("{}\n\n## Opening Prompt\n{prompt}", handoff.markdown),
+            None => handoff.markdown.clone(),
+        };
+        if payload.trim().is_empty() {
+            return Err("No turns or opening prompt selected for Antigravity handoff.".to_string());
+        }
+
+        let pending_link = PendingLink {
+            id: Uuid::new_v4().to_string(),
+            parent_session_id: req.source_session_id,
+            parent_turn_index: req.target_turn_index,
+            label,
+            notes: req.notes,
+            created_at: now,
+        };
+        store
+            .insert_pending_link(&pending_link)
+            .map_err(|e| e.to_string())?;
+
+        let copied = driver.set_clipboard(&payload).is_ok();
+        let opening_prompt_copied = opening_prompt.is_some() && copied;
+        on_before_switch();
+        let _ = driver.activate_app(ANTIGRAVITY_BUNDLE_ID);
+
+        let trusted = driver.is_accessibility_trusted();
+        let pasted = if trusted && copied {
+            driver.send_cmd_n().is_ok() && driver.send_paste(false).is_ok()
+        } else {
+            false
+        };
+
+        let message = if !trusted {
+            if copied {
+                "Accessibility permission is missing. Context handoff copied to clipboard — press Cmd+N and Cmd+V in Antigravity."
+                    .to_string()
+            } else {
+                "Accessibility permission is missing and failed to copy context handoff to clipboard."
+                    .to_string()
+            }
+        } else if pasted {
+            "Opened a new Antigravity chat and pasted context handoff. Link it from the pending banner once detected."
+                .to_string()
+        } else if copied {
+            "Context handoff copied to clipboard and switched to Antigravity.".to_string()
+        } else {
+            "Switched to Antigravity, but failed to copy context handoff to clipboard.".to_string()
+        };
+
+        return Ok(BranchLaunchResult {
+            new_session_id: None,
+            branch_edge: None,
+            pending_link: Some(pending_link),
+            worktree: None,
+            handoff_markdown: Some(payload),
+            handoff_exceeds_budget: handoff.exceeds_budget,
+            opening_prompt_copied,
+            message,
+        });
+    }
+
+    // Claude Code / Codex native JSONL fork path.
+    let mut created_worktree = None;
+    let mut repo_root_for_cleanup = None;
+    if req.isolate_worktree {
+        let repo_root = git::detect_repo_root(Path::new(&req.source_cwd)).ok_or_else(|| {
+            "Cannot isolate worktree: source directory is not a Git repository.".to_string()
+        })?;
+        let base = req
+            .worktree_base
+            .unwrap_or(WorktreeBase::CurrentWorkingTree);
+        let wt = git::create_isolated_worktree(&repo_root, worktrees_root, &label, base)
+            .map_err(|e| e.to_string())?;
+        repo_root_for_cleanup = Some(repo_root);
+        created_worktree = Some(wt);
+    }
+
+    let new_cwd = created_worktree.as_ref().map(|wt| wt.path.as_str());
+    let fork_res = match req.harness {
+        HarnessKind::Claude => claude::fork_claude_session(
+            Path::new(&req.source_file_path),
+            &watch_roots.claude_projects,
+            &req.target_anchor_id,
+            &req.excluded_turn_ids,
+            new_cwd,
+        ),
+        HarnessKind::Codex => codex::fork_codex_session(
+            Path::new(&req.source_file_path),
+            &watch_roots.codex_sessions,
+            &req.target_anchor_id,
+            &req.excluded_turn_ids,
+            new_cwd,
+        ),
+        HarnessKind::Antigravity => unreachable!(),
+    };
+
+    let forked = match fork_res {
+        Ok(res) => res,
+        Err(err) => {
+            if let (Some(repo_root), Some(wt)) = (repo_root_for_cleanup, created_worktree) {
+                let _ = git::remove_worktree(&repo_root, Path::new(&wt.path), true);
+            }
+            return Err(err.to_string());
+        }
+    };
+
+    if let Some(ref mut wt) = created_worktree {
+        wt.session_id = Some(forked.new_session_id.clone());
+        store.upsert_worktree(wt).map_err(|e| e.to_string())?;
+    }
+
+    let edge = BranchEdge {
+        child_session_id: forked.new_session_id.clone(),
+        parent_session_id: req.source_session_id,
+        parent_turn_id: req.target_turn_id,
+        parent_turn_index: req.target_turn_index,
+        harness: req.harness,
+        branch_kind: BranchKind::NativeFork,
+        label,
+        notes: req.notes,
+        worktree_path: created_worktree.as_ref().map(|w| w.path.clone()),
+        git_base_ref: created_worktree.as_ref().map(|w| w.base_ref.clone()),
+        created_at: now,
+    };
+    store.insert_branch_edge(&edge).map_err(|e| e.to_string())?;
+
+    let resume_cmd = macos::build_shell_resume_command(req.harness, &forked.new_session_id)
+        .map_err(|e| e.to_string())?;
+
+    // Always copy opening prompt to clipboard instead of injecting keystrokes into a booting TUI.
+    // Degrade clipboard failures gracefully so a forked session/worktree is never left stranded.
+    let (opening_prompt_copied, clipboard_failed) = if let Some(prompt) = opening_prompt {
+        match driver.set_clipboard(prompt) {
+            Ok(()) => (true, false),
+            Err(_) => (false, true),
+        }
+    } else {
+        (false, false)
+    };
+
+    on_before_switch();
+    driver
+        .spawn_ghostty(&forked.target_cwd, &resume_cmd)
+        .map_err(|e| e.to_string())?;
+
+    let message = if opening_prompt_copied {
+        "Branch launched in Ghostty. Opening prompt copied — press Cmd+V once the session loads."
+            .to_string()
+    } else if clipboard_failed {
+        "Branch launched in Ghostty, but failed to copy the opening prompt to clipboard."
+            .to_string()
+    } else {
+        "Branch launched in Ghostty.".to_string()
+    };
+
+    Ok(BranchLaunchResult {
+        new_session_id: Some(forked.new_session_id),
+        branch_edge: Some(edge),
+        pending_link: None,
+        worktree: created_worktree,
+        handoff_markdown: None,
+        handoff_exceeds_budget: false,
+        opening_prompt_copied,
+        message,
+    })
+}
+
+pub(crate) fn execute_return_to_branch(
+    driver: &dyn PlatformDriver,
+    harness: HarnessKind,
+    session_id: String,
+    cwd: String,
+    title: String,
+    on_before_switch: impl FnOnce(),
+) -> Result<ReturnBranchResult, String> {
+    if harness == HarnessKind::Antigravity {
+        let identifier = if title.trim().is_empty() {
+            session_id.clone()
+        } else {
+            format!("{} ({session_id})", title.trim())
+        };
+        let copied = driver.set_clipboard(&identifier).is_ok();
+        on_before_switch();
+        driver
+            .activate_app(ANTIGRAVITY_BUNDLE_ID)
+            .map_err(|e| e.to_string())?;
+        let (copied_identifier, message) = if copied {
+            (
+                Some(identifier),
+                "Switched to Antigravity and copied conversation identifier to clipboard."
+                    .to_string(),
+            )
+        } else {
+            (
+                None,
+                "Switched to Antigravity, but failed to copy conversation identifier to clipboard."
+                    .to_string(),
+            )
+        };
+        return Ok(ReturnBranchResult {
+            already_running: false,
+            activated_app: "Antigravity".to_string(),
+            copied_identifier,
+            message,
+        });
+    }
+
+    let cmdlines = driver.list_running_cmdlines().map_err(|e| e.to_string())?;
+    if macos::is_session_running(&cmdlines, harness, &session_id) {
+        on_before_switch();
+        driver
+            .activate_app(GHOSTTY_BUNDLE_ID)
+            .map_err(|e| e.to_string())?;
+        return Ok(ReturnBranchResult {
+            already_running: true,
+            activated_app: "Ghostty".to_string(),
+            copied_identifier: None,
+            message:
+                "This branch session is already running in Ghostty — switched to Ghostty to avoid duplicate writers."
+                    .to_string(),
+        });
+    }
+
+    let resume_cmd =
+        macos::build_shell_resume_command(harness, &session_id).map_err(|e| e.to_string())?;
+    on_before_switch();
+    driver
+        .spawn_ghostty(&cwd, &resume_cmd)
+        .map_err(|e| e.to_string())?;
+
+    Ok(ReturnBranchResult {
+        already_running: false,
+        activated_app: "Ghostty".to_string(),
+        copied_identifier: None,
+        message: "Launched branch session in Ghostty.".to_string(),
+    })
+}
+
+pub(crate) fn ensure_initial_scan(
+    watch_roots: &WatchRoots,
+    sessions_cache: &Mutex<Vec<SessionSummary>>,
+    initial_scan_done: &Mutex<bool>,
+) {
+    let mut done = initial_scan_done
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !*done {
+        let scanned = SessionIndexer::scan_all(watch_roots);
+        merge_sessions_cache(sessions_cache, scanned);
+        *done = true;
+    }
+}
+
+pub(crate) fn list_sessions_from_cache(
+    store: &Store,
+    watch_roots: &WatchRoots,
+    sessions_cache: &Mutex<Vec<SessionSummary>>,
+    initial_scan_done: &Mutex<bool>,
+) -> Vec<SessionSummary> {
+    ensure_initial_scan(watch_roots, sessions_cache, initial_scan_done);
+    let mut summaries = sessions_cache
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+    enrich_summaries_with_roots(
+        store,
+        &mut summaries,
+        Some(&watch_roots.codex_sessions),
+        Some(&watch_roots.antigravity_brain),
+    );
+    summaries
+}
+
+pub(crate) fn execute_remove_worktree(
+    store: &Store,
+    repo_root: &Path,
+    wt_path: &str,
+    force: bool,
+) -> Result<(), String> {
+    git::remove_worktree(repo_root, Path::new(wt_path), force).map_err(|e| e.to_string())?;
+    store.delete_worktree(wt_path).map_err(|e| e.to_string())?;
+    store
+        .clear_branch_worktree_path(wt_path)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub async fn list_sessions(state: State<'_, AppState>) -> Result<Vec<SessionSummary>, String> {
+    let store = Arc::clone(&state.store);
+    let watch_roots = state.watch_roots.clone();
+    let sessions_cache = Arc::clone(&state.sessions_cache);
+    let initial_scan_done = Arc::clone(&state.initial_scan_done);
+    tauri::async_runtime::spawn_blocking(move || {
+        list_sessions_from_cache(&store, &watch_roots, &sessions_cache, &initial_scan_done)
+    })
+    .await
+    .map_err(|e| format!("list_sessions task failed: {e}"))
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub async fn list_sessions_page(
+    harness: Option<HarnessKind>,
+    offset: usize,
+    limit: usize,
+    search: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<SessionPage, String> {
+    let store = Arc::clone(&state.store);
+    let watch_roots = state.watch_roots.clone();
+    let sessions_cache = Arc::clone(&state.sessions_cache);
+    let summary_by_path = Arc::clone(&state.summary_by_path);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut path_cache = summary_by_path
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut page = SessionIndexer::scan_page(
+            &watch_roots,
+            harness,
+            offset,
+            limit,
+            search.as_deref(),
+            &mut path_cache,
+        );
+        drop(path_cache);
+        enrich_summaries_with_roots(
+            &store,
+            &mut page.sessions,
+            Some(&watch_roots.codex_sessions),
+            Some(&watch_roots.antigravity_brain),
+        );
+        if !page.sessions.is_empty() {
+            merge_sessions_cache(&sessions_cache, page.sessions.clone());
+        }
+        page
+    })
+    .await
+    .map_err(|e| format!("list_sessions_page task failed: {e}"))
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub async fn get_session_detail(
+    harness: HarnessKind,
+    file_path: String,
+    state: State<'_, AppState>,
+) -> Result<SessionDetail, String> {
+    let store = Arc::clone(&state.store);
+    let detail_cache = Arc::clone(&state.detail_cache);
+    let watch_roots_codex = state.watch_roots.codex_sessions.clone();
+    let watch_roots_agy = state.watch_roots.antigravity_brain.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = Path::new(&file_path);
+        let mut cache = detail_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mut summary, turns) = {
+            let entry = cache.load_or_refresh(harness, path)?;
+            (entry.summary.clone(), entry.turns.clone())
+        };
+        enrich_summaries_with_roots(
+            &store,
+            std::slice::from_mut(&mut summary),
+            Some(&watch_roots_codex),
+            Some(&watch_roots_agy),
+        );
+        let git_repo_root = cache.cached_git_root(&summary.cwd);
+        drop(cache);
+
+        Ok(SessionDetail {
+            summary,
+            turns,
+            is_git_repo: git_repo_root.is_some(),
+            git_repo_root,
+        })
+    })
+    .await
+    .map_err(|e| format!("get_session_detail task failed: {e}"))?
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub async fn get_session_window(
+    harness: HarnessKind,
+    file_path: String,
+    end_exclusive: Option<usize>,
+    limit: usize,
+    focus_turn_index: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<SessionWindow, String> {
+    let store = Arc::clone(&state.store);
+    let detail_cache = Arc::clone(&state.detail_cache);
+    let watch_roots_codex = state.watch_roots.codex_sessions.clone();
+    let watch_roots_agy = state.watch_roots.antigravity_brain.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = Path::new(&file_path);
+        let mut cache = detail_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut win = build_session_window(
+            &mut cache,
+            &store,
+            harness,
+            path,
+            end_exclusive,
+            limit,
+            focus_turn_index,
+        )?;
+        enrich_summaries_with_roots(
+            &store,
+            std::slice::from_mut(&mut win.summary),
+            Some(&watch_roots_codex),
+            Some(&watch_roots_agy),
+        );
+        if win.git_repo_root.is_none() && !win.summary.cwd.is_empty() {
+            win.git_repo_root = cache.cached_git_root(&win.summary.cwd);
+            win.is_git_repo = win.git_repo_root.is_some();
+        }
+        Ok(win)
+    })
+    .await
+    .map_err(|e| format!("get_session_window task failed: {e}"))?
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub async fn get_turn_steps(
+    harness: HarnessKind,
+    file_path: String,
+    turn_id: String,
+    state: State<'_, AppState>,
+) -> Result<TurnStepsPayload, String> {
+    let detail_cache = Arc::clone(&state.detail_cache);
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = Path::new(&file_path);
+        let mut cache = detail_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        load_turn_steps_cached(&mut cache, harness, path, &turn_id)
+    })
+    .await
+    .map_err(|e| format!("get_turn_steps task failed: {e}"))?
+}
+
+const MAX_LOCAL_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub(crate) fn read_local_image_sync(raw_path: &str) -> Result<Option<String>, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.starts_with("data:image/") {
+        return Ok(Some(trimmed.to_string()));
+    }
+    let clean_path = trimmed
+        .strip_prefix("file://")
+        .unwrap_or(trimmed)
+        .replace("%20", " ");
+    let path = Path::new(&clean_path);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let mime = match ext.as_deref() {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("bmp") => "image/bmp",
+        Some("svg") => "image/svg+xml",
+        _ => return Err("Unsupported image file type.".to_string()),
+    };
+
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    if meta.len() > MAX_LOCAL_IMAGE_BYTES {
+        return Err("Image exceeds 10 MiB limit.".to_string());
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("Failed to read image: {e}"))?;
+    let encoded = encode_base64(&bytes);
+    Ok(Some(format!("data:{mime};base64,{encoded}")))
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub async fn read_local_image(path: String) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || read_local_image_sync(&path))
+        .await
+        .map_err(|e| format!("read_local_image task failed: {e}"))?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn list_annotations(
+    session_id: String,
+    include_sent: bool,
+    state: State<'_, AppState>,
+) -> Result<Vec<Annotation>, String> {
+    state
+        .store
+        .list_annotations(&session_id, include_sent)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn save_annotation(ann: Annotation, state: State<'_, AppState>) -> Result<(), String> {
+    state
+        .store
+        .upsert_annotation(&ann)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn delete_annotation(id: String, state: State<'_, AppState>) -> Result<(), String> {
+    state.store.delete_annotation(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub async fn dispatch_feedback_cmd(
+    session_id: String,
+    annotation_ids: Vec<String>,
+    formatted_text: String,
+    auto_enter: bool,
+    force_paste: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DispatchResult, String> {
+    let (summoned_app, summoned_session_id) = {
+        let overlay = state.overlay.lock().map_err(|_| "overlay mutex poisoned")?;
+        (
+            overlay.summoned_app.clone(),
+            overlay.summoned_session_id.clone(),
+        )
+    };
+
+    let req = DispatchRequest {
+        viewed_session_id: session_id,
+        summoned_session_id,
+        summoned_app,
+        formatted_text,
+        auto_enter,
+        force_paste,
+    };
+
+    let store = Arc::clone(&state.store);
+    let driver = Arc::clone(&state.driver);
+    tauri::async_runtime::spawn_blocking(move || {
+        execute_dispatch_feedback(&store, driver.as_ref(), req, &annotation_ids, || {
+            hide_main_window(&app);
+        })
+    })
+    .await
+    .map_err(|e| format!("dispatch_feedback_cmd task failed: {e}"))?
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub async fn branch_session_cmd(
+    req: BranchRequest,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<BranchLaunchResult, String> {
+    let store = Arc::clone(&state.store);
+    let watch_roots = state.watch_roots.clone();
+    let worktrees_root = state.worktrees_root.clone();
+    let driver = Arc::clone(&state.driver);
+    let sessions_cache = Arc::clone(&state.sessions_cache);
+    let initial_scan_done = Arc::clone(&state.initial_scan_done);
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = execute_branch_session(
+            &store,
+            &watch_roots,
+            &worktrees_root,
+            driver.as_ref(),
+            req,
+            || hide_main_window(&app),
+        )?;
+        // Refresh cache with the newly forked session so list_sessions sees it immediately.
+        let already_scanned = initial_scan_done
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(false);
+        if result.new_session_id.is_some() && already_scanned {
+            let scanned = SessionIndexer::scan_all(&watch_roots);
+            merge_sessions_cache(&sessions_cache, scanned);
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(|e| format!("branch_session_cmd task failed: {e}"))?
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub async fn return_to_branch_cmd(
+    harness: HarnessKind,
+    session_id: String,
+    cwd: String,
+    title: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ReturnBranchResult, String> {
+    let driver = Arc::clone(&state.driver);
+    tauri::async_runtime::spawn_blocking(move || {
+        execute_return_to_branch(driver.as_ref(), harness, session_id, cwd, title, || {
+            hide_main_window(&app);
+        })
+    })
+    .await
+    .map_err(|e| format!("return_to_branch_cmd task failed: {e}"))?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn list_branch_edges(state: State<'_, AppState>) -> Result<Vec<BranchEdge>, String> {
+    state.store.list_branch_edges().map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn update_branch_meta_cmd(
+    child_session_id: String,
+    label: String,
+    notes: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state
+        .store
+        .update_branch_meta(&child_session_id, &label, &notes)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn list_pending_links(state: State<'_, AppState>) -> Result<Vec<PendingLink>, String> {
+    state.store.list_pending_links().map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn confirm_pending_link(
+    pending_id: String,
+    new_session_id: String,
+    state: State<'_, AppState>,
+) -> Result<BranchEdge, String> {
+    let pending = state
+        .store
+        .list_pending_links()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|p| p.id == pending_id)
+        .ok_or_else(|| format!("Pending link not found: {pending_id}"))?;
+
+    let edge = BranchEdge {
+        child_session_id: new_session_id,
+        parent_session_id: pending.parent_session_id,
+        parent_turn_id: format!("turn-{}", pending.parent_turn_index),
+        parent_turn_index: pending.parent_turn_index,
+        harness: HarnessKind::Antigravity,
+        branch_kind: BranchKind::ContextHandoff,
+        label: pending.label,
+        notes: pending.notes,
+        worktree_path: None,
+        git_base_ref: None,
+        created_at: Utc::now().to_rfc3339(),
+    };
+    state
+        .store
+        .insert_branch_edge(&edge)
+        .map_err(|e| e.to_string())?;
+    state
+        .store
+        .delete_pending_link(&pending_id)
+        .map_err(|e| e.to_string())?;
+    Ok(edge)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn dismiss_pending_link(pending_id: String, state: State<'_, AppState>) -> Result<(), String> {
+    state
+        .store
+        .delete_pending_link(&pending_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub async fn list_git_commits(cwd: String) -> Result<Vec<GitCommitInfo>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(repo_root) = git::detect_repo_root(Path::new(&cwd)) else {
+            return Ok(Vec::new());
+        };
+        git::list_recent_commits(&repo_root, RECENT_COMMITS_LIMIT).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("list_git_commits task failed: {e}"))?
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub async fn list_worktrees_cmd(state: State<'_, AppState>) -> Result<Vec<WorktreeView>, String> {
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || {
+        let records = store.list_worktrees().map_err(|e| e.to_string())?;
+        let views = records
+            .into_iter()
+            .map(|record| {
+                let path = Path::new(&record.path);
+                let status = git::inspect_worktree_status(path).unwrap_or_else(|_| WorktreeStatus {
+                    path: record.path.clone(),
+                    is_dirty: false,
+                    changed_files: 0,
+                    exists: path.exists(),
+                });
+                WorktreeView { record, status }
+            })
+            .collect();
+        Ok(views)
+    })
+    .await
+    .map_err(|e| format!("list_worktrees_cmd task failed: {e}"))?
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub async fn remove_worktree_cmd(
+    repo_root: String,
+    wt_path: String,
+    force: bool,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || {
+        execute_remove_worktree(&store, Path::new(&repo_root), &wt_path, force)
+    })
+    .await
+    .map_err(|e| format!("remove_worktree_cmd task failed: {e}"))?
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub async fn reveal_worktree_cmd(
+    wt_path: String,
+    open_in_ghostty: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let driver = Arc::clone(&state.driver);
+    tauri::async_runtime::spawn_blocking(move || {
+        if open_in_ghostty {
+            hide_main_window(&app);
+            driver
+                .spawn_ghostty(&wt_path, "")
+                .map_err(|e| e.to_string())
+        } else {
+            driver.reveal_in_finder(&wt_path).map_err(|e| e.to_string())
+        }
+    })
+    .await
+    .map_err(|e| format!("reveal_worktree_cmd task failed: {e}"))?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn get_preferences_cmd(state: State<'_, AppState>) -> Result<UserPreferences, String> {
+    state.store.get_preferences().map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn save_preferences_cmd(
+    prefs: UserPreferences,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let previous_hotkey = {
+        let overlay = state.overlay.lock().map_err(|_| "overlay mutex poisoned")?;
+        overlay.current_hotkey.clone()
+    };
+
+    if previous_hotkey.as_deref() != Some(prefs.hotkey.as_str()) {
+        let new_shortcut = normalize_shortcut(&prefs.hotkey)?;
+        let old_shortcut = previous_hotkey
+            .as_deref()
+            .and_then(|hk| normalize_shortcut(hk).ok());
+
+        let manager = app.global_shortcut();
+        if old_shortcut.as_ref() != Some(&new_shortcut) {
+            manager
+                .register(new_shortcut)
+                .map_err(|e| format!("Failed to register hotkey '{}': {e}", prefs.hotkey))?;
+            if let Some(old) = old_shortcut {
+                let _ = manager.unregister(old);
+            }
+        }
+    }
+
+    state
+        .store
+        .save_preferences(&prefs)
+        .map_err(|e| e.to_string())?;
+
+    {
+        let mut overlay = state.overlay.lock().map_err(|_| "overlay mutex poisoned")?;
+        overlay.current_hotkey = Some(prefs.hotkey.clone());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let policy = if prefs.hide_dock_icon {
+            tauri::ActivationPolicy::Accessory
+        } else {
+            tauri::ActivationPolicy::Regular
+        };
+        let _ = app.set_activation_policy(policy);
+    }
+
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn get_overlay_context(state: State<'_, AppState>) -> Result<OverlayContext, String> {
+    let overlay = state.overlay.lock().map_err(|_| "overlay mutex poisoned")?;
+    Ok(OverlayContext {
+        summoned_app: overlay.summoned_app.clone(),
+        summoned_session_id: overlay.summoned_session_id.clone(),
+        summoned_session: overlay.summoned_session.clone(),
+        accessibility_trusted: state.driver.is_accessibility_trusted(),
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn hide_overlay_cmd(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let summoned_app = {
+        let overlay = state.overlay.lock().map_err(|_| "overlay mutex poisoned")?;
+        overlay.summoned_app.clone()
+    };
+    hide_main_window(&app);
+    if let Some(target) = summoned_app {
+        let _ = state.driver.activate_app(&target.bundle_id);
+    }
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn open_accessibility_settings_cmd(state: State<'_, AppState>) -> Result<(), String> {
+    state
+        .driver
+        .open_accessibility_settings()
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::Mutex;
+
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::models::AnnotationStatus;
+
+    #[derive(Default)]
+    struct StubDriverState {
+        trusted: bool,
+        fail_clipboard: bool,
+        clipboard: Vec<String>,
+        activated: Vec<String>,
+        pastes: Vec<bool>,
+        cmd_n: usize,
+        cmdlines: Vec<String>,
+        ghostty_spawns: Vec<(String, String)>,
+    }
+
+    struct StubDriver {
+        state: Mutex<StubDriverState>,
+    }
+
+    impl StubDriver {
+        fn new(trusted: bool) -> Self {
+            Self {
+                state: Mutex::new(StubDriverState {
+                    trusted,
+                    ..StubDriverState::default()
+                }),
+            }
+        }
+    }
+
+    impl PlatformDriver for StubDriver {
+        fn frontmost_app(&self) -> Option<FrontmostApp> {
+            None
+        }
+        fn is_accessibility_trusted(&self) -> bool {
+            self.state.lock().unwrap().trusted
+        }
+        fn set_clipboard(&self, text: &str) -> macos::Result<()> {
+            let mut st = self.state.lock().unwrap();
+            if st.fail_clipboard {
+                return Err(macos::MacOsError::CommandFailed {
+                    program: "pbcopy".to_string(),
+                    stderr: "simulated clipboard failure".to_string(),
+                });
+            }
+            st.clipboard.push(text.to_string());
+            Ok(())
+        }
+        fn activate_app(&self, bundle_id: &str) -> macos::Result<()> {
+            self.state
+                .lock()
+                .unwrap()
+                .activated
+                .push(bundle_id.to_string());
+            Ok(())
+        }
+        fn send_paste(&self, auto_enter: bool) -> macos::Result<()> {
+            self.state.lock().unwrap().pastes.push(auto_enter);
+            Ok(())
+        }
+        fn send_cmd_n(&self) -> macos::Result<()> {
+            self.state.lock().unwrap().cmd_n += 1;
+            Ok(())
+        }
+        fn list_running_cmdlines(&self) -> macos::Result<Vec<String>> {
+            Ok(self.state.lock().unwrap().cmdlines.clone())
+        }
+        fn spawn_ghostty(&self, cwd: &str, command: &str) -> macos::Result<()> {
+            self.state
+                .lock()
+                .unwrap()
+                .ghostty_spawns
+                .push((cwd.to_string(), command.to_string()));
+            Ok(())
+        }
+        fn open_accessibility_settings(&self) -> macos::Result<()> {
+            Ok(())
+        }
+        fn reveal_in_finder(&self, _path: &str) -> macos::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn seed_annotation(store: &Store, id: &str, session_id: &str) {
+        store
+            .upsert_annotation(&Annotation {
+                id: id.to_string(),
+                session_id: session_id.to_string(),
+                turn_id: "t1".to_string(),
+                quote: "quoted".to_string(),
+                prefix: "".to_string(),
+                suffix: "".to_string(),
+                start_offset: 0,
+                end_offset: 6,
+                body: "comment".to_string(),
+                status: AnnotationStatus::Draft,
+                batch_id: None,
+                created_at: "2026-12-22T01:00:00Z".to_string(),
+                sent_at: None,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn dispatch_keeps_draft_on_accessibility_missing_and_marks_sent_on_success() {
+        let store = Store::open_in_memory().unwrap();
+        seed_annotation(&store, "a1", "s1");
+
+        let untrusted = StubDriver::new(false);
+        let mut hid = false;
+        let res = execute_dispatch_feedback(
+            &store,
+            &untrusted,
+            DispatchRequest {
+                viewed_session_id: "s1".to_string(),
+                summoned_session_id: Some("s1".to_string()),
+                summoned_app: Some(FrontmostApp {
+                    bundle_id: GHOSTTY_BUNDLE_ID.to_string(),
+                    pid: 1,
+                    name: "Ghostty".to_string(),
+                }),
+                formatted_text: "feedback".to_string(),
+                auto_enter: false,
+                force_paste: false,
+            },
+            &["a1".to_string()],
+            || hid = true,
+        )
+        .unwrap();
+        assert!(hid);
+        assert_eq!(res.status, DispatchStatus::AccessibilityMissing);
+        assert!(res.batch_id.is_none());
+        assert_eq!(store.list_annotations("s1", false).unwrap().len(), 1);
+
+        let trusted = StubDriver::new(true);
+        let mut hid_mismatch = false;
+        let mismatch = execute_dispatch_feedback(
+            &store,
+            &trusted,
+            DispatchRequest {
+                viewed_session_id: "s2".to_string(),
+                summoned_session_id: Some("s1".to_string()),
+                summoned_app: Some(FrontmostApp {
+                    bundle_id: GHOSTTY_BUNDLE_ID.to_string(),
+                    pid: 1,
+                    name: "Ghostty".to_string(),
+                }),
+                formatted_text: "feedback".to_string(),
+                auto_enter: false,
+                force_paste: false,
+            },
+            &["a1".to_string()],
+            || hid_mismatch = true,
+        )
+        .unwrap();
+        assert!(!hid_mismatch);
+        assert_eq!(mismatch.status, DispatchStatus::SessionMismatch);
+        assert_eq!(store.list_annotations("s1", false).unwrap().len(), 1);
+
+        let sent = execute_dispatch_feedback(
+            &store,
+            &trusted,
+            DispatchRequest {
+                viewed_session_id: "s1".to_string(),
+                summoned_session_id: Some("s1".to_string()),
+                summoned_app: Some(FrontmostApp {
+                    bundle_id: GHOSTTY_BUNDLE_ID.to_string(),
+                    pid: 1,
+                    name: "Ghostty".to_string(),
+                }),
+                formatted_text: "feedback".to_string(),
+                auto_enter: false,
+                force_paste: false,
+            },
+            &["a1".to_string()],
+            || {},
+        )
+        .unwrap();
+        assert_eq!(sent.status, DispatchStatus::Sent);
+        assert!(sent.batch_id.is_some());
+        assert!(store.list_annotations("s1", false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn return_to_branch_guards_duplicate_writers_and_handles_antigravity() {
+        let driver = StubDriver::new(true);
+        driver
+            .state
+            .lock()
+            .unwrap()
+            .cmdlines
+            .push("/opt/homebrew/bin/claude --resume sess-live".to_string());
+
+        let running = execute_return_to_branch(
+            &driver,
+            HarnessKind::Claude,
+            "sess-live".to_string(),
+            "/tmp/repo".to_string(),
+            "Live".to_string(),
+            || {},
+        )
+        .unwrap();
+        assert!(running.already_running);
+        assert_eq!(running.activated_app, "Ghostty");
+        assert!(driver.state.lock().unwrap().ghostty_spawns.is_empty());
+        assert_eq!(driver.state.lock().unwrap().activated, vec![GHOSTTY_BUNDLE_ID]);
+
+        let launched = execute_return_to_branch(
+            &driver,
+            HarnessKind::Codex,
+            "sess-idle".to_string(),
+            "/tmp/repo".to_string(),
+            "Idle".to_string(),
+            || {},
+        )
+        .unwrap();
+        assert!(!launched.already_running);
+        assert_eq!(
+            driver.state.lock().unwrap().ghostty_spawns,
+            vec![("/tmp/repo".to_string(), "codex resume 'sess-idle'".to_string())]
+        );
+
+        let ag = execute_return_to_branch(
+            &driver,
+            HarnessKind::Antigravity,
+            "conv-42".to_string(),
+            "".to_string(),
+            "Auth Plan".to_string(),
+            || {},
+        )
+        .unwrap();
+        assert!(!ag.already_running);
+        assert_eq!(ag.activated_app, "Antigravity");
+        assert_eq!(ag.copied_identifier.as_deref(), Some("Auth Plan (conv-42)"));
+        assert_eq!(
+            driver.state.lock().unwrap().clipboard,
+            vec!["Auth Plan (conv-42)"]
+        );
+    }
+
+    #[test]
+    fn branch_session_copies_opening_prompt_and_enforces_antigravity_boundary() {
+        let dir = tempdir().unwrap();
+        let watch_roots = WatchRoots {
+            claude_projects: dir.path().join("claude"),
+            codex_sessions: dir.path().join("codex"),
+            antigravity_brain: dir.path().join("agy"),
+        };
+        let worktrees_root = dir.path().join("wt");
+        let store = Store::open_in_memory().unwrap();
+        let driver = StubDriver::new(true);
+
+        // Seed a minimal Claude session JSONL.
+        let claude_file = watch_roots.claude_projects.join("-tmp-r").join("orig.jsonl");
+        fs::create_dir_all(claude_file.parent().unwrap()).unwrap();
+        let claude_lines = [
+            json!({
+                "type": "user",
+                "uuid": "u1",
+                "parentUuid": null,
+                "sessionId": "orig",
+                "cwd": "/tmp/r",
+                "timestamp": "2026-12-22T01:00:00Z",
+                "message": { "role": "user", "content": "hi" }
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "a1",
+                "parentUuid": "u1",
+                "sessionId": "orig",
+                "cwd": "/tmp/r",
+                "timestamp": "2026-12-22T01:00:05Z",
+                "message": { "role": "assistant", "content": [{ "type": "text", "text": "hello" }] }
+            }),
+        ];
+        fs::write(
+            &claude_file,
+            claude_lines
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let launched = execute_branch_session(
+            &store,
+            &watch_roots,
+            &worktrees_root,
+            &driver,
+            BranchRequest {
+                harness: HarnessKind::Claude,
+                source_session_id: "orig".to_string(),
+                source_file_path: claude_file.to_string_lossy().into_owned(),
+                source_cwd: "/tmp/r".to_string(),
+                target_turn_id: "u1".to_string(),
+                target_turn_index: 1,
+                target_anchor_id: "a1".to_string(),
+                label: "try-alt".to_string(),
+                notes: "test branch".to_string(),
+                excluded_turn_ids: Vec::new(),
+                selected_turn_ids: Vec::new(),
+                isolate_worktree: false,
+                worktree_base: None,
+                opening_prompt: Some("Explore option B".to_string()),
+                is_latest_turn: true,
+            },
+            || {},
+        )
+        .unwrap();
+
+        assert!(launched.opening_prompt_copied);
+        assert!(launched.new_session_id.is_some());
+        assert_eq!(store.list_branch_edges().unwrap().len(), 1);
+        {
+            let st = driver.state.lock().unwrap();
+            assert_eq!(st.clipboard, vec!["Explore option B"]);
+            assert!(st.pastes.is_empty(), "must never inject keystrokes into Ghostty");
+            assert_eq!(st.ghostty_spawns.len(), 1);
+        }
+
+        // Antigravity must reject worktree isolation.
+        let ag_file = watch_roots
+            .antigravity_brain
+            .join("conv-1")
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        fs::create_dir_all(ag_file.parent().unwrap()).unwrap();
+        fs::write(
+            &ag_file,
+            [
+                json!({"type": "USER_INPUT", "step_index": 0, "created_at": "2026-12-22T01:00:00Z", "content": "Q1"}),
+                json!({"type": "PLANNER_RESPONSE", "step_index": 1, "created_at": "2026-12-22T01:00:01Z", "content": "A1"}),
+                json!({"type": "USER_INPUT", "step_index": 2, "created_at": "2026-12-22T01:01:00Z", "content": "Q2"}),
+                json!({"type": "PLANNER_RESPONSE", "step_index": 3, "created_at": "2026-12-22T01:01:01Z", "content": "A2"}),
+            ]
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        assert!(execute_branch_session(
+            &store,
+            &watch_roots,
+            &worktrees_root,
+            &driver,
+            BranchRequest {
+                harness: HarnessKind::Antigravity,
+                source_session_id: "conv-1".to_string(),
+                source_file_path: ag_file.to_string_lossy().into_owned(),
+                source_cwd: "".to_string(),
+                target_turn_id: "step-0".to_string(),
+                target_turn_index: 1,
+                target_anchor_id: "step-1".to_string(),
+                label: "bad-wt".to_string(),
+                notes: "".to_string(),
+                excluded_turn_ids: Vec::new(),
+                selected_turn_ids: vec!["step-0".to_string()],
+                isolate_worktree: true,
+                worktree_base: None,
+                opening_prompt: None,
+                is_latest_turn: false,
+            },
+            || {},
+        )
+        .is_err());
+
+        // Antigravity historical turn creates a pending link, calls Cmd+N + Cmd+V (no auto-enter).
+        let ag_handoff = execute_branch_session(
+            &store,
+            &watch_roots,
+            &worktrees_root,
+            &driver,
+            BranchRequest {
+                harness: HarnessKind::Antigravity,
+                source_session_id: "conv-1".to_string(),
+                source_file_path: ag_file.to_string_lossy().into_owned(),
+                source_cwd: "".to_string(),
+                target_turn_id: "step-0".to_string(),
+                target_turn_index: 1,
+                target_anchor_id: "step-1".to_string(),
+                label: "agy-branch".to_string(),
+                notes: "from turn 1".to_string(),
+                excluded_turn_ids: Vec::new(),
+                selected_turn_ids: vec!["step-0".to_string()],
+                isolate_worktree: false,
+                worktree_base: None,
+                opening_prompt: None,
+                is_latest_turn: false,
+            },
+            || {},
+        )
+        .unwrap();
+        assert!(ag_handoff.pending_link.is_some());
+        assert_eq!(store.list_pending_links().unwrap().len(), 1);
+        let st = driver.state.lock().unwrap();
+        assert_eq!(st.cmd_n, 1);
+        assert_eq!(st.pastes, vec![false]);
+    }
+
+    #[test]
+    fn branch_session_still_spawns_ghostty_when_opening_prompt_clipboard_fails() {
+        let dir = tempdir().unwrap();
+        let watch_roots = WatchRoots {
+            claude_projects: dir.path().join("claude"),
+            codex_sessions: dir.path().join("codex"),
+            antigravity_brain: dir.path().join("agy"),
+        };
+        let worktrees_root = dir.path().join("wt");
+        let store = Store::open_in_memory().unwrap();
+        let driver = StubDriver::new(true);
+        driver.state.lock().unwrap().fail_clipboard = true;
+
+        let claude_file = watch_roots.claude_projects.join("-tmp-r").join("orig.jsonl");
+        fs::create_dir_all(claude_file.parent().unwrap()).unwrap();
+        let lines = [
+            json!({
+                "type": "user",
+                "uuid": "u1",
+                "parentUuid": null,
+                "sessionId": "orig",
+                "cwd": "/tmp/r",
+                "timestamp": "2026-12-22T01:00:00Z",
+                "message": { "role": "user", "content": "hi" }
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "a1",
+                "parentUuid": "u1",
+                "sessionId": "orig",
+                "cwd": "/tmp/r",
+                "timestamp": "2026-12-22T01:00:05Z",
+                "message": { "role": "assistant", "content": [{ "type": "text", "text": "hello" }] }
+            }),
+        ];
+        fs::write(
+            &claude_file,
+            lines
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let launched = execute_branch_session(
+            &store,
+            &watch_roots,
+            &worktrees_root,
+            &driver,
+            BranchRequest {
+                harness: HarnessKind::Claude,
+                source_session_id: "orig".to_string(),
+                source_file_path: claude_file.to_string_lossy().into_owned(),
+                source_cwd: "/tmp/r".to_string(),
+                target_turn_id: "u1".to_string(),
+                target_turn_index: 1,
+                target_anchor_id: "a1".to_string(),
+                label: "pbcopy-fail".to_string(),
+                notes: "".to_string(),
+                excluded_turn_ids: Vec::new(),
+                selected_turn_ids: Vec::new(),
+                isolate_worktree: false,
+                worktree_base: None,
+                opening_prompt: Some("Explore option C".to_string()),
+                is_latest_turn: true,
+            },
+            || {},
+        )
+        .unwrap();
+
+        assert!(!launched.opening_prompt_copied);
+        assert!(launched.message.contains("failed to copy"));
+        assert!(launched.new_session_id.is_some());
+        assert_eq!(store.list_branch_edges().unwrap().len(), 1);
+        assert_eq!(driver.state.lock().unwrap().ghostty_spawns.len(), 1);
+    }
+
+    #[test]
+    fn sessions_cache_upsert_and_merge_keep_newest_first_without_clobbering() {
+        let make = |id: &str, harness: HarnessKind, updated_at: &str| SessionSummary {
+            id: id.to_string(),
+            harness,
+            title: format!("title-{updated_at}"),
+            cwd: "/tmp".to_string(),
+            file_path: format!("/tmp/{id}.jsonl"),
+            updated_at: updated_at.to_string(),
+            turn_count: 1,
+            last_context_tokens: None,
+            last_cache_read_tokens: None,
+            branch_parent_id: None,
+            branch_label: None,
+            worktree_path: None,
+        };
+
+        let cache = Mutex::new(Vec::new());
+        // Simulate watcher updating s1 before initial scan finishes.
+        upsert_session_cache_entry(&cache, make("s1", HarnessKind::Claude, "2026-12-22T03:00:00Z"));
+        merge_sessions_cache(
+            &cache,
+            vec![
+                make("s1", HarnessKind::Claude, "2026-12-22T01:00:00Z"),
+                make("s2", HarnessKind::Antigravity, "2026-12-22T02:00:00Z"),
+            ],
+        );
+
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.len(), 2);
+        assert_eq!(guard[0].id, "s1");
+        assert_eq!(guard[0].updated_at, "2026-12-22T03:00:00Z");
+        assert_eq!(guard[1].id, "s2");
+    }
+
+    #[test]
+    fn normalize_shortcut_parses_macos_modifier_names() {
+        assert!(normalize_shortcut("Option+Space").is_ok());
+        assert!(normalize_shortcut("Cmd+Shift+K").is_ok());
+        assert!(normalize_shortcut("Ctrl+Alt+Space").is_ok());
+        assert!(normalize_shortcut("").is_err());
+        assert!(normalize_shortcut("Option++Space").is_err());
+    }
+
+    #[test]
+    fn dispatch_and_antigravity_report_clipboard_failure_honestly_without_premature_hide() {
+        let store = Store::open_in_memory().unwrap();
+        seed_annotation(&store, "a-fail", "s1");
+
+        let driver = StubDriver::new(true);
+        driver.state.lock().unwrap().fail_clipboard = true;
+
+        let mut hid_trusted = false;
+        let dispatch_res = execute_dispatch_feedback(
+            &store,
+            &driver,
+            DispatchRequest {
+                viewed_session_id: "s1".to_string(),
+                summoned_session_id: Some("s1".to_string()),
+                summoned_app: Some(FrontmostApp {
+                    bundle_id: GHOSTTY_BUNDLE_ID.to_string(),
+                    pid: 1,
+                    name: "Ghostty".to_string(),
+                }),
+                formatted_text: "feedback".to_string(),
+                auto_enter: false,
+                force_paste: false,
+            },
+            &["a-fail".to_string()],
+            || hid_trusted = true,
+        )
+        .unwrap();
+        assert!(!hid_trusted, "must not hide overlay when clipboard copy fails");
+        assert_eq!(dispatch_res.status, DispatchStatus::CopiedOnly);
+        assert!(!dispatch_res.copied_to_clipboard);
+        assert!(dispatch_res.message.to_ascii_lowercase().contains("failed to copy"));
+        assert_eq!(store.list_annotations("s1", false).unwrap().len(), 1);
+        assert!(driver.state.lock().unwrap().activated.is_empty());
+
+        let untrusted = StubDriver::new(false);
+        untrusted.state.lock().unwrap().fail_clipboard = true;
+        let mut hid_untrusted = false;
+        let untrusted_res = execute_dispatch_feedback(
+            &store,
+            &untrusted,
+            DispatchRequest {
+                viewed_session_id: "s1".to_string(),
+                summoned_session_id: Some("s1".to_string()),
+                summoned_app: Some(FrontmostApp {
+                    bundle_id: GHOSTTY_BUNDLE_ID.to_string(),
+                    pid: 1,
+                    name: "Ghostty".to_string(),
+                }),
+                formatted_text: "feedback".to_string(),
+                auto_enter: false,
+                force_paste: false,
+            },
+            &["a-fail".to_string()],
+            || hid_untrusted = true,
+        )
+        .unwrap();
+        assert!(!hid_untrusted, "must not hide overlay when untrusted clipboard copy fails");
+        assert_eq!(untrusted_res.status, DispatchStatus::AccessibilityMissing);
+        assert!(!untrusted_res.copied_to_clipboard);
+        assert!(untrusted_res.message.to_ascii_lowercase().contains("failed to copy"));
+
+        // Antigravity return_to_branch
+        let return_res = execute_return_to_branch(
+            &driver,
+            HarnessKind::Antigravity,
+            "conv-99".to_string(),
+            "".to_string(),
+            "Plan".to_string(),
+            || {},
+        )
+        .unwrap();
+        assert!(return_res.copied_identifier.is_none());
+        assert!(return_res.message.to_ascii_lowercase().contains("failed to copy"));
+
+        // Antigravity /fork and historical handoff
+        let dir = tempdir().unwrap();
+        let watch_roots = WatchRoots {
+            claude_projects: dir.path().join("claude"),
+            codex_sessions: dir.path().join("codex"),
+            antigravity_brain: dir.path().join("agy"),
+        };
+        let worktrees_root = dir.path().join("wt");
+        let ag_file = watch_roots
+            .antigravity_brain
+            .join("conv-99")
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        fs::create_dir_all(ag_file.parent().unwrap()).unwrap();
+        fs::write(
+            &ag_file,
+            [
+                json!({"type": "USER_INPUT", "step_index": 0, "created_at": "2026-12-22T01:00:00Z", "content": "Q1"}),
+                json!({"type": "PLANNER_RESPONSE", "step_index": 1, "created_at": "2026-12-22T01:00:01Z", "content": "A1"}),
+            ]
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let fork_res = execute_branch_session(
+            &store,
+            &watch_roots,
+            &worktrees_root,
+            &driver,
+            BranchRequest {
+                harness: HarnessKind::Antigravity,
+                source_session_id: "conv-99".to_string(),
+                source_file_path: ag_file.to_string_lossy().into_owned(),
+                source_cwd: "".to_string(),
+                target_turn_id: "step-0".to_string(),
+                target_turn_index: 1,
+                target_anchor_id: "step-1".to_string(),
+                label: "fork-fail".to_string(),
+                notes: "".to_string(),
+                excluded_turn_ids: Vec::new(),
+                selected_turn_ids: vec!["step-0".to_string()],
+                isolate_worktree: false,
+                worktree_base: None,
+                opening_prompt: None,
+                is_latest_turn: true,
+            },
+            || {},
+        )
+        .unwrap();
+        assert!(!fork_res.opening_prompt_copied);
+        assert!(fork_res.message.to_ascii_lowercase().contains("failed to copy"));
+
+        let handoff_res = execute_branch_session(
+            &store,
+            &watch_roots,
+            &worktrees_root,
+            &driver,
+            BranchRequest {
+                harness: HarnessKind::Antigravity,
+                source_session_id: "conv-99".to_string(),
+                source_file_path: ag_file.to_string_lossy().into_owned(),
+                source_cwd: "".to_string(),
+                target_turn_id: "step-0".to_string(),
+                target_turn_index: 1,
+                target_anchor_id: "step-1".to_string(),
+                label: "handoff-fail".to_string(),
+                notes: "".to_string(),
+                excluded_turn_ids: Vec::new(),
+                selected_turn_ids: vec!["step-0".to_string()],
+                isolate_worktree: false,
+                worktree_base: None,
+                opening_prompt: Some("Start".to_string()),
+                is_latest_turn: false,
+            },
+            || {},
+        )
+        .unwrap();
+        assert!(!handoff_res.opening_prompt_copied);
+        assert!(handoff_res.message.to_ascii_lowercase().contains("failed to copy"));
+    }
+
+    #[test]
+    fn remove_worktree_clears_branch_edge_worktree_path_and_preserves_others() {
+        let dir = tempdir().unwrap();
+        let repo_root = dir.path().join("repo");
+        let wt_root = dir.path().join("worktrees");
+        fs::create_dir_all(&repo_root).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo_root)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        fs::write(repo_root.join("README.md"), "hello\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+
+        let wt = git::create_isolated_worktree(
+            &repo_root,
+            &wt_root,
+            "cleanup-test",
+            WorktreeBase::CurrentWorkingTree,
+        )
+        .unwrap();
+
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_worktree(&wt).unwrap();
+        store
+            .insert_branch_edge(&BranchEdge {
+                child_session_id: "child-removed".to_string(),
+                parent_session_id: "parent".to_string(),
+                parent_turn_id: "t1".to_string(),
+                parent_turn_index: 1,
+                harness: HarnessKind::Claude,
+                branch_kind: BranchKind::NativeFork,
+                label: "cleanup-test".to_string(),
+                notes: "".to_string(),
+                worktree_path: Some(wt.path.clone()),
+                git_base_ref: Some(wt.base_ref.clone()),
+                created_at: "2026-12-22T01:00:00Z".to_string(),
+            })
+            .unwrap();
+        store
+            .insert_branch_edge(&BranchEdge {
+                child_session_id: "child-other".to_string(),
+                parent_session_id: "parent".to_string(),
+                parent_turn_id: "t1".to_string(),
+                parent_turn_index: 1,
+                harness: HarnessKind::Claude,
+                branch_kind: BranchKind::NativeFork,
+                label: "other-wt".to_string(),
+                notes: "".to_string(),
+                worktree_path: Some("/tmp/other-wt".to_string()),
+                git_base_ref: Some(wt.base_ref.clone()),
+                created_at: "2026-12-22T01:01:00Z".to_string(),
+            })
+            .unwrap();
+
+        execute_remove_worktree(&store, &repo_root, &wt.path, false).unwrap();
+
+        assert!(store.list_worktrees().unwrap().is_empty());
+        let edges = store.list_branch_edges().unwrap();
+        let removed_edge = edges.iter().find(|e| e.child_session_id == "child-removed").unwrap();
+        let other_edge = edges.iter().find(|e| e.child_session_id == "child-other").unwrap();
+        assert!(removed_edge.worktree_path.is_none());
+        assert_eq!(other_edge.worktree_path.as_deref(), Some("/tmp/other-wt"));
+    }
+
+    #[test]
+    fn list_sessions_from_cache_scans_once_then_serves_enriched_cache() {
+        let dir = tempdir().unwrap();
+        let watch_roots = WatchRoots {
+            claude_projects: dir.path().join("claude"),
+            codex_sessions: dir.path().join("codex"),
+            antigravity_brain: dir.path().join("agy"),
+        };
+        let store = Store::open_in_memory().unwrap();
+        let cache = Mutex::new(Vec::new());
+        let initial_scan_done = Mutex::new(false);
+
+        let claude_file = watch_roots.claude_projects.join("-tmp-r").join("s1.jsonl");
+        fs::create_dir_all(claude_file.parent().unwrap()).unwrap();
+        fs::write(
+            &claude_file,
+            [
+                json!({
+                    "type": "user",
+                    "uuid": "u1",
+                    "parentUuid": null,
+                    "sessionId": "s1",
+                    "cwd": "/tmp/r",
+                    "timestamp": "2026-12-22T01:00:00Z",
+                    "message": { "role": "user", "content": "hi" }
+                }),
+            ]
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let first = list_sessions_from_cache(&store, &watch_roots, &cache, &initial_scan_done);
+        assert!(*initial_scan_done.lock().unwrap());
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].id, "s1");
+
+        // Remove the file from disk; subsequent call should serve directly from cache.
+        fs::remove_file(&claude_file).unwrap();
+        store
+            .insert_branch_edge(&BranchEdge {
+                child_session_id: "s1".to_string(),
+                parent_session_id: "parent".to_string(),
+                parent_turn_id: "t1".to_string(),
+                parent_turn_index: 1,
+                harness: HarnessKind::Claude,
+                branch_kind: BranchKind::NativeFork,
+                label: "cached-label".to_string(),
+                notes: "".to_string(),
+                worktree_path: Some("/tmp/wt-1".to_string()),
+                git_base_ref: None,
+                created_at: "2026-12-22T01:01:00Z".to_string(),
+            })
+            .unwrap();
+
+        let second = list_sessions_from_cache(&store, &watch_roots, &cache, &initial_scan_done);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].id, "s1");
+        assert_eq!(second[0].branch_label.as_deref(), Some("cached-label"));
+        assert_eq!(second[0].worktree_path.as_deref(), Some("/tmp/wt-1"));
+    }
+
+    #[test]
+    fn session_window_defaults_to_latest_turns_supports_earlier_focus_incremental_and_lazy_steps() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("state.db")).unwrap();
+        let rollout_path = dir.path().join("rollout-large.jsonl");
+
+        // Build a >1 MiB Codex rollout (25 turns) with large encrypted reasoning & tool outputs
+        // to trigger lazy_steps mode, byte-range seek step loading, and incremental tail append.
+        let mut content = String::new();
+        content.push_str(
+            &serde_json::to_string(&json!({
+                "timestamp": "2026-12-22T00:00:00Z",
+                "type": "session_meta",
+                "payload": { "id": "codex-big", "cwd": "/tmp/codex-big" }
+            }))
+            .unwrap(),
+        );
+        content.push('\n');
+
+        let huge_encrypted = "E".repeat(45_000);
+        let huge_output = "O".repeat(20_000);
+        for i in 1..=25usize {
+            let ts = format!("2026-12-22T00:{:02}:00Z", i);
+            for rec in [
+                json!({
+                    "timestamp": ts,
+                    "type": "turn_context",
+                    "payload": { "turn_id": format!("t-{i}"), "cwd": "/tmp/codex-big" }
+                }),
+                json!({
+                    "timestamp": ts,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{ "type": "input_text", "text": format!("User question #{i}") }]
+                    }
+                }),
+                json!({
+                    "timestamp": ts,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "reasoning",
+                        "summary": [{ "type": "summary_text", "text": format!("Thinking for turn {i}") }],
+                        "encrypted_content": huge_encrypted
+                    }
+                }),
+                json!({
+                    "timestamp": ts,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "custom_tool_call",
+                        "call_id": format!("call-{i}"),
+                        "name": "shell",
+                        "input": { "command": format!("echo turn-{i}") }
+                    }
+                }),
+                json!({
+                    "timestamp": ts,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "custom_tool_call_output",
+                        "call_id": format!("call-{i}"),
+                        "output": { "output": format!("ok-{i} {huge_output}"), "metadata": { "exit_code": 0 } }
+                    }
+                }),
+                json!({
+                    "timestamp": ts,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": format!("## Answer #{i}\n\nFinal reply for turn {i}.") }]
+                    }
+                }),
+                json!({
+                    "timestamp": ts,
+                    "type": "event_msg",
+                    "payload": { "type": "task_complete", "turn_id": format!("t-{i}") }
+                }),
+            ] {
+                content.push_str(&serde_json::to_string(&rec).unwrap());
+                content.push('\n');
+            }
+        }
+        assert!(content.len() as u64 > codex::LAZY_STEPS_THRESHOLD_BYTES);
+        fs::write(&rollout_path, &content).unwrap();
+
+        let mut cache = SessionDetailCache::default();
+
+        // 1. Default window returns latest 15 turns (#11..=#25) with full 25-turn outline & lazy steps
+        let latest = build_session_window(
+            &mut cache,
+            &store,
+            HarnessKind::Codex,
+            &rollout_path,
+            None,
+            15,
+            None,
+        )
+        .unwrap();
+        assert_eq!(latest.total_turns, 25);
+        assert_eq!(latest.outline.len(), 25);
+        assert_eq!(latest.window_start, 10);
+        assert_eq!(latest.window_end, 25);
+        assert!(latest.has_earlier);
+        assert!(!latest.has_later);
+        assert_eq!(latest.turns.len(), 15);
+        assert_eq!(latest.turns.first().unwrap().index, 11);
+        assert_eq!(latest.turns.last().unwrap().index, 25);
+        let turn25 = latest.turns.last().unwrap();
+        assert!(turn25.steps_lazy);
+        assert_eq!(turn25.thinking_count, 1);
+        assert_eq!(turn25.tool_call_count, 1);
+        assert!(turn25.tool_calls.is_empty());
+
+        // 2. Load earlier page (end_exclusive = 10 -> turns #1..=#10)
+        let earlier = build_session_window(
+            &mut cache,
+            &store,
+            HarnessKind::Codex,
+            &rollout_path,
+            Some(10),
+            15,
+            None,
+        )
+        .unwrap();
+        assert_eq!(earlier.window_start, 0);
+        assert_eq!(earlier.window_end, 10);
+        assert!(!earlier.has_earlier);
+        assert!(earlier.has_later);
+        assert_eq!(earlier.turns.first().unwrap().index, 1);
+        assert_eq!(earlier.turns.last().unwrap().index, 10);
+
+        // 3. Focus a historical turn (#3)
+        let focused = build_session_window(
+            &mut cache,
+            &store,
+            HarnessKind::Codex,
+            &rollout_path,
+            None,
+            15,
+            Some(3),
+        )
+        .unwrap();
+        assert!(focused.turns.iter().any(|t| t.index == 3));
+        assert!(focused.has_later);
+
+        // 4. Lazy step expansion seeks ONLY Turn #25's byte range and returns exact thinking + tool output
+        let steps = load_turn_steps_cached(&mut cache, HarnessKind::Codex, &rollout_path, "t-25")
+            .unwrap();
+        assert_eq!(steps.turn_id, "t-25");
+        assert_eq!(steps.thinkings, vec!["Thinking for turn 25"]);
+        assert_eq!(steps.tool_calls.len(), 1);
+        assert_eq!(steps.tool_calls[0].name, "shell");
+        assert!(steps.tool_calls[0]
+            .output_summary
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("ok-25"));
+
+        // 5. Append Turn #26 and confirm incremental tail refresh updates total_turns to 26
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&rollout_path)
+            .unwrap();
+        use std::io::Write as _;
+        for rec in [
+            json!({
+                "timestamp": "2026-12-22T00:26:00Z",
+                "type": "turn_context",
+                "payload": { "turn_id": "t-26", "cwd": "/tmp/codex-big" }
+            }),
+            json!({
+                "timestamp": "2026-12-22T00:26:01Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": "Appended question #26" }]
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-22T00:26:02Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": "Appended reply #26" }]
+                }
+            }),
+        ] {
+            writeln!(file, "{}", serde_json::to_string(&rec).unwrap()).unwrap();
+        }
+        drop(file);
+
+        let after_append = build_session_window(
+            &mut cache,
+            &store,
+            HarnessKind::Codex,
+            &rollout_path,
+            None,
+            15,
+            None,
+        )
+        .unwrap();
+        assert_eq!(after_append.total_turns, 26);
+        assert_eq!(after_append.turns.last().unwrap().id, "t-26");
+        assert_eq!(
+            after_append.turns.last().unwrap().assistant_markdown,
+            "Appended reply #26"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_real_codex_rollout_window_and_cache() {
+        let home = std::env::var("HOME").unwrap();
+        let path = PathBuf::from(&home).join(
+            ".codex/sessions/2026/12/15/rollout-2026-12-15T00-57-17-01a278eb-95d3-7ee2-af0a-805ac2ad95b1.jsonl",
+        );
+        if !path.exists() {
+            return;
+        }
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("bench.db")).unwrap();
+        let mut cache = SessionDetailCache::default();
+
+        let t0 = std::time::Instant::now();
+        let win1 = build_session_window(&mut cache, &store, HarnessKind::Codex, &path, None, 15, None).unwrap();
+        let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = std::time::Instant::now();
+        let win2 = build_session_window(&mut cache, &store, HarnessKind::Codex, &path, None, 15, None).unwrap();
+        let hot_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        let ipc_bytes = serde_json::to_vec(&win1).unwrap().len();
+        let last_with_steps = win1
+            .turns
+            .iter()
+            .rev()
+            .find(|t| t.tool_call_count > 0)
+            .map(|t| t.id.clone());
+        let step_ms = if let Some(tid) = last_with_steps {
+            let t2 = std::time::Instant::now();
+            let steps = load_turn_steps_cached(&mut cache, HarnessKind::Codex, &path, &tid).unwrap();
+            let ms = t2.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "BENCH lazy_steps turn={tid}: thinkings={} tool_calls={} elapsed={ms:.2}ms",
+                steps.thinkings.len(),
+                steps.tool_calls.len()
+            );
+            ms
+        } else {
+            0.0
+        };
+
+        println!(
+            "BENCH 274MB Codex: total_turns={} window_turns={} cold={cold_ms:.1}ms hot={hot_ms:.2}ms ipc_kb={:.1}KB lazy_step={step_ms:.2}ms",
+            win1.total_turns,
+            win1.turns.len(),
+            ipc_bytes as f64 / 1024.0
+        );
+        assert_eq!(win1.total_turns, win2.total_turns);
+    }
+
+    #[test]
+    fn read_local_image_encodes_png_handles_missing_and_rejects_non_images() {
+        let dir = tempdir().unwrap();
+        let png_path = dir.path().join("sample.png");
+        fs::write(&png_path, b"\x89PNG\r\n\x1a\nhello").unwrap();
+
+        let encoded = read_local_image_sync(png_path.to_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(encoded.starts_with("data:image/png;base64,"));
+
+        // Data URL passthrough
+        let passthrough = read_local_image_sync("data:image/jpeg;base64,AAAA")
+            .unwrap()
+            .unwrap();
+        assert_eq!(passthrough, "data:image/jpeg;base64,AAAA");
+
+        // Missing image file gracefully returns None (e.g. expired macOS temp screenshot)
+        let missing = dir.path().join("expired.png");
+        assert_eq!(read_local_image_sync(missing.to_str().unwrap()).unwrap(), None);
+
+        // Non-image files are rejected
+        let secret = dir.path().join("notes.txt");
+        fs::write(&secret, b"secret").unwrap();
+        assert!(read_local_image_sync(secret.to_str().unwrap()).is_err());
+    }
+}

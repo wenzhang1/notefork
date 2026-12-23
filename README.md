@@ -1,0 +1,294 @@
+<a id="readme-top"></a>
+
+<!-- PROJECT SHIELDS -->
+[![Contributors][contributors-shield]][contributors-url]
+[![Forks][forks-shield]][forks-url]
+[![Stargazers][stars-shield]][stars-url]
+[![Issues][issues-shield]][issues-url]
+[![MIT License][license-shield]][license-url]
+[![macOS][macos-shield]][macos-url]
+
+<!-- PROJECT LOGO -->
+<br />
+<div align="center">
+  <a href="https://github.com/wenzhang1/notefork">
+    <img src="src-tauri/icons/128x128.png" alt="NoteFork Logo" width="80" height="80">
+  </a>
+
+  <h3 align="center">NoteFork</h3>
+
+  <p align="center">
+    Google Docs-style inline commenting &amp; non-destructive conversation branching for Claude Code, Codex, and Antigravity.
+    <br />
+    <strong>English</strong> &middot; <a href="README.zh-CN.md">简体中文</a>
+    <br />
+    <br />
+    <a href="https://github.com/wenzhang1/notefork/issues/new?labels=bug">Report Bug</a>
+    &middot;
+    <a href="https://github.com/wenzhang1/notefork/issues/new?labels=enhancement">Request Feature</a>
+    &middot;
+    <a href="CONTRIBUTING.md">Contributing</a>
+  </p>
+</div>
+
+<!-- TABLE OF CONTENTS -->
+<details>
+  <summary>Table of Contents</summary>
+  <ol>
+    <li>
+      <a href="#about-the-project">About The Project</a>
+      <ul>
+        <li><a href="#why-notefork">Why NoteFork?</a></li>
+        <li><a href="#supported-harnesses">Supported Harnesses</a></li>
+        <li><a href="#built-with">Built With</a></li>
+      </ul>
+    </li>
+    <li>
+      <a href="#getting-started">Getting Started</a>
+      <ul>
+        <li><a href="#prerequisites">Prerequisites</a></li>
+        <li><a href="#installation">Installation</a></li>
+        <li><a href="#macos-accessibility-permission">macOS Accessibility Permission</a></li>
+      </ul>
+    </li>
+    <li>
+      <a href="#usage">Usage</a>
+      <ul>
+        <li><a href="#inline-review-comments">Inline Review Comments</a></li>
+        <li><a href="#non-destructive-branching">Non-Destructive Branching</a></li>
+        <li><a href="#development--testing">Development &amp; Testing</a></li>
+      </ul>
+    </li>
+    <li><a href="#roadmap">Roadmap</a></li>
+    <li><a href="#contributing">Contributing</a></li>
+    <li><a href="#license">License</a></li>
+    <li><a href="#contact">Contact</a></li>
+    <li><a href="#acknowledgments">Acknowledgments</a></li>
+  </ol>
+</details>
+
+<!-- ABOUT THE PROJECT -->
+## About The Project
+
+**NoteFork** is a lightweight macOS global-hotkey overlay companion built with Tauri 2 and Rust. Instead of replacing your favorite AI coding harness—or breaking its native prompt caching and context management—NoteFork reads local session transcripts non-destructively and layers two missing workflows on top:
+
+1. **Google Docs-Style Inline Commenting**: Highlight any phrase across long AI responses, attach multiple inline comments, and send them back to your active terminal or Antigravity window in one batch (`⌘↵`)—no more repetitive copy-pasting.
+2. **History Navigation & Non-Destructive Branching**: Browse a reverse-chronological turn outline with context fullness & cache hit badges, jump back to any historical turn, optionally prune middle turns or isolate code in a `git worktree`, and fork a new parallel branch without losing your original thread.
+
+### Why NoteFork?
+
+- **Preserves native harnesses & prompt caching**: Zero LLM API keys or SDK wrappers—your conversations stay inside Claude Code, Codex, and Antigravity.
+- **Built for huge real-world logs**: SIMD-prefiltered Rust streaming parser, LRU detail cache, incremental tail parsing, windowed turn loading, and lazy step/image rendering handle 270 MB+ Codex rollouts smoothly.
+- **Smart context-aware summon**: Press `Option+Space` inside Antigravity or Ghostty (running `claude` or `codex`) and NoteFork automatically focuses the active session.
+- **Clean reading experience**: Renders user-uploaded images with click-to-zoom lightbox, filters subagent noise, folds synthetic harness notifications, and collapses earlier turns by default.
+- **Bilingual UI**: Switch between English (default) and 中文 anytime.
+
+### Supported Harnesses
+
+| Harness | Local Transcript Source | Inline Comment Dispatch | Non-Destructive Branching | Git Worktree Isolation |
+| :--- | :--- | :--- | :--- | :---: |
+| **Claude Code** | `~/.claude/projects/**/*.jsonl` | Clipboard + Auto-paste to Ghostty | Native JSONL fork + `claude --resume` | Yes |
+| **Codex** | `~/.codex/sessions/**/*.jsonl` + `state_5.sqlite` | Clipboard + Auto-paste to Ghostty | Native JSONL fork + `codex resume` | Yes |
+| **Antigravity** | `~/.gemini/antigravity/brain/*/transcript.jsonl` + `conversation_summaries.db` | Clipboard + Auto-paste to Antigravity | `/fork` (latest turn) or prose context handoff | V2 |
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+### Built With
+
+* [![Tauri][Tauri-badge]][Tauri-url]
+* [![Rust][Rust-badge]][Rust-url]
+* [![React][React-badge]][React-url]
+* [![TypeScript][TypeScript-badge]][TypeScript-url]
+* [![TailwindCSS][Tailwind-badge]][Tailwind-url]
+* [![SQLite][SQLite-badge]][SQLite-url]
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- GETTING STARTED -->
+## Getting Started
+
+Follow these steps to run NoteFork locally from source on macOS.
+
+### Prerequisites
+
+- **macOS 13+** (Apple Silicon or Intel)
+- **Xcode Command Line Tools**:
+  ```sh
+  xcode-select --install
+  ```
+- **Rust toolchain** (via [rustup](https://rustup.rs/)):
+  ```sh
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+  ```
+- **Node.js 20+** and **pnpm**:
+  ```sh
+  npm install -g pnpm
+  ```
+- **Ghostty** (optional, recommended for automatic branch launching with Claude Code and Codex)
+
+### Installation
+
+1. Clone the repository:
+   ```sh
+   git clone https://github.com/wenzhang1/notefork.git
+   cd notefork
+   ```
+2. Install frontend dependencies:
+   ```sh
+   pnpm install
+   ```
+3. Launch in development mode:
+   ```sh
+   pnpm tauri dev
+   ```
+4. Or build a standalone macOS `.app` / `.dmg` bundle:
+   ```sh
+   pnpm tauri build
+   ```
+
+### macOS Accessibility Permission
+
+To let NoteFork automatically paste compiled feedback into Ghostty or Antigravity (`Cmd+V` via Accessibility APIs):
+
+1. Open **System Settings → Privacy & Security → Accessibility**.
+2. Enable **NoteFork** (or your terminal app when running via `pnpm tauri dev`).
+3. If permission is not granted, NoteFork safely degrades to **Copy to Clipboard** without losing your draft comments.
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- USAGE EXAMPLES -->
+## Usage
+
+### Summon & Navigate
+
+- Press **`Option+Space`** (configurable in **Settings**) from anywhere on macOS to toggle the floating overlay.
+- When summoned from **Ghostty** or **Antigravity**, NoteFork inspects the active session and automatically switches to it.
+- Use the **session dropdown** to filter by harness (`All / Claude / Codex / AGY`) or search by session title, workspace path, or branch label.
+- Use the left **Turn Outline** (newest-first) to inspect token context fullness / cache hit rates and jump straight to any historical turn.
+
+### Inline Review Comments
+
+1. Expand any turn and highlight a sentence or code snippet in the assistant's reply.
+2. Write your review comment in the popover and press **`⌘↵`** to save.
+3. Repeat across as many paragraphs or turns as needed—inline superscript highlights stay bidirectionally synced with the right-hand **Draft Comments** sidebar.
+4. Optionally add a closing note, then press **`⌘↵`** (or click **Send Feedback**) to format and paste all comments into your active harness.
+   - **Auto-press Enter** is off by default so you can always review before submitting.
+   - A **Session Mismatch Guard** warns you if you switched to a different session than the one currently active in your terminal/app.
+
+### Non-Destructive Branching
+
+1. Click **Branch from Turn #N** on any turn header.
+2. Give the branch a label and optional notes.
+3. Choose options as needed:
+   - **Context pruning** (Claude Code & Codex): uncheck noisy middle turns (pre-compaction turns are automatically locked to keep JSONL valid).
+   - **Git worktree isolation** (Claude Code & Codex): isolate code changes in a companion worktree from either your current working tree or a recent commit, managed under the **Worktrees** drawer.
+   - **Opening prompt**: copied automatically to clipboard for one-keystroke paste once the new session opens.
+4. Track and switch between sibling/child branches in the left **Branch Tree**, with duplicate-writer detection so NoteFork never launches two terminals on the same session.
+
+### Development & Testing
+
+```sh
+# Frontend unit tests (Vitest + React Testing Library)
+pnpm test
+
+# TypeScript check + Vite production bundle
+pnpm build
+
+# Rust backend unit tests (adapters, SQLite store, git worktrees, watcher, commands)
+cd src-tauri && cargo test
+```
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- ROADMAP -->
+## Roadmap
+
+- [x] V1 Core: macOS global-hotkey overlay (`Option+Space`) & menu bar mode
+- [x] V1 Core: Read-only adapters for Claude Code, Codex, and Antigravity
+- [x] V1 Core: Google Docs-style inline annotations with bidirectional highlight anchoring
+- [x] V1 Core: Native JSONL branching (Claude/Codex), context pruning, and git worktree isolation
+- [x] V1 Core: Antigravity `/fork` & prose context handoff with pending-link association
+- [x] V1 Core: Streaming Rust parser, LRU cache, windowed turns, and lazy step/image loading
+- [x] V1 Core: English & 中文 interface toggle
+- [ ] GitHub Actions CI + signed & notarized macOS `.dmg` releases (Universal / Apple Silicon + Intel)
+- [ ] Homebrew Cask distribution (`brew install --cask notefork`)
+- [ ] Tauri Auto-Updater support
+- [ ] Additional terminal drivers (iTerm2, WezTerm, Warp, Terminal.app)
+- [ ] Additional harness adapters (Cursor, OpenCode)
+
+See the [open issues](https://github.com/wenzhang1/notefork/issues) for a full list of proposed features and known issues.
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- CONTRIBUTING -->
+## Contributing
+
+Contributions are what make the open source community such an amazing place to learn, inspire, and create. Any contributions you make are **greatly appreciated**.
+
+Please read [CONTRIBUTING.md](CONTRIBUTING.md) for development guidelines.
+
+1. Fork the Project
+2. Create your Feature Branch (`git checkout -b feature/amazing-feature`)
+3. Commit your Changes (`git commit -m 'feat: add amazing feature'`)
+4. Push to the Branch (`git push origin feature/amazing-feature`)
+5. Open a Pull Request
+
+### Top contributors
+
+<a href="https://github.com/wenzhang1/notefork/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=wenzhang1/notefork" alt="contrib.rocks image" />
+</a>
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- LICENSE -->
+## License
+
+Distributed under the MIT License. See [`LICENSE`](LICENSE) for more information.
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- CONTACT -->
+## Contact
+
+Zhang Wen - [@wenzhang1](https://github.com/wenzhang1)
+
+Project Link: [https://github.com/wenzhang1/notefork](https://github.com/wenzhang1/notefork)
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- ACKNOWLEDGMENTS -->
+## Acknowledgments
+
+* [Tauri](https://v2.tauri.app/)
+* [Best-README-Template](https://github.com/othneildrew/Best-README-Template)
+* [Img Shields](https://shields.io)
+* [Ghostty](https://ghostty.org/)
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- MARKDOWN LINKS & IMAGES -->
+[contributors-shield]: https://img.shields.io/github/contributors/wenzhang1/notefork.svg?style=for-the-badge
+[contributors-url]: https://github.com/wenzhang1/notefork/graphs/contributors
+[forks-shield]: https://img.shields.io/github/forks/wenzhang1/notefork.svg?style=for-the-badge
+[forks-url]: https://github.com/wenzhang1/notefork/network/members
+[stars-shield]: https://img.shields.io/github/stars/wenzhang1/notefork.svg?style=for-the-badge
+[stars-url]: https://github.com/wenzhang1/notefork/stargazers
+[issues-shield]: https://img.shields.io/github/issues/wenzhang1/notefork.svg?style=for-the-badge
+[issues-url]: https://github.com/wenzhang1/notefork/issues
+[license-shield]: https://img.shields.io/github/license/wenzhang1/notefork.svg?style=for-the-badge
+[license-url]: https://github.com/wenzhang1/notefork/blob/main/LICENSE
+[macos-shield]: https://img.shields.io/badge/macOS-13%2B-000000?style=for-the-badge&logo=apple&logoColor=white
+[macos-url]: https://github.com/wenzhang1/notefork/releases
+[Tauri-badge]: https://img.shields.io/badge/Tauri%202-24C8D8?style=for-the-badge&logo=tauri&logoColor=white
+[Tauri-url]: https://v2.tauri.app/
+[Rust-badge]: https://img.shields.io/badge/Rust-000000?style=for-the-badge&logo=rust&logoColor=white
+[Rust-url]: https://www.rust-lang.org/
+[React-badge]: https://img.shields.io/badge/React%2019-20232A?style=for-the-badge&logo=react&logoColor=61DAFB
+[React-url]: https://react.dev/
+[TypeScript-badge]: https://img.shields.io/badge/TypeScript-3178C6?style=for-the-badge&logo=typescript&logoColor=white
+[TypeScript-url]: https://www.typescriptlang.org/
+[Tailwind-badge]: https://img.shields.io/badge/Tailwind%20CSS%204-06B6D4?style=for-the-badge&logo=tailwindcss&logoColor=white
+[Tailwind-url]: https://tailwindcss.com/
+[SQLite-badge]: https://img.shields.io/badge/SQLite-003B57?style=for-the-badge&logo=sqlite&logoColor=white
+[SQLite-url]: https://www.sqlite.org/

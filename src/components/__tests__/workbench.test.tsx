@@ -1,0 +1,1325 @@
+import { StrictMode } from "react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type {
+  Annotation,
+  BranchEdge,
+  DispatchResult,
+  OverlayContext,
+  ReturnBranchResult,
+  SessionDetail,
+  SessionSummary,
+  UserPreferences,
+} from "../../types/domain";
+import { I18nProvider } from "../../i18n";
+
+const { mockInvoke, mockListen, mockIsTauri } = vi.hoisted(() => ({
+  mockInvoke: vi.fn(),
+  mockListen: vi.fn(),
+  mockIsTauri: vi.fn(() => true),
+}));
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: mockInvoke,
+  isTauri: mockIsTauri,
+}));
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: mockListen,
+}));
+
+import { App } from "../../App";
+
+type ListenerHandler = (event: { payload: unknown }) => void;
+
+const basePrefs: UserPreferences = {
+  language: "en",
+  hotkey: "Option+Space",
+  auto_enter: false,
+  feedback_template_en:
+    "Please address the following inline review comments:\n\n{{items}}\n\n{{note}}",
+  feedback_template_zh:
+    "请针对以下内联批注进行调整：\n\n{{items}}\n\n{{note}}",
+  hide_dock_icon: true,
+};
+
+const sessionMain: SessionSummary = {
+  id: "sess-main",
+  harness: "claude",
+  title: "Auth Refactor",
+  cwd: "/Users/dev/project",
+  file_path: "/Users/dev/.claude/projects/project/sess-main.jsonl",
+  updated_at: "2026-12-22T10:00:00Z",
+  turn_count: 2,
+  last_context_tokens: 48000,
+  last_cache_read_tokens: 44160,
+  branch_parent_id: null,
+  branch_label: "main",
+  worktree_path: null,
+};
+
+const sessionChild: SessionSummary = {
+  id: "sess-grpc",
+  harness: "claude",
+  title: "Try gRPC",
+  cwd: "/Users/dev/wt-grpc",
+  file_path: "/Users/dev/.claude/projects/wt-grpc/sess-grpc.jsonl",
+  updated_at: "2026-12-22T10:05:00Z",
+  turn_count: 1,
+  last_context_tokens: 24000,
+  last_cache_read_tokens: 18000,
+  branch_parent_id: "sess-main",
+  branch_label: "try-grpc",
+  worktree_path: "/Users/dev/wt-grpc",
+};
+
+const branchEdges: BranchEdge[] = [
+  {
+    child_session_id: "sess-grpc",
+    parent_session_id: "sess-main",
+    parent_turn_id: "turn-1",
+    parent_turn_index: 1,
+    harness: "claude",
+    branch_kind: "native_fork",
+    label: "try-grpc",
+    notes: "Benchmark protobuf overhead",
+    worktree_path: "/Users/dev/wt-grpc",
+    git_base_ref: "HEAD",
+    created_at: "2026-12-22T10:02:00Z",
+  },
+];
+
+const mainDetail: SessionDetail = {
+  summary: sessionMain,
+  is_git_repo: true,
+  git_repo_root: "/Users/dev/project",
+  turns: [
+    {
+      id: "turn-1",
+      index: 1,
+      user_text: "Analyze auth session architecture",
+      assistant_blocks: [
+        { kind: "thinking", text: "Evaluating Redis vs stateless JWT trade-offs." },
+        {
+          kind: "tool_call",
+          tool_call: {
+            id: "tc-1",
+            name: "read_file",
+            input_summary: "src/auth/session.rs",
+            output_summary: "Loaded 120 lines",
+            is_error: false,
+          },
+        },
+        {
+          kind: "tool_call",
+          tool_call: {
+            id: "tc-2",
+            name: "grep_search",
+            input_summary: "SessionStore",
+            output_summary: "3 matches found",
+            is_error: false,
+          },
+        },
+        {
+          kind: "text",
+          text: "I inspected the existing auth module before drafting the plan.",
+          is_intermediate: true,
+        },
+        {
+          kind: "text",
+          text: "## Migration Plan\n\nFirst, we use Redis sessions for revocation and process callbacks via an async queue.",
+          is_intermediate: false,
+        },
+      ],
+      assistant_markdown:
+        "## Migration Plan\n\nFirst, we use Redis sessions for revocation and process callbacks via an async queue.",
+      headings: ["Migration Plan"],
+      thinking: "Evaluating Redis vs stateless JWT trade-offs.",
+      tool_calls: [
+        {
+          id: "tc-1",
+          name: "read_file",
+          input_summary: "src/auth/session.rs",
+          output_summary: "Loaded 120 lines",
+          is_error: false,
+        },
+        {
+          id: "tc-2",
+          name: "grep_search",
+          input_summary: "SessionStore",
+          output_summary: "3 matches found",
+          is_error: false,
+        },
+      ],
+      timestamp: "2026-12-22T10:00:00Z",
+      last_context_tokens: 48000,
+      last_cache_read_tokens: 44160,
+      total_output_tokens: 950,
+      is_before_compaction: false,
+      is_truncated: false,
+      native_anchor_id: "uuid-1",
+    },
+  ],
+};
+
+const childDetail: SessionDetail = {
+  summary: sessionChild,
+  is_git_repo: true,
+  git_repo_root: "/Users/dev/project",
+  turns: [
+    {
+      id: "turn-c1",
+      index: 1,
+      user_text: "Try gRPC instead of REST",
+      assistant_blocks: [
+        {
+          kind: "text",
+          text: "Here is the gRPC service proto sketch.",
+          is_intermediate: false,
+        },
+      ],
+      assistant_markdown: "Here is the gRPC service proto sketch.",
+      headings: [],
+      thinking: null,
+      tool_calls: [],
+      timestamp: "2026-12-22T10:05:00Z",
+      last_context_tokens: 24000,
+      last_cache_read_tokens: 18000,
+      total_output_tokens: 420,
+      is_before_compaction: false,
+      is_truncated: false,
+      native_anchor_id: "uuid-c1",
+    },
+  ],
+};
+
+const draftAnnotation: Annotation = {
+  id: "ann-1",
+  session_id: "sess-main",
+  turn_id: "turn-1",
+  quote: "use Redis sessions",
+  prefix: "First, we ",
+  suffix: " for revocation and process",
+  start_offset: 25,
+  end_offset: 43,
+  body: "Can we use stateless JWT instead?",
+  status: "draft",
+  batch_id: null,
+  created_at: "2026-12-22T10:01:00Z",
+  sent_at: null,
+};
+
+const defaultOverlayContext: OverlayContext = {
+  summoned_app: {
+    bundle_id: "com.mitchellh.ghostty",
+    pid: 4242,
+    name: "Ghostty",
+  },
+  summoned_session_id: "sess-main",
+  accessibility_trusted: true,
+};
+
+let eventHandlers: Record<string, ListenerHandler>;
+
+interface MockOptions {
+  sessions?: SessionSummary[];
+  edges?: BranchEdge[];
+  annotationsBySession?: Record<string, Annotation[]>;
+  overlayContext?: OverlayContext;
+  prefs?: UserPreferences;
+  dispatchResult?: DispatchResult;
+  returnResult?: ReturnBranchResult;
+  handlers?: Record<string, (args?: Record<string, unknown>) => unknown>;
+}
+
+function setupMockBackend(opts: MockOptions = {}) {
+  const sessions = opts.sessions ?? [sessionMain, sessionChild];
+  const edges = opts.edges ?? branchEdges;
+  const annotationsBySession = opts.annotationsBySession ?? {
+    "sess-main": [draftAnnotation],
+    "sess-grpc": [],
+  };
+  const overlayContext = opts.overlayContext ?? defaultOverlayContext;
+  const prefs = opts.prefs ?? basePrefs;
+
+  mockInvoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+    if (opts.handlers && cmd in opts.handlers) {
+      return opts.handlers[cmd](args);
+    }
+    switch (cmd) {
+      case "list_sessions":
+        return sessions;
+      case "list_sessions_page": {
+        const harness = args?.harness ? String(args.harness) : null;
+        const search = args?.search ? String(args.search).trim().toLowerCase() : "";
+        const offset = Number(args?.offset ?? 0);
+        const limit = Number(args?.limit ?? 10);
+        const filtered = sessions.filter((s) => {
+          if (harness && s.harness !== harness) return false;
+          if (
+            search &&
+            !s.title.toLowerCase().includes(search) &&
+            !s.cwd.toLowerCase().includes(search)
+          ) {
+            return false;
+          }
+          return true;
+        });
+        const slice = filtered.slice(offset, offset + limit);
+        return {
+          sessions: slice,
+          total: filtered.length,
+          has_more: offset + slice.length < filtered.length,
+        };
+      }
+      case "get_session_detail":
+        return args?.file_path === sessionChild.file_path ? childDetail : mainDetail;
+      case "list_annotations": {
+        const sid = String(args?.session_id ?? "");
+        return annotationsBySession[sid] ?? [];
+      }
+      case "list_branch_edges":
+        return edges;
+      case "list_pending_links":
+        return [];
+      case "get_preferences_cmd":
+        return prefs;
+      case "save_preferences_cmd":
+        return undefined;
+      case "get_overlay_context":
+        return overlayContext;
+      case "save_annotation":
+        return undefined;
+      case "delete_annotation":
+        return undefined;
+      case "dispatch_feedback_cmd":
+        return (
+          opts.dispatchResult ?? {
+            status: "sent",
+            message: "Feedback pasted into Ghostty.",
+            target_app: "Ghostty",
+            copied_to_clipboard: true,
+            batch_id: "batch-1",
+          }
+        );
+      case "return_to_branch_cmd":
+        return (
+          opts.returnResult ?? {
+            already_running: true,
+            activated_app: "Ghostty",
+            copied_identifier: null,
+            message:
+              "This branch session is already running in Ghostty — switched to Ghostty to avoid duplicate writers.",
+          }
+        );
+      case "open_accessibility_settings_cmd":
+        return undefined;
+      case "hide_overlay_cmd":
+        return undefined;
+      default:
+        return undefined;
+    }
+  });
+}
+
+function renderWorkbench() {
+  return render(
+    <I18nProvider initialLang="en">
+      <App />
+    </I18nProvider>,
+  );
+}
+
+describe("Workbench UI", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    eventHandlers = {};
+    mockIsTauri.mockReturnValue(true);
+    mockListen.mockImplementation(async (eventName: string, handler: ListenerHandler) => {
+      eventHandlers[eventName] = handler;
+      return () => {
+        delete eventHandlers[eventName];
+      };
+    });
+    setupMockBackend();
+  });
+
+  it("renders_three_columns_in_english_by_default_and_toggles_to_chinese", async () => {
+    const user = userEvent.setup();
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByText("Branch Tree")).toBeInTheDocument();
+      expect(screen.getByText(/Turn Outline \(1\)/)).toBeInTheDocument();
+      expect(screen.getByText(/Draft Comments \(1\)/)).toBeInTheDocument();
+      expect(screen.getByText("Migration Plan", { selector: "h2" })).toBeInTheDocument();
+    });
+    expect(screen.getByRole("button", { name: "Worktrees" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Settings" })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /EN \/ 中文/ }));
+
+    await waitFor(() => {
+      expect(screen.getByText("分支树")).toBeInTheDocument();
+    });
+    expect(screen.getByText(/对话大纲 \(1\)/)).toBeInTheDocument();
+    expect(screen.getByText(/待发送批注 \(1\)/)).toBeInTheDocument();
+    expect(mockInvoke).toHaveBeenCalledWith("save_preferences_cmd", {
+      prefs: expect.objectContaining({ language: "zh" }),
+    });
+    // Toggling language must not re-fetch session detail or re-register Tauri listeners
+    const detailCalls = mockInvoke.mock.calls.filter(([cmd]) => cmd === "get_session_detail");
+    expect(detailCalls).toHaveLength(1);
+    expect(mockListen).toHaveBeenCalledTimes(3);
+  });
+
+  it("displays_turn_context_fullness_and_collapsed_tools", async () => {
+    const user = userEvent.setup();
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getAllByText("48k ctx · 92% cache").length).toBeGreaterThanOrEqual(1);
+    });
+
+    // Tool call details should be collapsed by default
+    expect(screen.queryByText("src/auth/session.rs")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Evaluating Redis vs stateless JWT trade-offs."),
+    ).not.toBeInTheDocument();
+
+    // Expand the tool calls / thinking pill
+    const pill = screen.getByRole("button", { name: /2 tool calls/i });
+    expect(pill).toHaveAttribute("aria-expanded", "false");
+    await user.click(pill);
+
+    expect(pill).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("src/auth/session.rs")).toBeInTheDocument();
+    expect(screen.getByText("SessionStore")).toBeInTheDocument();
+    expect(
+      screen.getByText("Evaluating Redis vs stateless JWT trade-offs."),
+    ).toBeInTheDocument();
+  });
+
+  it("draft_sidebar_defaults_auto_enter_off_and_shows_mismatch_guard", async () => {
+    const user = userEvent.setup();
+    setupMockBackend({
+      overlayContext: {
+        ...defaultOverlayContext,
+        summoned_session_id: "sess-grpc",
+      },
+    });
+
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByText("Branch Tree")).toBeInTheDocument();
+    });
+
+    const autoEnter = screen.getByRole("checkbox", { name: /Auto-press Enter/i });
+    expect(autoEnter).not.toBeChecked();
+
+    // Switch back to sess-main so selectedSession.id !== summoned_session_id
+    await user.click(screen.getByRole("button", { name: /main/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Draft Comments \(1\)/)).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /Send to Ghostty/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText("Session mismatch detected")).toBeInTheDocument();
+    });
+    expect(screen.getByRole("button", { name: "Copy to Clipboard" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Paste Anyway" })).toBeInTheDocument();
+    expect(mockInvoke).not.toHaveBeenCalledWith(
+      "dispatch_feedback_cmd",
+      expect.anything(),
+    );
+
+    // Clicking Paste Anyway forces dispatch with auto_enter = false
+    await user.click(screen.getByRole("button", { name: "Paste Anyway" }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "dispatch_feedback_cmd",
+        expect.objectContaining({
+          session_id: "sess-main",
+          auto_enter: false,
+          force_paste: true,
+        }),
+      );
+    });
+  });
+
+  it("accessibility_missing_preserves_draft_comments_and_shows_settings_action", async () => {
+    const user = userEvent.setup();
+    setupMockBackend({
+      dispatchResult: {
+        status: "accessibility_missing",
+        message: "Accessibility permission required.",
+        target_app: "Ghostty",
+        copied_to_clipboard: true,
+        batch_id: null,
+      },
+    });
+
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByText(/Draft Comments \(1\)/)).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /Send to Ghostty/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("Accessibility permission required for auto-paste"),
+      ).toBeInTheDocument();
+    });
+
+    // Draft comment remains intact in queue
+    expect(screen.getByText(/Draft Comments \(1\)/)).toBeInTheDocument();
+    expect(screen.getByText("Can we use stateless JWT instead?")).toBeInTheDocument();
+
+    const openBtn = screen.getByRole("button", {
+      name: "Open Accessibility Settings",
+    });
+    await user.click(openBtn);
+    expect(mockInvoke).toHaveBeenCalledWith(
+      "open_accessibility_settings_cmd",
+      undefined,
+    );
+  });
+
+  it("return_to_branch_surfaces_duplicate_writer_toast", async () => {
+    const user = userEvent.setup();
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Return to Branch/i })).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /Return to Branch/i }));
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("return_to_branch_cmd", {
+        harness: "claude",
+        session_id: "sess-main",
+        cwd: "/Users/dev/project",
+        title: "Auth Refactor",
+      });
+    });
+    expect(
+      screen.getByText(
+        "This branch session is already running in Ghostty — switched to Ghostty to avoid duplicate writers.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("links_persistent_superscript_highlight_and_draft_card_bidirectionally", async () => {
+    const user = userEvent.setup();
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByText("Migration Plan", { selector: "h2" })).toBeInTheDocument();
+    });
+
+    const badge = await screen.findByText("₁");
+    expect(badge).toBeInTheDocument();
+
+    const draftSection = screen.getByText(/Draft Comments \(1\)/).closest("aside");
+    expect(draftSection).not.toBeNull();
+    const locateBtn = within(draftSection as HTMLElement).getByRole("button", {
+      name: "Locate",
+    });
+    await user.click(locateBtn);
+
+    const updatedBadge = screen.getByText("₁");
+    const mark =
+      updatedBadge.previousElementSibling ??
+      document.querySelector("mark.nf-highlight");
+    expect(mark).toHaveClass("nf-highlight-active");
+
+    // Clicking the superscript badge keeps the highlight active & linked back
+    await user.click(updatedBadge);
+    expect(
+      screen.getByText("₁").previousElementSibling,
+    ).toHaveClass("nf-highlight-active");
+  });
+
+  it("escape_closes_mismatch_guard_before_hiding_overlay", async () => {
+    const user = userEvent.setup();
+    setupMockBackend({
+      overlayContext: {
+        ...defaultOverlayContext,
+        summoned_session_id: "sess-grpc",
+      },
+    });
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /main/i })).toBeInTheDocument();
+    });
+    await user.click(screen.getByRole("button", { name: /main/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Draft Comments \(1\)/)).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /Send to Ghostty/i }));
+    await waitFor(() => {
+      expect(screen.getByText("Session mismatch detected")).toBeInTheDocument();
+    });
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByText("Session mismatch detected")).not.toBeInTheDocument();
+    });
+    expect(mockInvoke).not.toHaveBeenCalledWith("hide_overlay_cmd", undefined);
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("hide_overlay_cmd", undefined);
+    });
+  });
+
+  it("live_session_updated_refreshes_detail_without_losing_draft_comments", async () => {
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByText("Can we use stateless JWT instead?")).toBeInTheDocument();
+    });
+
+    const getDetailCallsBefore = mockInvoke.mock.calls.filter(
+      ([cmd]) => cmd === "get_session_detail",
+    ).length;
+
+    await act(async () => {
+      eventHandlers["session-updated"]?.({
+        payload: {
+          harness: "claude",
+          session_id: "sess-main",
+          path: sessionMain.file_path,
+        },
+      });
+    });
+
+    await waitFor(() => {
+      const getDetailCallsAfter = mockInvoke.mock.calls.filter(
+        ([cmd]) => cmd === "get_session_detail",
+      ).length;
+      expect(getDetailCallsAfter).toBeGreaterThan(getDetailCallsBefore);
+    });
+    expect(screen.getByText("Can we use stateless JWT instead?")).toBeInTheDocument();
+  });
+
+  it("cleans_up_deferred_event_listeners_under_strict_mode", async () => {
+    let resolveFirstMount!: (fn: () => void) => void;
+    const firstMountUnlisten = vi.fn();
+    const secondMountUnlistens: ReturnType<typeof vi.fn>[] = [];
+    let callCount = 0;
+
+    mockListen.mockImplementation(async (eventName: string, handler: ListenerHandler) => {
+      eventHandlers[eventName] = handler;
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise<() => void>((resolve) => {
+          resolveFirstMount = resolve;
+        });
+      }
+      const unlisten = vi.fn();
+      secondMountUnlistens.push(unlisten);
+      return unlisten;
+    });
+
+    const { unmount } = render(
+      <StrictMode>
+        <I18nProvider initialLang="en">
+          <App />
+        </I18nProvider>
+      </StrictMode>,
+    );
+
+    await waitFor(() => {
+      expect(secondMountUnlistens.length).toBeGreaterThanOrEqual(3);
+    });
+
+    // Resolve first mount's deferred listen() after StrictMode already ran its cleanup.
+    await act(async () => {
+      resolveFirstMount(firstMountUnlisten);
+    });
+
+    await waitFor(() => {
+      expect(firstMountUnlisten).toHaveBeenCalledTimes(1);
+    });
+    // Second mount's listeners stay active until unmount.
+    for (const fn of secondMountUnlistens) {
+      expect(fn).not.toHaveBeenCalled();
+    }
+
+    unmount();
+    for (const fn of secondMountUnlistens) {
+      expect(fn).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("keeps_earlier_start_highlight_when_ranges_overlap", async () => {
+    const earlierAnn: Annotation = {
+      ...draftAnnotation,
+      id: "ann-earlier",
+      quote: "use Redis sessions",
+      prefix: "First, we ",
+      suffix: " for revocation",
+      start_offset: 87,
+      end_offset: 105,
+    };
+    const laterOverlappingAnn: Annotation = {
+      ...draftAnnotation,
+      id: "ann-later",
+      quote: "Redis sessions for",
+      prefix: "First, we use ",
+      suffix: " revocation and",
+      start_offset: 91,
+      end_offset: 109,
+    };
+
+    setupMockBackend({
+      annotationsBySession: {
+        "sess-main": [laterOverlappingAnn, earlierAnn],
+        "sess-grpc": [],
+      },
+    });
+
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByText("Migration Plan", { selector: "h2" })).toBeInTheDocument();
+    });
+
+    await waitFor(() => {
+      const marks = document.querySelectorAll("mark.nf-highlight");
+      expect(marks).toHaveLength(1);
+      expect(marks[0]).toHaveAttribute("data-nf-mark", "ann-earlier");
+      expect(marks[0].textContent).toBe("use Redis sessions");
+    });
+  });
+
+  it("scopes_multi_block_annotations_with_turn_wide_offsets_without_duplicates", async () => {
+    const user = userEvent.setup();
+    const repeatedDetail: SessionDetail = {
+      summary: sessionMain,
+      is_git_repo: true,
+      git_repo_root: "/Users/dev/project",
+      turns: [
+        {
+          ...mainDetail.turns[0],
+          assistant_blocks: [
+            { kind: "text", text: "We could use Redis here.", is_intermediate: true },
+            { kind: "text", text: "We could use Redis here.", is_intermediate: false },
+          ],
+        },
+      ],
+    };
+    mockInvoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_session_detail") return repeatedDetail;
+      if (cmd === "list_sessions") return [sessionMain];
+      if (cmd === "list_annotations") return [];
+      if (cmd === "list_branch_edges") return [];
+      if (cmd === "list_pending_links") return [];
+      if (cmd === "get_preferences_cmd") return basePrefs;
+      if (cmd === "get_overlay_context") return defaultOverlayContext;
+      if (cmd === "save_annotation") return undefined;
+      void args;
+      return undefined;
+    });
+
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(document.querySelectorAll("[data-turn-prose='turn-1']")).toHaveLength(2);
+    });
+
+    const blocks = document.querySelectorAll("[data-turn-prose='turn-1']");
+    const secondBlock = blocks[1] as HTMLElement;
+    const textNode = secondBlock.querySelector("p")!.firstChild!;
+    const range = document.createRange();
+    range.setStart(textNode, 9);
+    range.setEnd(textNode, 18); // "use Redis"
+
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    fireEvent.mouseUp(secondBlock);
+
+    const dialog = await screen.findByRole("dialog", { name: "Add Comment" });
+    await user.type(within(dialog).getByRole("textbox"), "Comment on second block");
+    await user.click(within(dialog).getByRole("button", { name: /Save/ }));
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "save_annotation",
+        expect.objectContaining({
+          ann: expect.objectContaining({
+            quote: "use Redis",
+            // block 0 ("We could use Redis here." = 24 chars) + "\n" (1) + local start (9) = 34
+            start_offset: 34,
+            end_offset: 43,
+          }),
+        }),
+      );
+    });
+
+    // Only block 1 should carry the highlight and badge — zero duplicates in block 0.
+    expect(blocks[0].querySelectorAll("mark.nf-highlight")).toHaveLength(0);
+    expect(blocks[0].querySelectorAll("sup.nf-highlight-badge")).toHaveLength(0);
+    expect(blocks[1].querySelectorAll("mark.nf-highlight")).toHaveLength(1);
+    expect(blocks[1].querySelectorAll("sup.nf-highlight-badge")).toHaveLength(1);
+  });
+
+  it("ignores_codeblock_copy_button_text_and_closes_unfocused_popover_on_escape", async () => {
+    const user = userEvent.setup();
+    const codeDetail: SessionDetail = {
+      summary: sessionMain,
+      is_git_repo: true,
+      git_repo_root: "/Users/dev/project",
+      turns: [
+        {
+          ...mainDetail.turns[0],
+          assistant_blocks: [
+            {
+              kind: "text",
+              text: "```ts\nconst x = 1;\n```\n\nReview target phrase here.",
+              is_intermediate: false,
+            },
+          ],
+        },
+      ],
+    };
+    const codeAnn: Annotation = {
+      ...draftAnnotation,
+      id: "ann-after-code",
+      quote: "target phrase",
+      prefix: "Review ",
+      suffix: " here.",
+      start_offset: 20,
+      end_offset: 33,
+    };
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_session_detail") return codeDetail;
+      if (cmd === "list_sessions") return [sessionMain];
+      if (cmd === "list_annotations") return [codeAnn];
+      if (cmd === "list_branch_edges") return [];
+      if (cmd === "list_pending_links") return [];
+      if (cmd === "get_preferences_cmd") return basePrefs;
+      if (cmd === "get_overlay_context") return defaultOverlayContext;
+      return undefined;
+    });
+
+    renderWorkbench();
+
+    await waitFor(() => {
+      const mark = document.querySelector("mark.nf-highlight");
+      expect(mark?.textContent).toBe("target phrase");
+    });
+
+    // Click Copy so button text changes from "Copy" to "Copied" (different length).
+    await user.click(screen.getByRole("button", { name: "Copy" }));
+    expect(screen.getByRole("button", { name: "Copied" })).toBeInTheDocument();
+    expect(document.querySelector("mark.nf-highlight")?.textContent).toBe(
+      "target phrase",
+    );
+
+    // Open CommentPopover, blur focus away to document.body, press Escape.
+    const block = document.querySelector("[data-turn-prose='turn-1']") as HTMLElement;
+    const pText = Array.from(block.querySelectorAll("p")).find((p) =>
+      p.textContent?.includes("Review "),
+    )!.firstChild!;
+    const range = document.createRange();
+    range.setStart(pText, 0);
+    range.setEnd(pText, 6); // "Review"
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    fireEvent.mouseUp(block);
+
+    await screen.findByRole("dialog", { name: "Add Comment" });
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Add Comment" }),
+      ).not.toBeInTheDocument();
+    });
+    expect(mockInvoke).not.toHaveBeenCalledWith("hide_overlay_cmd", undefined);
+  });
+
+  it("clears_extra_note_on_session_switch_and_syncs_selected_session_on_update", async () => {
+    const user = userEvent.setup();
+    setupMockBackend();
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("Extra note (optional)")).toBeInTheDocument();
+    });
+
+    const noteInput = screen.getByLabelText("Extra note (optional)");
+    await user.type(noteInput, "Note for main session");
+    expect(noteInput).toHaveValue("Note for main session");
+
+    // Manual session switch clears extraNote.
+    await user.click(screen.getByRole("button", { name: /try-grpc/i }));
+    await waitFor(() => {
+      expect(screen.getByLabelText("Extra note (optional)")).toHaveValue("");
+    });
+
+    // Type a note on child session, then overlay-summoned switches back to main -> clears extraNote.
+    await user.type(screen.getByLabelText("Extra note (optional)"), "Child-only note");
+    expect(screen.getByLabelText("Extra note (optional)")).toHaveValue("Child-only note");
+    await act(async () => {
+      eventHandlers["overlay-summoned"]?.({
+        payload: {
+          summoned_app: {
+            bundle_id: "com.mitchellh.ghostty",
+            pid: 4242,
+            name: "Ghostty",
+          },
+          summoned_session_id: "sess-main",
+          accessibility_trusted: true,
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByLabelText("Extra note (optional)")).toHaveValue("");
+    });
+
+    // Keep an extra note while the SAME session updates -> syncs title/branch_label without clearing note.
+    await user.type(screen.getByLabelText("Extra note (optional)"), "Keep during refresh");
+    const prevImpl = mockInvoke.getMockImplementation()!;
+    const renamedSessions = [
+      {
+        ...sessionMain,
+        title: "Auth Refactor (Renamed)",
+        branch_label: "main-v2",
+      },
+      sessionChild,
+    ];
+    mockInvoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "list_sessions") {
+        return renamedSessions;
+      }
+      if (cmd === "list_sessions_page") {
+        return {
+          sessions: renamedSessions,
+          total: renamedSessions.length,
+          has_more: false,
+        };
+      }
+      return prevImpl(cmd, args);
+    });
+    await act(async () => {
+      eventHandlers["session-updated"]?.({
+        payload: {
+          harness: "claude",
+          session_id: "sess-main",
+          path: sessionMain.file_path,
+        },
+      });
+    });
+
+    const header = document.querySelector("header")!;
+    await waitFor(() => {
+      expect(within(header).getByText("Auth Refactor (Renamed)")).toBeInTheDocument();
+      expect(within(header).getByText("main-v2")).toBeInTheDocument();
+    });
+    expect(screen.getByLabelText("Extra note (optional)")).toHaveValue("Keep during refresh");
+  });
+
+  it("triggers_mismatch_guard_when_summoned_app_has_no_matched_session_id", async () => {
+    const user = userEvent.setup();
+    setupMockBackend({
+      overlayContext: {
+        summoned_app: {
+          bundle_id: "com.apple.finder",
+          pid: 555,
+          name: "Finder",
+        },
+        summoned_session_id: null,
+        accessibility_trusted: true,
+      },
+    });
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByText(/Draft Comments \(1\)/)).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /Send to Finder/i }));
+    await waitFor(() => {
+      expect(screen.getByText("Session mismatch detected")).toBeInTheDocument();
+    });
+    expect(mockInvoke).not.toHaveBeenCalledWith("dispatch_feedback_cmd", expect.anything());
+  });
+
+  it("loads_ten_sessions_initially_and_appends_next_ten_on_scroll_to_bottom", async () => {
+    const user = userEvent.setup();
+    const allFifteen: SessionSummary[] = Array.from({ length: 15 }, (_, idx) => ({
+      id: `sess-page-${idx + 1}`,
+      harness: "codex",
+      title: `Codex Session #${idx + 1}`,
+      cwd: "/tmp/codex",
+      file_path: `/tmp/codex/s${idx + 1}.jsonl`,
+      updated_at: `2026-12-22T01:${String(59 - idx).padStart(2, "0")}:00Z`,
+      turn_count: 1,
+      last_context_tokens: 10000,
+      last_cache_read_tokens: 9000,
+      branch_parent_id: null,
+      branch_label: null,
+      worktree_path: null,
+    }));
+
+    setupMockBackend({
+      sessions: allFifteen,
+      handlers: {
+        list_sessions_page: (args) => {
+          const offset = Number(args?.offset ?? 0);
+          const limit = Number(args?.limit ?? 10);
+          const slice = allFifteen.slice(offset, offset + limit);
+          return {
+            sessions: slice,
+            total: allFifteen.length,
+            has_more: offset + slice.length < allFifteen.length,
+          };
+        },
+      },
+    });
+
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("list_sessions_page", {
+        harness: null,
+        offset: 0,
+        limit: 10,
+        search: null,
+      });
+    });
+
+    // Open session picker dropdown
+    const pickerButton = await screen.findByRole("button", {
+      name: /Codex Session #1/i,
+    });
+    await user.click(pickerButton);
+
+    const listEl = await screen.findByTestId("session-picker-list");
+    expect(within(listEl).getByText("Codex Session #10")).toBeInTheDocument();
+    expect(within(listEl).queryByText("Codex Session #11")).not.toBeInTheDocument();
+    expect(within(listEl).getByText("Showing 10 of 15")).toBeInTheDocument();
+
+    // Simulate scrolling near the bottom of the dropdown list
+    Object.defineProperty(listEl, "scrollHeight", { value: 600, configurable: true });
+    Object.defineProperty(listEl, "clientHeight", { value: 280, configurable: true });
+    Object.defineProperty(listEl, "scrollTop", { value: 310, configurable: true });
+    fireEvent.scroll(listEl);
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("list_sessions_page", {
+        harness: null,
+        offset: 10,
+        limit: 10,
+        search: null,
+      });
+    });
+
+    await waitFor(() => {
+      expect(within(listEl).getByText("Codex Session #11")).toBeInTheDocument();
+      expect(within(listEl).getByText("Codex Session #15")).toBeInTheDocument();
+    });
+  });
+
+  it("loads_latest_turn_window_prepends_earlier_turns_and_lazily_expands_steps", async () => {
+    const user = userEvent.setup();
+    const twentyFiveTurns = Array.from({ length: 25 }, (_, idx) => ({
+      id: `turn-big-${idx + 1}`,
+      index: idx + 1,
+      user_text: `Question #${idx + 1}`,
+      assistant_blocks: [
+        {
+          kind: "text" as const,
+          text: `Answer body for turn ${idx + 1}.`,
+          is_intermediate: false,
+        },
+      ],
+      assistant_markdown: `Answer body for turn ${idx + 1}.`,
+      headings: [],
+      thinking: null,
+      tool_calls: [],
+      timestamp: `2026-12-22T01:${String(idx).padStart(2, "0")}:00Z`,
+      last_context_tokens: 12000,
+      last_cache_read_tokens: 9000,
+      total_output_tokens: 200,
+      is_before_compaction: false,
+      is_truncated: false,
+      native_anchor_id: `anchor-${idx + 1}`,
+      thinking_count: idx === 24 ? 1 : 0,
+      tool_call_count: idx === 24 ? 2 : 0,
+      steps_lazy: idx === 24,
+    }));
+
+    const fullOutline = twentyFiveTurns.map((turn) => ({
+      id: turn.id,
+      index: turn.index,
+      user_text: turn.user_text,
+      headings: turn.headings,
+      timestamp: turn.timestamp,
+      last_context_tokens: turn.last_context_tokens,
+      last_cache_read_tokens: turn.last_cache_read_tokens,
+      total_output_tokens: turn.total_output_tokens,
+      is_before_compaction: turn.is_before_compaction,
+      is_truncated: turn.is_truncated,
+      native_anchor_id: turn.native_anchor_id,
+      thinking_count: turn.thinking_count,
+      tool_call_count: turn.tool_call_count,
+    }));
+
+    setupMockBackend({
+      sessions: [sessionMain],
+      annotationsBySession: { "sess-main": [] },
+      handlers: {
+        get_session_window: (args) => {
+          const limit = Number(args?.limit ?? 15);
+          const focus =
+            args?.focus_turn_index !== null && args?.focus_turn_index !== undefined
+              ? Number(args.focus_turn_index)
+              : null;
+          const endExclusive =
+            args?.end_exclusive !== null && args?.end_exclusive !== undefined
+              ? Number(args.end_exclusive)
+              : null;
+          const total = twentyFiveTurns.length;
+          let start = Math.max(0, total - limit);
+          let end = total;
+          if (focus !== null) {
+            const pos = focus - 1;
+            const half = Math.floor(limit / 2);
+            end = Math.min(total, pos + limit - half);
+            start = Math.max(0, end - limit);
+          } else if (endExclusive !== null) {
+            end = Math.min(total, endExclusive);
+            start = Math.max(0, end - limit);
+          }
+          return {
+            summary: sessionMain,
+            total_turns: total,
+            window_start: start,
+            window_end: end,
+            has_earlier: start > 0,
+            has_later: end < total,
+            outline: fullOutline,
+            turns: twentyFiveTurns.slice(start, end),
+            is_git_repo: true,
+            git_repo_root: "/Users/dev/project",
+          };
+        },
+        get_turn_steps: (args) => ({
+          turn_id: String(args?.turn_id ?? ""),
+          thinkings: ["Lazy loaded reasoning for turn 25"],
+          tool_calls: [
+            {
+              id: "lazy-tc-1",
+              name: "read_file",
+              input_summary: "src/perf.rs",
+              output_summary: "42 lines",
+              is_error: false,
+            },
+            {
+              id: "lazy-tc-2",
+              name: "cargo_test",
+              input_summary: "cargo test",
+              output_summary: "ok",
+              is_error: false,
+            },
+          ],
+        }),
+      },
+    });
+
+    renderWorkbench();
+
+    // Initially loads latest 15 turns (#11..#25), shows TurnOutline newest-first (#25 at top),
+    // and collapses all turns except the latest (#25) until manually expanded.
+    await waitFor(() => {
+      expect(screen.getByText("Turn Outline (25)")).toBeInTheDocument();
+      expect(screen.getByText("Answer body for turn 25.")).toBeInTheDocument();
+    });
+    expect(screen.queryByText("Answer body for turn 24.")).not.toBeInTheDocument();
+    expect(screen.queryByText("Answer body for turn 5.")).not.toBeInTheDocument();
+    expect(screen.getByTestId("load-earlier-turns-btn")).toBeInTheDocument();
+
+    // Manually expanding Turn #24 mounts its Markdown body lazily
+    await user.click(screen.getByTestId("turn-toggle-turn-big-24"));
+    await waitFor(() => {
+      expect(screen.getByText("Answer body for turn 24.")).toBeInTheDocument();
+    });
+
+    // Expand lazy steps on Turn #25 -> calls get_turn_steps on demand
+    const stepsBtn = screen.getByRole("button", { name: /Thinking · 2 tool calls/i });
+    await user.click(stepsBtn);
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("get_turn_steps", {
+        harness: "claude",
+        file_path: sessionMain.file_path,
+        turn_id: "turn-big-25",
+      });
+      expect(screen.getByText("Lazy loaded reasoning for turn 25")).toBeInTheDocument();
+      expect(screen.getByText("src/perf.rs")).toBeInTheDocument();
+    });
+
+    // Click "Load earlier turns (+15)" -> prepends turns #1..#10 (collapsed by default)
+    await user.click(screen.getByTestId("load-earlier-turns-btn"));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("get_session_window", {
+        harness: "claude",
+        file_path: sessionMain.file_path,
+        end_exclusive: 10,
+        limit: 15,
+        focus_turn_index: null,
+      });
+      expect(screen.getByTestId("turn-toggle-turn-big-5")).toBeInTheDocument();
+    });
+    expect(screen.queryByText("Answer body for turn 5.")).not.toBeInTheDocument();
+    await user.click(screen.getByTestId("turn-toggle-turn-big-5"));
+    await waitFor(() => {
+      expect(screen.getByText("Answer body for turn 5.")).toBeInTheDocument();
+    });
+  });
+
+  it("auto_switches_to_summoned_session_even_when_filtered_to_another_harness", async () => {
+    const user = userEvent.setup();
+    const codexSess: SessionSummary = {
+      id: "codex-active-1",
+      harness: "codex",
+      title: "Active Ghostty Codex Session",
+      cwd: "/Users/dev/sports",
+      file_path: "/tmp/codex/active.jsonl",
+      updated_at: "2026-12-22T12:00:00Z",
+      turn_count: 1,
+      last_context_tokens: 40000,
+      last_cache_read_tokens: 35000,
+      branch_parent_id: null,
+      branch_label: null,
+      worktree_path: null,
+    };
+    setupMockBackend({
+      sessions: [sessionMain, codexSess],
+    });
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Auth Refactor/i })).toBeInTheDocument();
+    });
+
+    // User filters dropdown to Claude only
+    await user.click(screen.getByRole("button", { name: /Auth Refactor/i }));
+    await user.click(screen.getByRole("button", { name: "Claude" }));
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // Hotkey summoned from Ghostty running codex -> directly switches to codex-active-1!
+    await act(async () => {
+      eventHandlers["overlay-summoned"]?.({
+        payload: {
+          summoned_app: {
+            bundle_id: "com.mitchellh.ghostty",
+            pid: 9999,
+            name: "Ghostty",
+          },
+          summoned_session_id: codexSess.id,
+          summoned_session: codexSess,
+          accessibility_trusted: true,
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /Active Ghostty Codex Session/i }),
+      ).toBeInTheDocument();
+    });
+  });
+
+  it("renders_user_images_with_lightbox_and_missing_fallback", async () => {
+    const user = userEvent.setup();
+    const detailWithImages: SessionDetail = {
+      ...mainDetail,
+      turns: [
+        {
+          ...mainDetail.turns[0],
+          user_images: [
+            "/tmp/uploaded-screenshot.png",
+            "/var/folders/tmp/expired-shot.png",
+          ],
+        },
+      ],
+    };
+    setupMockBackend({
+      handlers: {
+        get_session_window: () => ({
+          summary: detailWithImages.summary,
+          total_turns: 1,
+          window_start: 0,
+          window_end: 1,
+          has_earlier: false,
+          has_later: false,
+          outline: [
+            {
+              id: detailWithImages.turns[0].id,
+              index: 1,
+              user_text: detailWithImages.turns[0].user_text,
+              headings: detailWithImages.turns[0].headings,
+              timestamp: detailWithImages.turns[0].timestamp,
+              last_context_tokens: detailWithImages.turns[0].last_context_tokens,
+              last_cache_read_tokens: detailWithImages.turns[0].last_cache_read_tokens,
+              total_output_tokens: detailWithImages.turns[0].total_output_tokens,
+              is_before_compaction: false,
+              is_truncated: false,
+              native_anchor_id: "uuid-1",
+            },
+          ],
+          turns: detailWithImages.turns,
+          is_git_repo: true,
+          git_repo_root: "/Users/dev/project",
+        }),
+        read_local_image: (args) => {
+          const p = String(args?.path ?? "");
+          if (p.endsWith("uploaded-screenshot.png")) {
+            return "data:image/png;base64,iVBORw0KGgo=";
+          }
+          return null;
+        },
+      },
+    });
+
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByTestId("turn-user-images")).toBeInTheDocument();
+      expect(screen.getByAltText("Uploaded image 1")).toHaveAttribute(
+        "src",
+        "data:image/png;base64,iVBORw0KGgo=",
+      );
+      expect(
+        screen.getByText(/Image unavailable: expired-shot\.png/i),
+      ).toBeInTheDocument();
+    });
+
+    // Click thumbnail -> opens lightbox; Escape closes it
+    await user.click(screen.getByAltText("Uploaded image 1"));
+    await waitFor(() => {
+      expect(screen.getByTestId("image-lightbox")).toBeInTheDocument();
+    });
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByTestId("image-lightbox")).not.toBeInTheDocument();
+    });
+  });
+});

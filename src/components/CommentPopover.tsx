@@ -1,0 +1,117 @@
+import { useEffect, useRef, useState } from "react";
+import { useI18n } from "../i18n";
+
+export interface CommentPopoverProps {
+  mode: "add" | "edit";
+  quote: string;
+  initialBody?: string;
+  position: { top: number; left: number } | null;
+  onSave: (body: string) => void;
+  onCancel: () => void;
+}
+
+export function CommentPopover({
+  mode,
+  quote,
+  initialBody = "",
+  position,
+  onSave,
+  onCancel,
+}: CommentPopoverProps) {
+  const { t } = useI18n();
+  const [body, setBody] = useState(initialBody);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const onCancelRef = useRef(onCancel);
+  onCancelRef.current = onCancel;
+
+  useEffect(() => {
+    setBody(initialBody);
+  }, [initialBody]);
+
+  useEffect(() => {
+    textareaRef.current?.focus();
+  }, []);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) {
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        onCancelRef.current();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown, true);
+    return () => window.removeEventListener("keydown", handleKeyDown, true);
+  }, []);
+
+  const handleSubmit = () => {
+    const trimmed = body.trim();
+    if (trimmed.length === 0) {
+      return;
+    }
+    onSave(trimmed);
+  };
+
+  const style = position
+    ? {
+        position: "fixed" as const,
+        top: `${Math.max(12, Math.min(window.innerHeight - 230, position.top))}px`,
+        left: `${Math.max(12, Math.min(window.innerWidth - 332, position.left))}px`,
+      }
+    : undefined;
+
+  return (
+    <div
+      data-nf-popover="true"
+      style={style}
+      role="dialog"
+      aria-label={
+        mode === "edit" ? t("commentPopover.editTitle") : t("commentPopover.addTitle")
+      }
+      className="z-50 w-80 rounded-xl border nf-border bg-white p-3 shadow-2xl dark:bg-neutral-900"
+      onMouseUp={(e) => e.stopPropagation()}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+          e.preventDefault();
+          e.stopPropagation();
+          handleSubmit();
+        }
+      }}
+    >
+      <div className="mb-1.5 text-[11px] font-semibold text-neutral-600 dark:text-neutral-300">
+        {mode === "edit" ? t("commentPopover.editTitle") : t("commentPopover.addTitle")}
+      </div>
+      <blockquote className="mb-2 line-clamp-2 border-l-2 border-amber-400/80 pl-2 text-[11.5px] italic text-neutral-500 dark:text-neutral-400">
+        “{quote}”
+      </blockquote>
+      <textarea
+        ref={textareaRef}
+        rows={3}
+        value={body}
+        onChange={(e) => setBody(e.target.value)}
+        placeholder={t("commentPopover.placeholder")}
+        className="w-full resize-none rounded-lg border nf-border bg-neutral-50 px-2.5 py-2 text-xs text-neutral-900 outline-none focus:border-blue-500/60 dark:bg-neutral-800 dark:text-neutral-100"
+      />
+      <div className="mt-2 flex items-center justify-end gap-2">
+        <button
+          type="button"
+          onClick={onCancel}
+          className="rounded-md px-2.5 py-1 text-xs font-medium text-neutral-600 transition-colors hover:bg-black/[0.05] dark:text-neutral-300 dark:hover:bg-white/[0.08]"
+        >
+          {t("commentPopover.cancel")}
+        </button>
+        <button
+          type="button"
+          disabled={body.trim().length === 0}
+          onClick={handleSubmit}
+          className="rounded-md bg-amber-500 px-2.5 py-1 text-xs font-semibold text-white transition-colors hover:bg-amber-600 disabled:cursor-not-allowed disabled:opacity-45"
+        >
+          {t("commentPopover.save")}
+        </button>
+      </div>
+    </div>
+  );
+}
