@@ -18,7 +18,7 @@
   <h3 align="center">NoteFork</h3>
 
   <p align="center">
-    Google Docs-style inline commenting &amp; non-destructive conversation branching for Claude Code, Codex, and Antigravity.
+    Google Docs-style inline commenting &amp; non-destructive conversation branching for Claude Code, Codex, Antigravity, and Cursor.
     <br />
     <strong>English</strong> &middot; <a href="README.zh-CN.md">简体中文</a>
     <br />
@@ -90,6 +90,7 @@
 | **Claude Code** | `~/.claude/projects/**/*.jsonl` | Clipboard + Auto-paste to Ghostty | Native JSONL fork + `claude --resume` | Yes |
 | **Codex** | `~/.codex/sessions/**/*.jsonl` + `state_5.sqlite` | Clipboard + Auto-paste to Ghostty | Native JSONL fork + `codex resume` | Yes |
 | **Antigravity** | `~/.gemini/antigravity/brain/*/transcript.jsonl` + `conversation_summaries.db` | Clipboard + Auto-paste to Antigravity | `/fork` (latest turn) or prose context handoff | V2 |
+| **Cursor / Grok Build** | `~/.cursor/projects/*/agent-transcripts/*/*.jsonl` + `state.vscdb` | Clipboard + Auto-paste to Cursor | Prose context handoff (`Cmd+N` + paste) | V2 |
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 

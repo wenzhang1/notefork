@@ -11,6 +11,7 @@ use crate::models::{HarnessKind, SessionSummary};
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
+pub mod cursor;
 
 #[derive(Debug, Error)]
 pub enum AdapterError {
@@ -190,6 +191,7 @@ pub fn parse_summary_fast(harness: HarnessKind, path: &Path) -> Result<SessionSu
         HarnessKind::Claude => claude::parse_claude_summary_fast(path),
         HarnessKind::Codex => codex::parse_codex_summary_fast(path),
         HarnessKind::Antigravity => antigravity::parse_antigravity_summary_fast(path),
+        HarnessKind::Cursor => cursor::parse_cursor_summary_fast(path),
     }
 }
 

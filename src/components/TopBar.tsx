@@ -28,7 +28,13 @@ export interface TopBarProps {
   onHideOverlay: () => void;
 }
 
-const FILTER_OPTIONS: HarnessFilter[] = ["all", "claude", "codex", "antigravity"];
+const FILTER_OPTIONS: HarnessFilter[] = [
+  "all",
+  "claude",
+  "codex",
+  "antigravity",
+  "cursor",
+];
 
 export const TopBar = memo(function TopBar({
   harnessFilter,
@@ -116,6 +122,8 @@ export const TopBar = memo(function TopBar({
         return t("topBar.filter.codex");
       case "antigravity":
         return t("topBar.filter.antigravity");
+      case "cursor":
+        return t("topBar.filter.cursor");
     }
   };
 
