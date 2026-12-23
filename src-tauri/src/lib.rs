@@ -111,56 +111,100 @@ fn normalize_title_for_match(input: &str) -> String {
     out.trim().to_string()
 }
 
-fn match_session_by_window_hint(
+fn score_texts_against_sessions(
     summaries: &[SessionSummary],
     harness: HarnessKind,
-    hint: &WindowFocusHint,
+    texts: &[String],
+    require_unique: bool,
 ) -> Option<SessionSummary> {
-    let mut candidate_texts: Vec<(bool, String)> = Vec::new();
-    if let Some(ref title) = hint.window_title {
-        let norm = normalize_title_for_match(title);
-        if norm.chars().count() >= 3 {
-            candidate_texts.push((true, norm));
-        }
-    }
-    for text in &hint.visible_texts {
-        let norm = normalize_title_for_match(text);
-        if norm.chars().count() >= 4 {
-            candidate_texts.push((false, norm));
-        }
-    }
-    if candidate_texts.is_empty() {
+    if texts.is_empty() {
         return None;
     }
 
-    // Score each session of `harness`:
-    //   1. Exact normalized match against window_title or visible text
-    //   2. Longest session title contained in window_title / visible text (so "(copied)" beats base title!)
-    let mut best: Option<((u8, usize), &SessionSummary)> = None;
+    let mut matched_ids: Vec<((u8, usize), &SessionSummary)> = Vec::new();
     for summary in summaries.iter().filter(|s| s.harness == harness) {
         let norm_title = normalize_title_for_match(&summary.title);
         let title_chars = norm_title.chars().count();
         if title_chars < 4 {
             continue;
         }
-        for (is_win_title, text) in &candidate_texts {
+        let mut best_tier = 0u8;
+        for text in texts {
             let tier = if *text == norm_title {
-                if *is_win_title { 4 } else { 3 }
+                3
             } else if text.contains(&norm_title) {
-                if *is_win_title { 2 } else { 1 }
+                2
+            } else if let Some(prefix) = text
+                .strip_suffix('…')
+                .or_else(|| text.strip_suffix("..."))
+                .map(str::trim)
+            {
+                if prefix.chars().count() >= 10 && norm_title.starts_with(prefix) {
+                    1
+                } else {
+                    0
+                }
             } else {
                 0
             };
-            if tier == 0 {
-                continue;
+            if tier > best_tier {
+                best_tier = tier;
             }
-            let score = (tier, title_chars);
-            if best.is_none_or(|(best_score, _)| score > best_score) {
-                best = Some((score, summary));
+        }
+        if best_tier > 0 {
+            matched_ids.push(((best_tier, title_chars), summary));
+        }
+    }
+
+    if matched_ids.is_empty() {
+        return None;
+    }
+    if require_unique && matched_ids.len() > 1 {
+        return None;
+    }
+    matched_ids
+        .into_iter()
+        .max_by(|(a, _), (b, _)| a.cmp(b))
+        .map(|(_, s)| s.clone())
+}
+
+fn match_session_by_window_hint(
+    summaries: &[SessionSummary],
+    harness: HarnessKind,
+    hint: &WindowFocusHint,
+) -> Option<SessionSummary> {
+    // 1. Focused window title (highest confidence; skip generic app names).
+    if let Some(ref wt) = hint.window_title {
+        let norm = normalize_title_for_match(wt);
+        if norm.chars().count() >= 4
+            && !matches!(norm.as_str(), "antigravity" | "cursor" | "grok build")
+        {
+            if let Some(hit) = score_texts_against_sessions(summaries, harness, &[norm], false) {
+                return Some(hit);
             }
         }
     }
-    best.map(|(_, s)| s.clone())
+
+    // 2. High-signal active-pane / selected-item texts (excludes unselected sidebar list items).
+    let primary_norm: Vec<String> = hint
+        .primary_texts
+        .iter()
+        .map(|t| normalize_title_for_match(t))
+        .filter(|t| t.chars().count() >= 4)
+        .collect();
+    if let Some(hit) = score_texts_against_sessions(summaries, harness, &primary_norm, false) {
+        return Some(hit);
+    }
+
+    // 3. Fallback to general visible texts ONLY when a single unique session matches
+    //    (prevents unselected sidebar lists containing multiple chats from hijacking the match).
+    let visible_norm: Vec<String> = hint
+        .visible_texts
+        .iter()
+        .map(|t| normalize_title_for_match(t))
+        .filter(|t| t.chars().count() >= 4)
+        .collect();
+    score_texts_against_sessions(summaries, harness, &visible_norm, true)
 }
 
 fn match_summoned_session(
@@ -201,6 +245,14 @@ fn match_summoned_session(
         || name.contains("cursor")
         || name.contains("grok build")
     {
+        if let Some(wh) = window_hint {
+            if let Some(exact) = match_session_by_window_hint(summaries, HarnessKind::Cursor, wh) {
+                return Some(SummonMatch {
+                    session: exact,
+                    is_exact: true,
+                });
+            }
+        }
         if let Some(cid) = cursor_active_id {
             if let Some(exact) = summaries
                 .iter()
@@ -208,14 +260,6 @@ fn match_summoned_session(
             {
                 return Some(SummonMatch {
                     session: exact.clone(),
-                    is_exact: true,
-                });
-            }
-        }
-        if let Some(wh) = window_hint {
-            if let Some(exact) = match_session_by_window_hint(summaries, HarnessKind::Cursor, wh) {
-                return Some(SummonMatch {
-                    session: exact,
                     is_exact: true,
                 });
             }
@@ -832,6 +876,7 @@ mod tests {
         // With window hint showing the copied chat title: longest match wins ("(copied)" beats base title!)
         let copy_hint = WindowFocusHint {
             window_title: Some("AI Coding Tools Feature Discussion (copied) - Antigravity".to_string()),
+            primary_texts: vec![],
             visible_texts: vec![],
         };
         let (_app_c, sid_c, sess_c, exact_c) = resolve_summon_state(
@@ -845,6 +890,28 @@ mod tests {
         assert!(exact_c);
         assert_eq!(sid_c.as_deref(), Some("agy-copy"));
         assert_eq!(sess_c.as_ref().map(|s| s.id.as_str()), Some("agy-copy"));
+
+        // When main pane header shows original title while unselected sidebar lists BOTH original and copied,
+        // primary_texts wins cleanly and does NOT let unselected sidebar "(copied)" hijack the match!
+        let orig_active_hint = WindowFocusHint {
+            window_title: Some("Antigravity".to_string()),
+            primary_texts: vec!["AI Coding Tools Feature Discussion".to_string()],
+            visible_texts: vec![
+                "AI Coding Tools Feature Discussion".to_string(),
+                "AI Coding Tools Feature Discussion (copied)".to_string(),
+            ],
+        };
+        let (_app_o, sid_o, sess_o, exact_o) = resolve_summon_state(
+            &mut overlay,
+            None,
+            &cached,
+            None,
+            Some(&orig_active_hint),
+            None,
+        );
+        assert!(exact_o);
+        assert_eq!(sid_o.as_deref(), Some("agy-orig"));
+        assert_eq!(sess_o.as_ref().map(|s| s.id.as_str()), Some("agy-orig"));
 
         // Switching frontmost to Ghostty updates both app and matched session.
         let (app_out2, sid_out2, sess_out2, exact_out2) = resolve_summon_state(

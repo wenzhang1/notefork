@@ -55,9 +55,25 @@ impl SessionDetailCache {
         harness: HarnessKind,
         path: &Path,
     ) -> Result<&mut CachedSessionEntry, String> {
-        let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
-        let file_len = meta.len();
-        let mtime = meta.modified().ok();
+        let (file_len, mtime) = if harness == HarnessKind::Cursor {
+            if let Some((db_path, _sid)) = cursor::decode_molten_path(path) {
+                let db_meta = std::fs::metadata(&db_path).map_err(|e| e.to_string())?;
+                let wal_path = PathBuf::from(format!("{}-wal", db_path.to_string_lossy()));
+                let wal_meta = std::fs::metadata(&wal_path).ok();
+                let len = db_meta.len() + wal_meta.as_ref().map_or(0, |m| m.len());
+                let mt = match (db_meta.modified().ok(), wal_meta.and_then(|m| m.modified().ok())) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                (len, mt)
+            } else {
+                let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+                (meta.len(), meta.modified().ok())
+            }
+        } else {
+            let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+            (meta.len(), meta.modified().ok())
+        };
         let key = path.to_path_buf();
 
         let exact_hit = self

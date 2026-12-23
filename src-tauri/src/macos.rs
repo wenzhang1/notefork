@@ -68,6 +68,10 @@ pub struct ActiveTerminalHint {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WindowFocusHint {
     pub window_title: Option<String>,
+    /// High-signal active-session texts (selected sidebar items, focused controls,
+    /// active chat header bar in the main pane, headings outside the left sidebar).
+    pub primary_texts: Vec<String>,
+    /// General visible texts collected as a lower-priority fallback.
     pub visible_texts: Vec<String>,
 }
 
@@ -106,6 +110,11 @@ extern "C" {
         attribute: *const std::ffi::c_void,
         value: *mut *const std::ffi::c_void,
     ) -> i32;
+    fn AXValueGetValue(
+        value: *const std::ffi::c_void,
+        the_type: i32,
+        value_ptr: *mut std::ffi::c_void,
+    ) -> u8;
 }
 
 #[cfg(target_os = "macos")]
@@ -128,6 +137,8 @@ extern "C" {
     fn CFGetTypeID(cf: *const std::ffi::c_void) -> usize;
     fn CFStringGetTypeID() -> usize;
     fn CFArrayGetTypeID() -> usize;
+    fn CFBooleanGetTypeID() -> usize;
+    fn CFBooleanGetValue(boolean: *const std::ffi::c_void) -> u8;
     fn CFStringCreateWithBytes(
         alloc: *const std::ffi::c_void,
         bytes: *const u8,
@@ -152,6 +163,26 @@ extern "C" {
 
 #[cfg(target_os = "macos")]
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+#[cfg(target_os = "macos")]
+const K_AX_VALUE_CGPOINT_TYPE: i32 = 1;
+#[cfg(target_os = "macos")]
+const K_AX_VALUE_CGSIZE_TYPE: i32 = 2;
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct AxPoint {
+    x: f64,
+    y: f64,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct AxSize {
+    width: f64,
+    height: f64,
+}
 
 #[cfg(target_os = "macos")]
 struct CfRef(*const std::ffi::c_void);
@@ -237,6 +268,42 @@ fn ax_copy_attr(elem: &CfRef, attr: &CfRef) -> Option<CfRef> {
 }
 
 #[cfg(target_os = "macos")]
+fn ax_copy_bool(elem: &CfRef, attr: &CfRef) -> bool {
+    let Some(val) = ax_copy_attr(elem, attr) else {
+        return false;
+    };
+    unsafe { CFGetTypeID(val.0) == CFBooleanGetTypeID() && CFBooleanGetValue(val.0) != 0 }
+}
+
+#[cfg(target_os = "macos")]
+fn ax_copy_point(elem: &CfRef, attr: &CfRef) -> Option<AxPoint> {
+    let val = ax_copy_attr(elem, attr)?;
+    let mut pt = AxPoint::default();
+    let ok = unsafe {
+        AXValueGetValue(
+            val.0,
+            K_AX_VALUE_CGPOINT_TYPE,
+            (&mut pt as *mut AxPoint).cast(),
+        ) != 0
+    };
+    ok.then_some(pt)
+}
+
+#[cfg(target_os = "macos")]
+fn ax_copy_size(elem: &CfRef, attr: &CfRef) -> Option<AxSize> {
+    let val = ax_copy_attr(elem, attr)?;
+    let mut sz = AxSize::default();
+    let ok = unsafe {
+        AXValueGetValue(
+            val.0,
+            K_AX_VALUE_CGSIZE_TYPE,
+            (&mut sz as *mut AxSize).cast(),
+        ) != 0
+    };
+    ok.then_some(sz)
+}
+
+#[cfg(target_os = "macos")]
 fn read_focused_window_hint_macos(pid: i32) -> WindowFocusHint {
     use std::collections::{HashSet, VecDeque};
 
@@ -261,6 +328,21 @@ fn read_focused_window_hint_macos(pid: i32) -> WindowFocusHint {
     let Some(k_desc) = CfRef::from_str("AXDescription") else {
         return WindowFocusHint::default();
     };
+    let Some(k_role) = CfRef::from_str("AXRole") else {
+        return WindowFocusHint::default();
+    };
+    let Some(k_selected) = CfRef::from_str("AXSelected") else {
+        return WindowFocusHint::default();
+    };
+    let Some(k_focused) = CfRef::from_str("AXFocused") else {
+        return WindowFocusHint::default();
+    };
+    let Some(k_position) = CfRef::from_str("AXPosition") else {
+        return WindowFocusHint::default();
+    };
+    let Some(k_size) = CfRef::from_str("AXSize") else {
+        return WindowFocusHint::default();
+    };
     let Some(k_children) = CfRef::from_str("AXChildren") else {
         return WindowFocusHint::default();
     };
@@ -276,32 +358,64 @@ fn read_focused_window_hint_macos(pid: i32) -> WindowFocusHint {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let mut visible_texts = Vec::new();
-    let mut seen = HashSet::new();
-    let mut queue: VecDeque<(CfRef, u8)> = VecDeque::new();
-    queue.push_back((win_elem, 0));
+    let win_pos = ax_copy_point(&win_elem, &k_position).unwrap_or_default();
+    let win_size = ax_copy_size(&win_elem, &k_size).unwrap_or(AxSize {
+        width: 1200.0,
+        height: 800.0,
+    });
+    let main_pane_min_x = win_pos.x + (win_size.width * 0.20).clamp(180.0, 260.0);
+    let header_max_y = win_pos.y + 170.0;
 
-    const MAX_NODES: usize = 320;
-    const MAX_DEPTH: u8 = 10;
-    const MAX_TEXTS: usize = 120;
+    let mut primary_texts = Vec::new();
+    let mut visible_texts = Vec::new();
+    let mut seen_primary = HashSet::new();
+    let mut seen_visible = HashSet::new();
+    let mut queue: VecDeque<(CfRef, u8, bool)> = VecDeque::new();
+    queue.push_back((win_elem, 0, false));
+
+    const MAX_NODES: usize = 1200;
+    const MAX_DEPTH: u8 = 14;
+    const MAX_PRIMARY: usize = 80;
+    const MAX_VISIBLE: usize = 160;
     let mut visited = 0usize;
 
-    while let Some((node, depth)) = queue.pop_front() {
-        if visited >= MAX_NODES || visible_texts.len() >= MAX_TEXTS {
+    while let Some((node, depth, ancestor_selected)) = queue.pop_front() {
+        if visited >= MAX_NODES {
             break;
         }
         visited += 1;
 
+        let is_selected = ancestor_selected
+            || (depth > 0 && (ax_copy_bool(&node, &k_selected) || ax_copy_bool(&node, &k_focused)));
+
         if depth > 0 {
+            let role = ax_copy_attr(&node, &k_role)
+                .and_then(|v| v.as_rust_string())
+                .unwrap_or_default();
+            let pos = ax_copy_point(&node, &k_position);
+            let in_main_pane = pos.is_some_and(|p| p.x >= main_pane_min_x);
+            let in_header_band = pos.is_some_and(|p| p.y <= header_max_y);
+            let is_primary = is_selected
+                || (in_main_pane && in_header_band)
+                || (in_main_pane && role == "AXHeading");
+
             for attr in [&k_title, &k_value, &k_desc] {
                 if let Some(val) = ax_copy_attr(&node, attr).and_then(|v| v.as_rust_string()) {
                     let trimmed = val.trim();
                     let char_len = trimmed.chars().count();
-                    if (2..=200).contains(&char_len) && seen.insert(trimmed.to_string()) {
-                        visible_texts.push(trimmed.to_string());
-                        if visible_texts.len() >= MAX_TEXTS {
-                            break;
+                    if !(2..=200).contains(&char_len) {
+                        continue;
+                    }
+                    if is_primary {
+                        if primary_texts.len() < MAX_PRIMARY
+                            && seen_primary.insert(trimmed.to_string())
+                        {
+                            primary_texts.push(trimmed.to_string());
                         }
+                    } else if visible_texts.len() < MAX_VISIBLE
+                        && seen_visible.insert(trimmed.to_string())
+                    {
+                        visible_texts.push(trimmed.to_string());
                     }
                 }
             }
@@ -313,12 +427,12 @@ fn read_focused_window_hint_macos(pid: i32) -> WindowFocusHint {
         if let Some(children) = ax_copy_attr(&node, &k_children) {
             unsafe {
                 if CFGetTypeID(children.0) == CFArrayGetTypeID() {
-                    let count = CFArrayGetCount(children.0).min(64);
+                    let count = CFArrayGetCount(children.0).min(80);
                     for i in 0..count {
                         if let Some(child) =
                             CfRef::from_borrowed(CFArrayGetValueAtIndex(children.0, i))
                         {
-                            queue.push_back((child, depth + 1));
+                            queue.push_back((child, depth + 1, is_selected));
                         }
                     }
                 }
@@ -328,6 +442,7 @@ fn read_focused_window_hint_macos(pid: i32) -> WindowFocusHint {
 
     WindowFocusHint {
         window_title,
+        primary_texts,
         visible_texts,
     }
 }

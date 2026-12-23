@@ -148,12 +148,25 @@ impl SessionIndexer {
         }
 
         let cursor_meta = cursor::load_cursor_metadata(&roots.cursor_user_dir);
-        let cursor_files: Vec<PathBuf> = discover_cursor_transcripts(&roots.cursor_projects)
-            .into_iter()
-            .filter(|(id, _path)| !cursor_meta.get(id).is_some_and(|m| m.is_subagent))
-            .map(|(_id, path)| path)
-            .collect();
-        for path in newest_by_mtime(cursor_files, max_per_harness) {
+        let mut cursor_candidates: Vec<(SystemTime, PathBuf)> = Vec::new();
+        let mut seen_cursor_ids = HashSet::new();
+        for (id, path) in discover_cursor_transcripts(&roots.cursor_projects) {
+            if cursor_meta.get(&id).is_some_and(|m| m.is_subagent) {
+                continue;
+            }
+            seen_cursor_ids.insert(id);
+            let mtime = fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            cursor_candidates.push((mtime, path));
+        }
+        for (id, molten_path, mtime) in cursor::discover_molten_sessions(&roots.cursor_user_dir) {
+            if seen_cursor_ids.insert(id) {
+                cursor_candidates.push((mtime, molten_path));
+            }
+        }
+        cursor_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (_mtime, path) in cursor_candidates.into_iter().take(max_per_harness) {
             if let Ok(summary) = parse_summary_fast(HarnessKind::Cursor, &path) {
                 summaries.push(summary);
             }
@@ -232,10 +245,12 @@ impl SessionIndexer {
 
         if include(HarnessKind::Cursor) {
             let cursor_meta = cursor::load_cursor_metadata(&roots.cursor_user_dir);
+            let mut seen_cursor_ids = HashSet::new();
             for (composer_id, path) in discover_cursor_transcripts(&roots.cursor_projects) {
                 if cursor_meta.get(&composer_id).is_some_and(|m| m.is_subagent) {
                     continue;
                 }
+                seen_cursor_ids.insert(composer_id);
                 let mtime = fs::metadata(&path)
                     .and_then(|m| m.modified())
                     .unwrap_or(SystemTime::UNIX_EPOCH);
@@ -244,6 +259,17 @@ impl SessionIndexer {
                     harness: HarnessKind::Cursor,
                     path,
                 });
+            }
+            for (session_id, molten_path, mtime) in
+                cursor::discover_molten_sessions(&roots.cursor_user_dir)
+            {
+                if seen_cursor_ids.insert(session_id) {
+                    entries.push(CatalogEntry {
+                        mtime,
+                        harness: HarnessKind::Cursor,
+                        path: molten_path,
+                    });
+                }
             }
         }
 
@@ -423,11 +449,14 @@ impl SessionWatcher {
                 .into_iter()
                 .map(|(id, _path)| id)
                 .collect();
-        let known_cursor_ids: HashSet<String> =
+        let mut known_cursor_ids: HashSet<String> =
             discover_cursor_transcripts(&roots.cursor_projects)
                 .into_iter()
                 .map(|(id, _path)| id)
                 .collect();
+        for (id, _path, _mtime) in cursor::discover_molten_sessions(&roots.cursor_user_dir) {
+            known_cursor_ids.insert(id);
+        }
 
         let normalized_roots = NormalizedRoots::from_watch_roots(&roots);
 
@@ -445,6 +474,11 @@ impl SessionWatcher {
         ] {
             if dir.is_dir() {
                 watcher.watch(dir, RecursiveMode::Recursive)?;
+            }
+        }
+        if let Some(molten_dir) = cursor::molten_dir_from_user_dir(&roots.cursor_user_dir) {
+            if molten_dir.is_dir() {
+                let _ = watcher.watch(&molten_dir, RecursiveMode::NonRecursive);
             }
         }
 
@@ -588,6 +622,34 @@ fn flush_ready_paths(
                 }
             }
             HarnessKind::Cursor => {
+                if roots.is_molten_index_path(&normalized_path) {
+                    let molten_sessions = cursor::discover_molten_sessions(&roots.cursor_user_dir);
+                    let mut emitted_any = false;
+                    for (session_id, molten_path, _mtime) in &molten_sessions {
+                        if known_cursor_ids.insert(session_id.clone()) {
+                            on_event(WatcherEvent::NewCursorSession {
+                                session_id: session_id.clone(),
+                                path: molten_path.clone(),
+                            });
+                            on_event(WatcherEvent::SessionUpdated {
+                                harness,
+                                session_id: session_id.clone(),
+                                path: molten_path.clone(),
+                            });
+                            emitted_any = true;
+                        }
+                    }
+                    if !emitted_any {
+                        if let Some((session_id, molten_path, _mtime)) = molten_sessions.first() {
+                            on_event(WatcherEvent::SessionUpdated {
+                                harness,
+                                session_id: session_id.clone(),
+                                path: molten_path.clone(),
+                            });
+                        }
+                    }
+                    continue;
+                }
                 let Some(session_id) = normalized_path
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -669,16 +731,36 @@ struct NormalizedRoots {
     codex_sessions: WatchedRoot,
     antigravity_brain: WatchedRoot,
     cursor_projects: WatchedRoot,
+    cursor_molten: Option<WatchedRoot>,
+    cursor_user_dir: PathBuf,
 }
 
 impl NormalizedRoots {
     fn from_watch_roots(roots: &WatchRoots) -> Self {
+        let cursor_molten =
+            cursor::molten_dir_from_user_dir(&roots.cursor_user_dir).map(WatchedRoot::new);
         Self {
             claude_projects: WatchedRoot::new(roots.claude_projects.clone()),
             codex_sessions: WatchedRoot::new(roots.codex_sessions.clone()),
             antigravity_brain: WatchedRoot::new(roots.antigravity_brain.clone()),
             cursor_projects: WatchedRoot::new(roots.cursor_projects.clone()),
+            cursor_molten,
+            cursor_user_dir: roots.cursor_user_dir.clone(),
         }
+    }
+
+    fn is_molten_index_path(&self, path: &Path) -> bool {
+        let Some(ref molten) = self.cursor_molten else {
+            return false;
+        };
+        molten
+            .normalize_relative(path)
+            .and_then(|(_, rel)| rel.file_name().and_then(|s| s.to_str()))
+            .is_some_and(|name| {
+                name == "molten-search-index.sqlite"
+                    || name == "molten-search-index.sqlite-wal"
+                    || name == "sidebar-state.json"
+            })
     }
 
     fn classify(&self, path: &Path) -> Option<(HarnessKind, PathBuf)> {
@@ -700,6 +782,21 @@ impl NormalizedRoots {
         if let Some((normalized, rel)) = self.cursor_projects.normalize_relative(path) {
             if is_valid_cursor_rel(rel) {
                 return Some((HarnessKind::Cursor, normalized));
+            }
+        }
+        if let Some(ref molten) = self.cursor_molten {
+            if let Some((normalized, rel)) = molten.normalize_relative(path) {
+                if rel
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|name| {
+                        name == "molten-search-index.sqlite"
+                            || name == "molten-search-index.sqlite-wal"
+                            || name == "sidebar-state.json"
+                    })
+                {
+                    return Some((HarnessKind::Cursor, normalized));
+                }
             }
         }
         None
