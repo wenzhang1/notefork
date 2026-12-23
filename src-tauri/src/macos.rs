@@ -57,6 +57,13 @@ pub struct DispatchRequest {
     pub force_paste: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActiveTerminalHint {
+    pub harness: Option<HarnessKind>,
+    pub session_id: Option<String>,
+    pub cwd: Option<String>,
+}
+
 pub trait PlatformDriver: Send + Sync {
     fn frontmost_app(&self) -> Option<FrontmostApp>;
     fn is_accessibility_trusted(&self) -> bool;
@@ -68,6 +75,13 @@ pub trait PlatformDriver: Send + Sync {
     fn spawn_ghostty(&self, cwd: &str, command: &str) -> Result<()>;
     fn open_accessibility_settings(&self) -> Result<()>;
     fn reveal_in_finder(&self, path: &str) -> Result<()>;
+    fn detect_active_terminal_hint(
+        &self,
+        _pid: i32,
+        _codex_sessions_root: &std::path::Path,
+    ) -> ActiveTerminalHint {
+        ActiveTerminalHint::default()
+    }
 }
 
 pub struct MacOsDriver;
@@ -230,6 +244,220 @@ if (!app) {
     fn reveal_in_finder(&self, path: &str) -> Result<()> {
         run_checked("open", &["-R", path])
     }
+
+    fn detect_active_terminal_hint(
+        &self,
+        pid: i32,
+        codex_sessions_root: &std::path::Path,
+    ) -> ActiveTerminalHint {
+        detect_ghostty_active_session_hint(pid, codex_sessions_root)
+    }
+}
+
+fn is_uuid_like(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn extract_terminal_hint_from_ps_rows(
+    root_pid: i32,
+    rows: &[(i32, i32, String)],
+) -> Option<(i32, ActiveTerminalHint)> {
+    use std::collections::{HashMap, VecDeque};
+
+    let mut children_by_ppid: HashMap<i32, Vec<(i32, &str)>> = HashMap::new();
+    for (pid, ppid, args) in rows {
+        children_by_ppid
+            .entry(*ppid)
+            .or_default()
+            .push((*pid, args.as_str()));
+    }
+
+    let mut queue = VecDeque::new();
+    queue.push_back(root_pid);
+    let mut best: Option<(i32, ActiveTerminalHint)> = None;
+
+    while let Some(curr) = queue.pop_front() {
+        let Some(children) = children_by_ppid.get(&curr) else {
+            continue;
+        };
+        for &(pid, args) in children {
+            queue.push_back(pid);
+            let tokens: Vec<&str> = args.split_whitespace().collect();
+            let Some(first) = tokens.first() else {
+                continue;
+            };
+            let bin = std::path::Path::new(first)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(first)
+                .to_ascii_lowercase();
+
+            if bin == "codex" {
+                let is_daemon = tokens
+                    .iter()
+                    .any(|t| matches!(*t, "app-server" | "daemon" | "pid-update-loop"));
+                if is_daemon {
+                    continue;
+                }
+                let session_id = tokens
+                    .iter()
+                    .find(|t| is_uuid_like(t))
+                    .map(|s| (*s).to_string());
+                let hint = ActiveTerminalHint {
+                    harness: Some(HarnessKind::Codex),
+                    session_id,
+                    cwd: None,
+                };
+                if hint.session_id.is_some() {
+                    return Some((pid, hint));
+                }
+                best = Some((pid, hint));
+            } else if bin == "claude" {
+                let mut session_id = None;
+                for i in 0..tokens.len() {
+                    if matches!(tokens[i], "--resume" | "-r") {
+                        if let Some(next) = tokens.get(i + 1) {
+                            if !next.starts_with('-') {
+                                session_id = Some((*next).to_string());
+                                break;
+                            }
+                        }
+                    } else if let Some(rest) = tokens[i].strip_prefix("--resume=") {
+                        if !rest.is_empty() {
+                            session_id = Some(rest.to_string());
+                            break;
+                        }
+                    }
+                }
+                let hint = ActiveTerminalHint {
+                    harness: Some(HarnessKind::Claude),
+                    session_id,
+                    cwd: None,
+                };
+                if hint.session_id.is_some() {
+                    return Some((pid, hint));
+                }
+                if best.is_none() {
+                    best = Some((pid, hint));
+                }
+            }
+        }
+    }
+
+    best
+}
+
+#[cfg(target_os = "macos")]
+fn detect_process_cwd(pid: i32) -> Option<String> {
+    let output = Command::new("lsof")
+        .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.lines()
+        .find_map(|line| line.strip_prefix('n'))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+#[cfg(target_os = "macos")]
+fn newest_codex_writer_lock_session_id(codex_sessions_root: &std::path::Path) -> Option<String> {
+    let locks_dir = codex_sessions_root.parent()?.join("thread-writer-locks");
+    let entries = std::fs::read_dir(locks_dir).ok()?;
+    let mut best: Option<(std::time::SystemTime, String)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(stem) = name.strip_suffix(".lock") else {
+            continue;
+        };
+        if !is_uuid_like(stem) {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(prev, _)| mtime > *prev) {
+            best = Some((mtime, stem.to_string()));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+#[cfg(target_os = "macos")]
+pub fn detect_ghostty_active_session_hint(
+    ghostty_pid: i32,
+    codex_sessions_root: &std::path::Path,
+) -> ActiveTerminalHint {
+    let Ok(output) = Command::new("ps")
+        .args(["-eo", "pid=,ppid=,args="])
+        .output()
+    else {
+        return ActiveTerminalHint::default();
+    };
+    if !output.status.success() {
+        return ActiveTerminalHint::default();
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut rows = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim_start();
+        let mut parts = trimmed.splitn(3, char::is_whitespace);
+        let Some(pid_str) = parts.next() else {
+            continue;
+        };
+        let Some(rest) = parts.next().map(str::trim_start) else {
+            continue;
+        };
+        let mut rest_parts = rest.splitn(2, char::is_whitespace);
+        let Some(ppid_str) = rest_parts.next() else {
+            continue;
+        };
+        let args = rest_parts.next().unwrap_or("").trim().to_string();
+        if let (Ok(pid), Ok(ppid)) = (pid_str.parse::<i32>(), ppid_str.parse::<i32>()) {
+            rows.push((pid, ppid, args));
+        }
+    }
+
+    let Some((child_pid, mut hint)) = extract_terminal_hint_from_ps_rows(ghostty_pid, &rows) else {
+        return ActiveTerminalHint::default();
+    };
+    if hint.session_id.is_none() {
+        hint.cwd = detect_process_cwd(child_pid);
+        if hint.harness == Some(HarnessKind::Codex) {
+            hint.session_id = newest_codex_writer_lock_session_id(codex_sessions_root);
+        }
+    }
+    hint
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn detect_ghostty_active_session_hint(
+    _ghostty_pid: i32,
+    _codex_sessions_root: &std::path::Path,
+) -> ActiveTerminalHint {
+    ActiveTerminalHint::default()
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -965,5 +1193,40 @@ mod tests {
         assert_eq!(parsed.name, "Ghostty");
         assert!(parse_frontmost_output("").is_none());
         assert!(parse_frontmost_output("\tnot-a-pid\tApp").is_none());
+    }
+
+    #[test]
+    fn extracts_ghostty_codex_and_claude_hints_from_process_tree() {
+        let rows = vec![
+            (100, 1, "/Applications/Ghostty.app/Contents/MacOS/ghostty".to_string()),
+            (101, 100, "-zsh".to_string()),
+            (
+                102,
+                101,
+                "codex resume 01a278eb-95d3-7ee2-af0a-805ac2ad95b1 --dangerously-bypass".to_string(),
+            ),
+            (
+                200,
+                1,
+                "/Users/u/.codex/bin/codex app-server --remote-control".to_string(),
+            ),
+        ];
+        let (pid, hint) = extract_terminal_hint_from_ps_rows(100, &rows).unwrap();
+        assert_eq!(pid, 102);
+        assert_eq!(hint.harness, Some(HarnessKind::Codex));
+        assert_eq!(
+            hint.session_id.as_deref(),
+            Some("01a278eb-95d3-7ee2-af0a-805ac2ad95b1")
+        );
+
+        let claude_rows = vec![
+            (300, 1, "/Applications/Ghostty.app/Contents/MacOS/ghostty".to_string()),
+            (301, 300, "-zsh".to_string()),
+            (302, 301, "/opt/homebrew/bin/claude --resume claude-abc-123".to_string()),
+        ];
+        let (cpid, chint) = extract_terminal_hint_from_ps_rows(300, &claude_rows).unwrap();
+        assert_eq!(cpid, 302);
+        assert_eq!(chint.harness, Some(HarnessKind::Claude));
+        assert_eq!(chint.session_id.as_deref(), Some("claude-abc-123"));
     }
 }

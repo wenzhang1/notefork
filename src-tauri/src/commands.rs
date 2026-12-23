@@ -340,6 +340,7 @@ pub(crate) fn load_turn_steps_cached(
 pub struct OverlayState {
     pub summoned_app: Option<FrontmostApp>,
     pub summoned_session_id: Option<String>,
+    pub summoned_session: Option<SessionSummary>,
     pub current_hotkey: Option<String>,
 }
 
@@ -436,6 +437,22 @@ pub(crate) fn normalize_shortcut(hotkey: &str) -> Result<Shortcut, String> {
 }
 
 fn enrich_summaries(store: &Store, summaries: &mut [SessionSummary]) {
+    enrich_summaries_with_codex_root(store, summaries, None);
+}
+
+pub(crate) fn enrich_summaries_with_codex_root(
+    store: &Store,
+    summaries: &mut [SessionSummary],
+    codex_sessions_root: Option<&Path>,
+) {
+    let codex_titles = if summaries.iter().any(|s| s.harness == HarnessKind::Codex) {
+        codex_sessions_root
+            .map(codex::load_codex_metadata_titles)
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
     let edge_map: HashMap<String, BranchEdge> = store
         .list_branch_edges()
         .unwrap_or_default()
@@ -451,6 +468,13 @@ fn enrich_summaries(store: &Store, summaries: &mut [SessionSummary]) {
         .collect();
 
     for summary in summaries {
+        if summary.harness == HarnessKind::Codex {
+            if let Some(meta_title) = codex_titles.get(&summary.id) {
+                if !meta_title.is_empty() {
+                    summary.title = meta_title.clone();
+                }
+            }
+        }
         if let Some(edge) = edge_map.get(&summary.id) {
             summary.branch_parent_id = Some(edge.parent_session_id.clone());
             summary.branch_label = Some(edge.label.clone());
@@ -863,7 +887,11 @@ pub(crate) fn list_sessions_from_cache(
         .lock()
         .map(|guard| guard.clone())
         .unwrap_or_default();
-    enrich_summaries(store, &mut summaries);
+    enrich_summaries_with_codex_root(
+        store,
+        &mut summaries,
+        Some(&watch_roots.codex_sessions),
+    );
     summaries
 }
 
@@ -918,7 +946,11 @@ pub async fn list_sessions_page(
             &mut path_cache,
         );
         drop(path_cache);
-        enrich_summaries(&store, &mut page.sessions);
+        enrich_summaries_with_codex_root(
+            &store,
+            &mut page.sessions,
+            Some(&watch_roots.codex_sessions),
+        );
         if !page.sessions.is_empty() {
             merge_sessions_cache(&sessions_cache, page.sessions.clone());
         }
@@ -936,6 +968,7 @@ pub async fn get_session_detail(
 ) -> Result<SessionDetail, String> {
     let store = Arc::clone(&state.store);
     let detail_cache = Arc::clone(&state.detail_cache);
+    let watch_roots_codex = state.watch_roots.codex_sessions.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let path = Path::new(&file_path);
         let mut cache = detail_cache
@@ -948,7 +981,11 @@ pub async fn get_session_detail(
         let git_repo_root = cache.cached_git_root(&summary.cwd);
         drop(cache);
 
-        enrich_summaries(&store, std::slice::from_mut(&mut summary));
+        enrich_summaries_with_codex_root(
+            &store,
+            std::slice::from_mut(&mut summary),
+            Some(&watch_roots_codex),
+        );
 
         Ok(SessionDetail {
             summary,
@@ -972,12 +1009,13 @@ pub async fn get_session_window(
 ) -> Result<SessionWindow, String> {
     let store = Arc::clone(&state.store);
     let detail_cache = Arc::clone(&state.detail_cache);
+    let watch_roots_codex = state.watch_roots.codex_sessions.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let path = Path::new(&file_path);
         let mut cache = detail_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        build_session_window(
+        let mut win = build_session_window(
             &mut cache,
             &store,
             harness,
@@ -985,7 +1023,13 @@ pub async fn get_session_window(
             end_exclusive,
             limit,
             focus_turn_index,
-        )
+        )?;
+        enrich_summaries_with_codex_root(
+            &store,
+            std::slice::from_mut(&mut win.summary),
+            Some(&watch_roots_codex),
+        );
+        Ok(win)
     })
     .await
     .map_err(|e| format!("get_session_window task failed: {e}"))?
@@ -1332,6 +1376,7 @@ pub fn get_overlay_context(state: State<'_, AppState>) -> Result<OverlayContext,
     Ok(OverlayContext {
         summoned_app: overlay.summoned_app.clone(),
         summoned_session_id: overlay.summoned_session_id.clone(),
+        summoned_session: overlay.summoned_session.clone(),
         accessibility_trusted: state.driver.is_accessibility_trusted(),
     })
 }

@@ -25,6 +25,7 @@ import {
   formatTokens,
   sortDraftAnnotations,
   stableTextHash,
+  summarizeTurnPrompt,
   toSubscriptNumber,
 } from "../lib/formatters";
 import { CommentPopover } from "./CommentPopover";
@@ -45,6 +46,7 @@ export interface MarkdownReaderProps {
   isLoadingTurnWindow?: boolean;
   loadedStepsByTurn?: Record<string, TurnStepsPayload>;
   annotations: Annotation[];
+  activeTurnId?: string | null;
   activeAnnotationId: string | null;
   scrollRequestNonce?: number;
   isLoading?: boolean;
@@ -596,7 +598,8 @@ const CollapsedStepsPill = memo(function CollapsedStepsPill({
 
 interface TurnArticleProps {
   turn: Turn;
-  eagerRender: boolean;
+  isExpanded: boolean;
+  onToggleExpand: (turnId: string) => void;
   turnAnnotations: Annotation[];
   annotationNumberById: Record<string, number>;
   activeAnnotationId: string | null;
@@ -610,7 +613,8 @@ interface TurnArticleProps {
 
 const TurnArticle = memo(function TurnArticle({
   turn,
-  eagerRender,
+  isExpanded,
+  onToggleExpand,
   turnAnnotations,
   annotationNumberById,
   activeAnnotationId,
@@ -622,37 +626,10 @@ const TurnArticle = memo(function TurnArticle({
   onLoadTurnSteps,
 }: TurnArticleProps) {
   const { t } = useI18n();
-  const articleRef = useRef<HTMLElement | null>(null);
-  const [rendered, setRendered] = useState<boolean>(
-    () => eagerRender || typeof IntersectionObserver === "undefined",
+  const groups = useMemo(
+    () => (isExpanded ? buildRenderGroups(turn) : []),
+    [turn, isExpanded],
   );
-
-  useEffect(() => {
-    if (eagerRender || rendered) {
-      if (!rendered) {
-        setRendered(true);
-      }
-      return;
-    }
-    const node = articleRef.current;
-    if (!node || typeof IntersectionObserver === "undefined") {
-      setRendered(true);
-      return;
-    }
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          setRendered(true);
-          observer.disconnect();
-        }
-      },
-      { rootMargin: "700px 0px" },
-    );
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [eagerRender, rendered]);
-
-  const groups = useMemo(() => buildRenderGroups(turn), [turn]);
   const cachePct = computeCachePercent(
     turn.last_context_tokens,
     turn.last_cache_read_tokens,
@@ -675,6 +652,7 @@ const TurnArticle = memo(function TurnArticle({
   });
 
   const hasLazyStepsBanner =
+    isExpanded &&
     Boolean(turn.steps_lazy) &&
     ((turn.thinking_count ?? 0) > 0 || (turn.tool_call_count ?? 0) > 0) &&
     !groups.some((g) => g.kind === "steps");
@@ -685,68 +663,109 @@ const TurnArticle = memo(function TurnArticle({
     }
   }, [onLoadTurnSteps, turn.id]);
 
+  const promptPreview = summarizeTurnPrompt(turn.user_text);
+
   return (
     <article
-      ref={articleRef}
       id={`turn-${turn.id}`}
       data-turn-id={turn.id}
-      className="scroll-mt-5"
+      data-turn-expanded={isExpanded ? "true" : "false"}
+      className={
+        isExpanded
+          ? "scroll-mt-5"
+          : "scroll-mt-5 rounded-lg border nf-border bg-black/[0.015] px-3 py-2 transition-colors hover:bg-black/[0.03] dark:bg-white/[0.02] dark:hover:bg-white/[0.04]"
+      }
     >
-      {/* Turn metadata header */}
-      <div className="mb-3 flex flex-wrap items-center gap-2 border-b nf-border pb-2">
-        <span className="text-xs font-semibold text-neutral-800 dark:text-neutral-100">
-          {t("reader.turnHeader", { index: turn.index })}
-        </span>
-        <span className="text-xs text-neutral-400">·</span>
-        <span className="text-xs text-neutral-500 dark:text-neutral-400">
-          {t("reader.assistantLabel")}
-        </span>
+      {/* Turn metadata header (click to expand/collapse) */}
+      <div
+        className={`flex flex-wrap items-center gap-2 ${
+          isExpanded ? "mb-3 border-b nf-border pb-2" : ""
+        }`}
+      >
+        <button
+          type="button"
+          aria-expanded={isExpanded}
+          aria-label={
+            isExpanded
+              ? t("reader.collapseTurn", { index: turn.index })
+              : t("reader.expandTurn", { index: turn.index })
+          }
+          data-testid={`turn-toggle-${turn.id}`}
+          onClick={() => onToggleExpand(turn.id)}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left"
+        >
+          <span aria-hidden="true" className="shrink-0 text-[11px] text-neutral-400">
+            {isExpanded ? "▾" : "▸"}
+          </span>
+          <span className="shrink-0 text-xs font-semibold text-neutral-800 dark:text-neutral-100">
+            {t("reader.turnHeader", { index: turn.index })}
+          </span>
+          {!isExpanded && promptPreview && (
+            <span className="min-w-0 flex-1 truncate text-xs text-neutral-500 dark:text-neutral-400">
+              {promptPreview}
+            </span>
+          )}
+          {isExpanded && (
+            <>
+              <span className="text-xs text-neutral-400">·</span>
+              <span className="text-xs text-neutral-500 dark:text-neutral-400">
+                {t("reader.assistantLabel")}
+              </span>
+            </>
+          )}
+        </button>
+
+        {turnAnnotations.length > 0 && (
+          <span className="shrink-0 rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300">
+            {t("turnOutline.commentCount", { count: turnAnnotations.length })}
+          </span>
+        )}
         {ctxBadge && (
           <span
             title={tooltip}
-            className="rounded-md bg-black/[0.045] px-1.5 py-0.5 text-[10.5px] font-medium text-neutral-600 dark:bg-white/[0.07] dark:text-neutral-300"
+            className="shrink-0 rounded-md bg-black/[0.045] px-1.5 py-0.5 text-[10.5px] font-medium text-neutral-600 dark:bg-white/[0.07] dark:text-neutral-300"
           >
             {ctxBadge}
           </span>
         )}
         {turn.is_before_compaction && (
-          <span className="rounded-md bg-violet-500/12 px-1.5 py-0.5 text-[10.5px] font-medium text-violet-700 dark:text-violet-300">
+          <span className="shrink-0 rounded-md bg-violet-500/12 px-1.5 py-0.5 text-[10.5px] font-medium text-violet-700 dark:text-violet-300">
             {t("turnOutline.compactionBadge")}
           </span>
         )}
         <button
           type="button"
-          onClick={() => onOpenBranchModal(turn)}
-          className="ml-auto rounded-md border nf-border px-2 py-0.5 text-[11px] font-medium text-neutral-600 transition-colors hover:bg-black/[0.04] hover:text-neutral-900 dark:text-neutral-300 dark:hover:bg-white/[0.07] dark:hover:text-neutral-50"
+          onClick={(e) => {
+            e.stopPropagation();
+            onOpenBranchModal(turn);
+          }}
+          className="shrink-0 rounded-md border nf-border px-2 py-0.5 text-[11px] font-medium text-neutral-600 transition-colors hover:bg-black/[0.04] hover:text-neutral-900 dark:text-neutral-300 dark:hover:bg-white/[0.07] dark:hover:text-neutral-50"
         >
           {t("reader.branchFromTurn", { index: turn.index })}
         </button>
       </div>
 
-      {/* User prompt */}
-      {turn.user_text.trim().length > 0 && (
-        <div className="mb-4 rounded-xl bg-black/[0.03] px-4 py-2.5 dark:bg-white/[0.045]">
-          <div className="mb-0.5 text-[10.5px] font-semibold uppercase tracking-wide text-neutral-500 dark:text-neutral-400">
-            {t("reader.userLabel")}
-          </div>
-          <p className="whitespace-pre-wrap text-[13.5px] leading-relaxed text-neutral-800 dark:text-neutral-200">
-            {turn.user_text}
-          </p>
-        </div>
-      )}
+      {/* Lazily mount turn body & Markdown only when expanded */}
+      {isExpanded && (
+        <>
+          {turn.user_text.trim().length > 0 && (
+            <div className="mb-4 rounded-xl bg-black/[0.03] px-4 py-2.5 dark:bg-white/[0.045]">
+              <div className="mb-0.5 text-[10.5px] font-semibold uppercase tracking-wide text-neutral-500 dark:text-neutral-400">
+                {t("reader.userLabel")}
+              </div>
+              <p className="whitespace-pre-wrap text-[13.5px] leading-relaxed text-neutral-800 dark:text-neutral-200">
+                {turn.user_text}
+              </p>
+            </div>
+          )}
 
-      {turn.is_truncated && (
-        <div className="mb-3 rounded-lg border border-amber-400/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
-          {t("reader.truncatedWarning")}
-        </div>
-      )}
+          {turn.is_truncated && (
+            <div className="mb-3 rounded-lg border border-amber-400/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+              {t("reader.truncatedWarning")}
+            </div>
+          )}
 
-      {!rendered ? (
-        <div className="min-h-[120px] rounded-lg bg-black/[0.02] p-3 text-xs text-neutral-400 dark:bg-white/[0.02]">
-          {turn.assistant_markdown.slice(0, 220)}
-        </div>
-      ) : (
-        <div className="space-y-1">
+          <div className="space-y-1">
           {hasLazyStepsBanner && (
             <CollapsedStepsPill
               thinkings={loadedSteps?.thinkings ?? []}
@@ -779,7 +798,8 @@ const TurnArticle = memo(function TurnArticle({
               />
             ),
           )}
-        </div>
+          </div>
+        </>
       )}
     </article>
   );
@@ -796,6 +816,7 @@ export const MarkdownReader = memo(function MarkdownReader({
   isLoadingTurnWindow = false,
   loadedStepsByTurn,
   annotations,
+  activeTurnId = null,
   activeAnnotationId,
   scrollRequestNonce = 0,
   isLoading = false,
@@ -812,6 +833,8 @@ export const MarkdownReader = memo(function MarkdownReader({
   const [pendingSelection, setPendingSelection] = useState<PendingSelection | null>(
     null,
   );
+  // By default only the latest turn is expanded; earlier turns stay collapsed until opened.
+  const [turnOpenOverrides, setTurnOpenOverrides] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     onPopoverOpenChange?.(pendingSelection !== null);
@@ -819,7 +842,30 @@ export const MarkdownReader = memo(function MarkdownReader({
 
   useEffect(() => {
     setPendingSelection(null);
+    setTurnOpenOverrides({});
   }, [session?.id]);
+
+  // Auto-expand a turn when selected from TurnOutline or located from DraftCommentsSidebar.
+  useEffect(() => {
+    if (!activeTurnId) {
+      return;
+    }
+    setTurnOpenOverrides((prev) =>
+      prev[activeTurnId] === true ? prev : { ...prev, [activeTurnId]: true },
+    );
+  }, [activeTurnId, scrollRequestNonce]);
+
+  const latestTurnId = turns.length > 0 ? turns[turns.length - 1].id : null;
+
+  const handleToggleTurnExpand = useCallback(
+    (turnId: string) => {
+      setTurnOpenOverrides((prev) => {
+        const currentlyOpen = prev[turnId] ?? (turnId === latestTurnId);
+        return { ...prev, [turnId]: !currentlyOpen };
+      });
+    },
+    [latestTurnId],
+  );
 
   const turnIndexById = useMemo(() => {
     const map: Record<string, number> = {};
@@ -979,20 +1025,17 @@ export const MarkdownReader = memo(function MarkdownReader({
               </div>
             )}
 
-            {turns.map((turn, idx) => {
+            {turns.map((turn) => {
               const turnAnnotations = annotationsByTurn[turn.id] ?? EMPTY_ANNOTATIONS;
-              const isNearTail = idx >= turns.length - 4;
-              const hasActiveAnnotation =
-                activeAnnotationId !== null &&
-                turnAnnotations.some((ann) => ann.id === activeAnnotationId);
-              const eagerRender =
-                turns.length <= 8 || isNearTail || hasActiveAnnotation;
+              const isExpanded =
+                turnOpenOverrides[turn.id] ?? turn.id === latestTurnId;
 
               return (
                 <TurnArticle
                   key={turn.id}
                   turn={turn}
-                  eagerRender={eagerRender}
+                  isExpanded={isExpanded}
+                  onToggleExpand={handleToggleTurnExpand}
                   turnAnnotations={turnAnnotations}
                   annotationNumberById={annotationNumberById}
                   activeAnnotationId={activeAnnotationId}

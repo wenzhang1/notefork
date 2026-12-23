@@ -89,6 +89,9 @@ function pickInitialSession(
   sessions: SessionSummary[],
   overlayContext: OverlayContext | null,
 ): SessionSummary | null {
+  if (overlayContext?.summoned_session) {
+    return overlayContext.summoned_session;
+  }
   if (sessions.length === 0) {
     return null;
   }
@@ -780,11 +783,31 @@ export function App({
           return;
         }
         setOverlayContext(ctx);
+
+        // Immediately switch to the detected active session (Antigravity chat or Ghostty Codex/Claude)
+        // even if the user previously filtered the picker to another harness.
+        const directTarget = ctx.summoned_session ?? null;
+        if (directTarget && !popoverOpenRef.current) {
+          if (
+            harnessFilterRef.current !== "all" &&
+            harnessFilterRef.current !== directTarget.harness
+          ) {
+            setHarnessFilter("all");
+          }
+          setSelectedSession(directTarget);
+        }
+
         try {
           const limit = Math.max(SESSION_PAGE_SIZE, sessionsCountRef.current);
+          const effectiveFilter =
+            directTarget &&
+            harnessFilterRef.current !== "all" &&
+            harnessFilterRef.current !== directTarget.harness
+              ? "all"
+              : harnessFilterRef.current;
           const [freshPage, freshEdges, freshLinks] = await Promise.all([
             fetchSessionPage(
-              harnessFilterRef.current,
+              effectiveFilter,
               0,
               limit,
               sessionSearchRef.current,
@@ -795,18 +818,33 @@ export function App({
           if (!active) {
             return;
           }
-          const freshSessions = freshPage.sessions;
+          let freshSessions = freshPage.sessions;
+          if (
+            directTarget &&
+            !freshSessions.some((s) => s.id === directTarget.id)
+          ) {
+            freshSessions = [directTarget, ...freshSessions];
+          }
           setSessions(freshSessions);
           setTotalSessions(freshPage.total);
           setHasMoreSessions(freshPage.has_more);
           setBranchEdges(freshEdges);
           setPendingLinks(freshLinks);
-          if (ctx.summoned_session_id && !popoverOpenRef.current) {
-            const match = freshSessions.find(
-              (s) => s.id === ctx.summoned_session_id,
-            );
-            if (match) {
-              setSelectedSession(match);
+          if (!popoverOpenRef.current) {
+            if (directTarget) {
+              const refreshed =
+                freshSessions.find((s) => s.id === directTarget.id) ??
+                directTarget;
+              setSelectedSession(refreshed);
+            } else if (ctx.summoned_session_id) {
+              const match = freshSessions.find(
+                (s) => s.id === ctx.summoned_session_id,
+              );
+              if (match) {
+                setSelectedSession(match);
+              } else {
+                syncSelectedSession(freshSessions);
+              }
             } else {
               syncSelectedSession(freshSessions);
             }
@@ -1571,6 +1609,7 @@ export function App({
           isLoadingTurnWindow={isLoadingTurnWindow}
           loadedStepsByTurn={loadedStepsByTurn}
           annotations={annotations}
+          activeTurnId={activeTurnId}
           activeAnnotationId={activeAnnotationId}
           scrollRequestNonce={scrollRequestNonce}
           isLoading={isLoadingDetail}

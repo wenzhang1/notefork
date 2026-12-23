@@ -48,6 +48,8 @@ export const en = {
   "reader.loadingTurns": "Loading turns...",
   "reader.loadingSteps": "Loading steps...",
   "reader.windowStatus": "Showing turns #{start}–#{end} of {total}",
+  "reader.expandTurn": "Expand Turn #{index}",
+  "reader.collapseTurn": "Collapse Turn #{index}",
   "reader.turnHeader": "Turn #{index}",
   "reader.userLabel": "You",
   "reader.assistantLabel": "Assistant",

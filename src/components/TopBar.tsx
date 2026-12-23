@@ -121,34 +121,8 @@ export const TopBar = memo(function TopBar({
 
   return (
     <header className="flex h-12 shrink-0 items-center gap-3 border-b nf-border px-3.5 select-none">
-      {/* Harness filter pills */}
-      <div
-        role="group"
-        aria-label="Harness filter"
-        className="flex items-center rounded-lg bg-black/[0.045] p-0.5 dark:bg-white/[0.06]"
-      >
-        {FILTER_OPTIONS.map((filter) => {
-          const active = harnessFilter === filter;
-          return (
-            <button
-              key={filter}
-              type="button"
-              aria-pressed={active}
-              onClick={() => onHarnessFilterChange(filter)}
-              className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
-                active
-                  ? "bg-white text-neutral-900 shadow-sm dark:bg-neutral-700/90 dark:text-neutral-50"
-                  : "text-neutral-600 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100"
-              }`}
-            >
-              {filterLabel(filter)}
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Session picker / search */}
-      <div ref={pickerRef} className="relative min-w-0 flex-1 max-w-md">
+      {/* Session picker / search (with harness filter switch inside dropdown) */}
+      <div ref={pickerRef} className="relative min-w-0 flex-1 max-w-lg">
         <button
           type="button"
           onClick={() => {
@@ -166,6 +140,9 @@ export const TopBar = memo(function TopBar({
               <span className="truncate font-medium text-neutral-900 dark:text-neutral-100">
                 {selectedSession.title || selectedSession.id}
               </span>
+              <span className="shrink-0 text-[10px] text-neutral-400">
+                {harnessShortLabel(selectedSession.harness)}
+              </span>
               {selectedSession.branch_label && (
                 <span className="shrink-0 rounded bg-black/[0.06] px-1.5 py-0.5 text-[10px] font-medium text-neutral-600 dark:bg-white/[0.1] dark:text-neutral-300">
                   {selectedSession.branch_label}
@@ -182,7 +159,31 @@ export const TopBar = memo(function TopBar({
 
         {pickerOpen && (
           <div className="absolute left-0 right-0 top-[calc(100%+6px)] z-50 overflow-hidden rounded-xl border nf-border bg-white shadow-xl dark:bg-neutral-900">
-            <div className="border-b nf-border p-2">
+            <div className="space-y-2 border-b nf-border p-2">
+              <div
+                role="group"
+                aria-label="Harness filter"
+                className="grid grid-cols-4 gap-0.5 rounded-lg bg-black/[0.045] p-0.5 dark:bg-white/[0.06]"
+              >
+                {FILTER_OPTIONS.map((filter) => {
+                  const active = harnessFilter === filter;
+                  return (
+                    <button
+                      key={filter}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => onHarnessFilterChange(filter)}
+                      className={`rounded-md px-2 py-1 text-center text-xs font-medium transition-colors ${
+                        active
+                          ? "bg-white text-neutral-900 shadow-sm dark:bg-neutral-700/90 dark:text-neutral-50"
+                          : "text-neutral-600 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100"
+                      }`}
+                    >
+                      {filterLabel(filter)}
+                    </button>
+                  );
+                })}
+              </div>
               <input
                 ref={searchInputRef}
                 type="search"

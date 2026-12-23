@@ -50,6 +50,8 @@ export const zh = {
   "reader.loadingTurns": "正在加载轮次...",
   "reader.loadingSteps": "正在加载步骤...",
   "reader.windowStatus": "当前显示第 {start}–{end} 轮（共 {total} 轮）",
+  "reader.expandTurn": "展开第 {index} 轮",
+  "reader.collapseTurn": "折叠第 {index} 轮",
   "reader.turnHeader": "第 {index} 轮",
   "reader.userLabel": "用户",
   "reader.assistantLabel": "助手",

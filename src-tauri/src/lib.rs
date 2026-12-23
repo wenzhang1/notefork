@@ -17,13 +17,13 @@ use tauri::{AppHandle, Emitter, LogicalSize, Manager, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 use crate::commands::{
-    ensure_initial_scan, parse_session_summary, upsert_session_cache_entry, AppState, OverlayState,
-    SessionDetailCache,
+    enrich_summaries_with_codex_root, ensure_initial_scan, parse_session_summary,
+    upsert_session_cache_entry, AppState, OverlayState, SessionDetailCache,
 };
-use crate::macos::{MacOsDriver, NOTEFORK_BUNDLE_ID};
+use crate::macos::{ActiveTerminalHint, MacOsDriver, NOTEFORK_BUNDLE_ID};
 use crate::models::{FrontmostApp, HarnessKind, OverlayContext, SessionSummary};
 use crate::store::Store;
-use crate::watcher::{SessionWatcher, WatchRoots, WatcherEvent};
+use crate::watcher::{SessionIndexer, SessionWatcher, WatchRoots, WatcherEvent};
 
 struct WatcherGuard(#[allow(dead_code)] Mutex<Option<SessionWatcher>>);
 
@@ -68,10 +68,11 @@ fn default_db_path(home: &PathBuf) -> PathBuf {
         .join("state.db")
 }
 
-fn match_summoned_session_id(
+fn match_summoned_session(
     effective_app: Option<&FrontmostApp>,
     summaries: &[SessionSummary],
-) -> Option<String> {
+    terminal_hint: Option<&ActiveTerminalHint>,
+) -> Option<SessionSummary> {
     let app = effective_app?;
     if summaries.is_empty() {
         return None;
@@ -83,31 +84,67 @@ fn match_summoned_session_id(
         return summaries
             .iter()
             .find(|s| s.harness == HarnessKind::Antigravity)
-            .map(|s| s.id.clone());
+            .cloned();
     }
     if bid.contains("ghostty") || name.contains("ghostty") {
+        if let Some(hint) = terminal_hint {
+            // 1. Exact session UUID from `codex resume <uuid>`, `claude --resume <id>`, or writer lock
+            if let Some(sid) = hint.session_id.as_deref() {
+                if let Some(exact) = summaries.iter().find(|s| {
+                    s.id == sid && hint.harness.is_none_or(|h| s.harness == h)
+                }) {
+                    return Some(exact.clone());
+                }
+            }
+            // 2. Exact harness + cwd match
+            if let (Some(h), Some(cwd)) = (hint.harness, hint.cwd.as_deref()) {
+                if let Some(by_cwd) = summaries
+                    .iter()
+                    .find(|s| s.harness == h && s.cwd == cwd)
+                {
+                    return Some(by_cwd.clone());
+                }
+            }
+            // 3. Newest session for the detected harness (Codex vs Claude)
+            if let Some(h) = hint.harness {
+                if let Some(by_harness) = summaries.iter().find(|s| s.harness == h) {
+                    return Some(by_harness.clone());
+                }
+            }
+        }
         return summaries
             .iter()
             .find(|s| matches!(s.harness, HarnessKind::Claude | HarnessKind::Codex))
-            .map(|s| s.id.clone());
+            .cloned();
     }
 
     None
+}
+
+#[allow(dead_code)]
+fn match_summoned_session_id(
+    effective_app: Option<&FrontmostApp>,
+    summaries: &[SessionSummary],
+) -> Option<String> {
+    match_summoned_session(effective_app, summaries, None).map(|s| s.id)
 }
 
 fn resolve_summon_state(
     overlay: &mut OverlayState,
     frontmost: Option<FrontmostApp>,
     cached_summaries: &[SessionSummary],
-) -> (Option<FrontmostApp>, Option<String>) {
+    terminal_hint: Option<&ActiveTerminalHint>,
+) -> (Option<FrontmostApp>, Option<String>, Option<SessionSummary>) {
     if let Some(app_info) = frontmost.filter(|a| a.bundle_id != NOTEFORK_BUNDLE_ID) {
         overlay.summoned_app = Some(app_info);
     }
-    overlay.summoned_session_id =
-        match_summoned_session_id(overlay.summoned_app.as_ref(), cached_summaries);
+    let matched = match_summoned_session(overlay.summoned_app.as_ref(), cached_summaries, terminal_hint);
+    overlay.summoned_session_id = matched.as_ref().map(|s| s.id.clone());
+    overlay.summoned_session = matched;
     (
         overlay.summoned_app.clone(),
         overlay.summoned_session_id.clone(),
+        overlay.summoned_session.clone(),
     )
 }
 
@@ -144,18 +181,103 @@ fn toggle_overlay(app: &AppHandle) {
     }
 
     let frontmost = state.driver.frontmost_app();
-    let cached_summaries = state
-        .sessions_cache
-        .lock()
-        .map(|guard| guard.clone())
-        .unwrap_or_default();
+    let effective_app = frontmost
+        .clone()
+        .filter(|a| a.bundle_id != NOTEFORK_BUNDLE_ID)
+        .or_else(|| {
+            state
+                .overlay
+                .lock()
+                .ok()
+                .and_then(|o| o.summoned_app.clone())
+        });
 
-    let (summoned_app_out, summoned_session_out) = {
+    let terminal_hint = effective_app.as_ref().and_then(|app_info| {
+        let bid = app_info.bundle_id.to_ascii_lowercase();
+        let name = app_info.name.to_ascii_lowercase();
+        if bid.contains("ghostty") || name.contains("ghostty") {
+            Some(
+                state
+                    .driver
+                    .detect_active_terminal_hint(app_info.pid, &state.watch_roots.codex_sessions),
+            )
+        } else {
+            None
+        }
+    });
+
+    // Fast fresh scan (uses stat + summary_by_path mtime cache, ~3-10ms) so newly-started chats
+    // in Antigravity or Ghostty (Codex/Claude) are matched accurately on hotkey summon.
+    let target_harness = effective_app.as_ref().and_then(|app_info| {
+        let bid = app_info.bundle_id.to_ascii_lowercase();
+        let name = app_info.name.to_ascii_lowercase();
+        if bid.contains("antigravity") || name.contains("antigravity") {
+            Some(HarnessKind::Antigravity)
+        } else if bid.contains("ghostty") || name.contains("ghostty") {
+            terminal_hint.as_ref().and_then(|h| h.harness)
+        } else {
+            None
+        }
+    });
+
+    let mut fresh_candidates = {
+        let mut path_cache = state
+            .summary_by_path
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let search_id = terminal_hint
+            .as_ref()
+            .and_then(|h| h.session_id.as_deref());
+        let mut page = SessionIndexer::scan_page(
+            &state.watch_roots,
+            target_harness,
+            0,
+            20,
+            search_id,
+            &mut path_cache,
+        );
+        if page.sessions.is_empty() && search_id.is_some() {
+            page = SessionIndexer::scan_page(
+                &state.watch_roots,
+                target_harness,
+                0,
+                20,
+                None,
+                &mut path_cache,
+            );
+        }
+        page.sessions
+    };
+    enrich_summaries_with_codex_root(
+        &state.store,
+        &mut fresh_candidates,
+        Some(&state.watch_roots.codex_sessions),
+    );
+    if !fresh_candidates.is_empty() {
+        crate::commands::merge_sessions_cache(&state.sessions_cache, fresh_candidates.clone());
+    }
+
+    let cached_summaries = if !fresh_candidates.is_empty() {
+        fresh_candidates
+    } else {
+        state
+            .sessions_cache
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    };
+
+    let (summoned_app_out, summoned_session_id_out, summoned_session_out) = {
         let mut overlay = match state.overlay.lock() {
             Ok(guard) => guard,
             Err(_) => return,
         };
-        resolve_summon_state(&mut overlay, frontmost, &cached_summaries)
+        resolve_summon_state(
+            &mut overlay,
+            frontmost,
+            &cached_summaries,
+            terminal_hint.as_ref(),
+        )
     };
 
     resize_and_center_overlay(&window);
@@ -164,7 +286,8 @@ fn toggle_overlay(app: &AppHandle) {
 
     let ctx = OverlayContext {
         summoned_app: summoned_app_out,
-        summoned_session_id: summoned_session_out,
+        summoned_session_id: summoned_session_id_out,
+        summoned_session: summoned_session_out,
         accessibility_trusted: state.driver.is_accessibility_trusted(),
     };
     let _ = app.emit("overlay-summoned", ctx);
@@ -225,6 +348,7 @@ pub fn run() {
         overlay: Arc::new(Mutex::new(OverlayState {
             summoned_app: None,
             summoned_session_id: None,
+            summoned_session: None,
             current_hotkey: Some(prefs.hotkey.clone()),
         })),
         sessions_cache: Arc::clone(&sessions_cache),
@@ -404,11 +528,12 @@ mod tests {
                 name: "Antigravity".to_string(),
             }),
             summoned_session_id: None,
+            summoned_session: None,
             current_hotkey: Some("Option+Space".to_string()),
         };
 
         // Frontmost is NoteFork itself: keep preserved Antigravity app and match its session.
-        let (app_out, sid_out) = resolve_summon_state(
+        let (app_out, sid_out, sess_out) = resolve_summon_state(
             &mut overlay,
             Some(FrontmostApp {
                 bundle_id: NOTEFORK_BUNDLE_ID.to_string(),
@@ -416,12 +541,14 @@ mod tests {
                 name: "NoteFork".to_string(),
             }),
             &cached,
+            None,
         );
         assert_eq!(app_out.as_ref().map(|a| a.bundle_id.as_str()), Some(ANTIGRAVITY_BUNDLE_ID));
         assert_eq!(sid_out.as_deref(), Some("agy-1"));
+        assert_eq!(sess_out.as_ref().map(|s| s.id.as_str()), Some("agy-1"));
 
         // Switching frontmost to Ghostty updates both app and matched session.
-        let (app_out2, sid_out2) = resolve_summon_state(
+        let (app_out2, sid_out2, sess_out2) = resolve_summon_state(
             &mut overlay,
             Some(FrontmostApp {
                 bundle_id: GHOSTTY_BUNDLE_ID.to_string(),
@@ -429,9 +556,54 @@ mod tests {
                 name: "Ghostty".to_string(),
             }),
             &cached,
+            None,
         );
         assert_eq!(app_out2.as_ref().map(|a| a.bundle_id.as_str()), Some(GHOSTTY_BUNDLE_ID));
         assert_eq!(sid_out2.as_deref(), Some("ghostty-codex"));
+        assert_eq!(sess_out2.as_ref().map(|s| s.id.as_str()), Some("ghostty-codex"));
+    }
+
+    #[test]
+    fn match_summoned_session_prefers_exact_ghostty_codex_resume_uuid_and_harness_hint() {
+        let mut s_claude = summary("claude-newest", HarnessKind::Claude, "2026-12-22T05:00:00Z");
+        s_claude.cwd = "/workspace/app".to_string();
+        let mut s_codex_a = summary(
+            "01a278eb-95d3-7ee2-af0a-805ac2ad95b1",
+            HarnessKind::Codex,
+            "2026-12-22T03:00:00Z",
+        );
+        s_codex_a.cwd = "/workspace/sports".to_string();
+        let mut s_codex_b = summary(
+            "01a29999-95d3-7ee2-af0a-805ac2ad95b1",
+            HarnessKind::Codex,
+            "2026-12-22T04:00:00Z",
+        );
+        s_codex_b.cwd = "/workspace/other".to_string();
+
+        let list = vec![s_claude, s_codex_b, s_codex_a];
+        let ghostty = FrontmostApp {
+            bundle_id: GHOSTTY_BUNDLE_ID.to_string(),
+            pid: 99,
+            name: "Ghostty".to_string(),
+        };
+
+        // Even though Claude is newer, exact Codex UUID hint picks the exact Codex session!
+        let exact_hint = ActiveTerminalHint {
+            harness: Some(HarnessKind::Codex),
+            session_id: Some("01a278eb-95d3-7ee2-af0a-805ac2ad95b1".to_string()),
+            cwd: None,
+        };
+        let matched = match_summoned_session(Some(&ghostty), &list, Some(&exact_hint)).unwrap();
+        assert_eq!(matched.id, "01a278eb-95d3-7ee2-af0a-805ac2ad95b1");
+
+        // Without UUID, Codex + cwd hint picks the matching Codex session by cwd!
+        let cwd_hint = ActiveTerminalHint {
+            harness: Some(HarnessKind::Codex),
+            session_id: None,
+            cwd: Some("/workspace/sports".to_string()),
+        };
+        let matched_cwd = match_summoned_session(Some(&ghostty), &list, Some(&cwd_hint)).unwrap();
+        assert_eq!(matched_cwd.id, "01a278eb-95d3-7ee2-af0a-805ac2ad95b1");
     }
 
     #[test]

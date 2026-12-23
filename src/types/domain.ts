@@ -241,5 +241,6 @@ export interface SessionPage {
 export interface OverlayContext {
   summoned_app: FrontmostApp | null;
   summoned_session_id: string | null;
+  summoned_session?: SessionSummary | null;
   accessibility_trusted: boolean;
 }

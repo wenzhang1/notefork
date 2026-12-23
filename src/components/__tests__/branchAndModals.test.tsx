@@ -520,9 +520,9 @@ describe("BranchModal, PendingLinkBanner, WorktreeManager & SettingsModal", () =
     });
     expect(mockInvoke).not.toHaveBeenCalledWith("hide_overlay_cmd", undefined);
 
-    // Switch to Claude session via harness filter pill
-    await user.click(screen.getByRole("button", { name: "Claude" }));
+    // Switch to Claude session via harness filter inside the session picker dropdown
     await user.click(screen.getByRole("button", { name: /AGY Design Chat/i }));
+    await user.click(screen.getByRole("button", { name: "Claude" }));
     await user.click(await screen.findByRole("button", { name: /Auth Refactor.*\/Users\/dev\/project/i }));
 
     await waitFor(() => {
@@ -561,8 +561,8 @@ describe("BranchModal, PendingLinkBanner, WorktreeManager & SettingsModal", () =
       expect(screen.queryByRole("dialog", { name: /Branch from Turn #3/i })).not.toBeInTheDocument();
     });
 
-    await user.click(screen.getByRole("button", { name: "Codex" }));
     await user.click(screen.getByRole("button", { name: /Auth Refactor/i }));
+    await user.click(screen.getByRole("button", { name: "Codex" }));
     await user.click(await screen.findByRole("button", { name: /Codex CLI Task.*\/Users\/dev\/project/i }));
 
     await waitFor(() => {

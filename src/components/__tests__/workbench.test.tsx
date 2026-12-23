@@ -1146,13 +1146,21 @@ describe("Workbench UI", () => {
 
     renderWorkbench();
 
-    // Initially loads latest 15 turns (#11..#25) while TurnOutline shows all 25
+    // Initially loads latest 15 turns (#11..#25), shows TurnOutline newest-first (#25 at top),
+    // and collapses all turns except the latest (#25) until manually expanded.
     await waitFor(() => {
       expect(screen.getByText("Turn Outline (25)")).toBeInTheDocument();
       expect(screen.getByText("Answer body for turn 25.")).toBeInTheDocument();
     });
+    expect(screen.queryByText("Answer body for turn 24.")).not.toBeInTheDocument();
     expect(screen.queryByText("Answer body for turn 5.")).not.toBeInTheDocument();
     expect(screen.getByTestId("load-earlier-turns-btn")).toBeInTheDocument();
+
+    // Manually expanding Turn #24 mounts its Markdown body lazily
+    await user.click(screen.getByTestId("turn-toggle-turn-big-24"));
+    await waitFor(() => {
+      expect(screen.getByText("Answer body for turn 24.")).toBeInTheDocument();
+    });
 
     // Expand lazy steps on Turn #25 -> calls get_turn_steps on demand
     const stepsBtn = screen.getByRole("button", { name: /Thinking · 2 tool calls/i });
@@ -1167,7 +1175,7 @@ describe("Workbench UI", () => {
       expect(screen.getByText("src/perf.rs")).toBeInTheDocument();
     });
 
-    // Click "Load earlier turns (+15)" -> prepends turns #1..#10
+    // Click "Load earlier turns (+15)" -> prepends turns #1..#10 (collapsed by default)
     await user.click(screen.getByTestId("load-earlier-turns-btn"));
     await waitFor(() => {
       expect(mockInvoke).toHaveBeenCalledWith("get_session_window", {
@@ -1177,7 +1185,65 @@ describe("Workbench UI", () => {
         limit: 15,
         focus_turn_index: null,
       });
+      expect(screen.getByTestId("turn-toggle-turn-big-5")).toBeInTheDocument();
+    });
+    expect(screen.queryByText("Answer body for turn 5.")).not.toBeInTheDocument();
+    await user.click(screen.getByTestId("turn-toggle-turn-big-5"));
+    await waitFor(() => {
       expect(screen.getByText("Answer body for turn 5.")).toBeInTheDocument();
+    });
+  });
+
+  it("auto_switches_to_summoned_session_even_when_filtered_to_another_harness", async () => {
+    const user = userEvent.setup();
+    const codexSess: SessionSummary = {
+      id: "codex-active-1",
+      harness: "codex",
+      title: "Active Ghostty Codex Session",
+      cwd: "/Users/dev/sports",
+      file_path: "/tmp/codex/active.jsonl",
+      updated_at: "2026-12-22T12:00:00Z",
+      turn_count: 1,
+      last_context_tokens: 40000,
+      last_cache_read_tokens: 35000,
+      branch_parent_id: null,
+      branch_label: null,
+      worktree_path: null,
+    };
+    setupMockBackend({
+      sessions: [sessionMain, codexSess],
+    });
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Auth Refactor/i })).toBeInTheDocument();
+    });
+
+    // User filters dropdown to Claude only
+    await user.click(screen.getByRole("button", { name: /Auth Refactor/i }));
+    await user.click(screen.getByRole("button", { name: "Claude" }));
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // Hotkey summoned from Ghostty running codex -> directly switches to codex-active-1!
+    await act(async () => {
+      eventHandlers["overlay-summoned"]?.({
+        payload: {
+          summoned_app: {
+            bundle_id: "com.mitchellh.ghostty",
+            pid: 9999,
+            name: "Ghostty",
+          },
+          summoned_session_id: codexSess.id,
+          summoned_session: codexSess,
+          accessibility_trusted: true,
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /Active Ghostty Codex Session/i }),
+      ).toBeInTheDocument();
     });
   });
 });

@@ -24,11 +24,13 @@ export const TurnOutline = memo(function TurnOutline({
   const [filter, setFilter] = useState("");
 
   const filteredTurns = useMemo(() => {
+    // Show newest turns first so the latest turn is immediately visible at the top.
+    const ordered = [...turns].sort((a, b) => b.index - a.index);
     const q = filter.trim().toLowerCase();
     if (q.length === 0) {
-      return turns;
+      return ordered;
     }
-    return turns.filter((turn) => {
+    return ordered.filter((turn) => {
       return (
         `#${turn.index}`.includes(q) ||
         turn.user_text.toLowerCase().includes(q) ||

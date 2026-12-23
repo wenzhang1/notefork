@@ -397,5 +397,7 @@ pub struct ReturnBranchResult {
 pub struct OverlayContext {
     pub summoned_app: Option<FrontmostApp>,
     pub summoned_session_id: Option<String>,
+    #[serde(default)]
+    pub summoned_session: Option<SessionSummary>,
     pub accessibility_trusted: bool,
 }

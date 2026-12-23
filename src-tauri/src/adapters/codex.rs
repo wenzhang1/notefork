@@ -2,9 +2,12 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use chrono::Utc;
 use memchr::memmem;
+use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
@@ -206,6 +209,180 @@ struct FastUsage {
     input_tokens: Option<u64>,
     cached_input_tokens: Option<u64>,
     output_tokens: Option<u64>,
+}
+
+pub(crate) fn is_codex_system_preamble(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    if trimmed.is_empty() {
+        return true;
+    }
+    const PREFIXES: &[&str] = &[
+        "# AGENTS.md instructions",
+        "<INSTRUCTIONS>",
+        "<environment_context>",
+        "<permissions instructions>",
+        "<user_instructions>",
+        "<collaboration_mode>",
+        "<turn_aborted>",
+        "<subagent_notification>",
+        "<AGENTS.md",
+    ];
+    PREFIXES.iter().any(|p| trimmed.starts_with(p))
+}
+
+fn format_subagent_title(nickname: Option<&str>, agent_path: Option<&str>) -> Option<String> {
+    let nick = nickname.map(str::trim).filter(|s| !s.is_empty());
+    let short_path = agent_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|p| p.trim_start_matches("/root/").trim_start_matches('/'));
+    match (nick, short_path) {
+        (Some(n), Some(p)) if !p.is_empty() => Some(truncate_chars(&format!("[Subagent · {n}] {p}"), TITLE_MAX_CHARS)),
+        (Some(n), _) => Some(truncate_chars(&format!("[Subagent · {n}]"), TITLE_MAX_CHARS)),
+        (None, Some(p)) if !p.is_empty() => Some(truncate_chars(&format!("[Subagent] {p}"), TITLE_MAX_CHARS)),
+        _ => None,
+    }
+}
+
+fn extract_subagent_title_from_meta(payload: &Value) -> Option<String> {
+    let spawn = payload
+        .get("source")
+        .and_then(|s| s.get("subagent"))
+        .and_then(|s| s.get("thread_spawn"))?;
+    let nick = spawn.get("agent_nickname").and_then(Value::as_str);
+    let path = spawn.get("agent_path").and_then(Value::as_str);
+    format_subagent_title(nick, path)
+}
+
+fn derive_codex_title(turns: &[Turn], subagent_title: Option<&str>, fallback_id: &str) -> String {
+    if let Some(real_prompt) = turns
+        .iter()
+        .map(|t| t.user_text.as_str())
+        .find(|txt| !is_codex_system_preamble(txt))
+    {
+        let derived = derive_title(real_prompt);
+        if !derived.is_empty() {
+            return derived;
+        }
+    }
+    if let Some(sub) = subagent_title.filter(|s| !s.is_empty()) {
+        return sub.to_string();
+    }
+    turns
+        .first()
+        .map(|t| derive_title(&t.user_text))
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| fallback_id.to_string())
+}
+
+#[derive(Default)]
+struct CachedCodexTitles {
+    codex_home: std::path::PathBuf,
+    sqlite_stamp: Option<(u64, Option<SystemTime>)>,
+    index_stamp: Option<(u64, Option<SystemTime>)>,
+    titles: HashMap<String, String>,
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, Option<SystemTime>)> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
+/// Reads human-readable Codex session titles from `~/.codex/state_5.sqlite` (read-only) and
+/// `~/.codex/session_index.jsonl`, cached by file `(len, mtime)` so repeated calls cost ~0ms.
+pub fn load_codex_metadata_titles(codex_sessions_root: &Path) -> HashMap<String, String> {
+    let Some(codex_home) = codex_sessions_root.parent() else {
+        return HashMap::new();
+    };
+    let sqlite_path = codex_home.join("state_5.sqlite");
+    let index_path = codex_home.join("session_index.jsonl");
+    let sqlite_stamp = file_stamp(&sqlite_path);
+    let index_stamp = file_stamp(&index_path);
+    if sqlite_stamp.is_none() && index_stamp.is_none() {
+        return HashMap::new();
+    }
+
+    static CACHE: OnceLock<Mutex<CachedCodexTitles>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(CachedCodexTitles::default()));
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.codex_home == codex_home
+            && guard.sqlite_stamp == sqlite_stamp
+            && guard.index_stamp == index_stamp
+        {
+            return guard.titles.clone();
+        }
+    }
+
+    let mut titles: HashMap<String, String> = HashMap::new();
+
+    if sqlite_path.is_file() {
+        if let Ok(conn) = Connection::open_with_flags(
+            &sqlite_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            let _ = conn.busy_timeout(std::time::Duration::from_millis(50));
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT id, COALESCE(name, ''), COALESCE(title, ''), COALESCE(first_user_message, ''), agent_nickname, agent_path FROM threads",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                    ))
+                }) {
+                    for row in rows.flatten() {
+                        let (id, name, title, first_msg, nick, agent_path) = row;
+                        let candidate = [name.as_str(), title.as_str(), first_msg.as_str()]
+                            .into_iter()
+                            .find(|s| !s.trim().is_empty() && !is_codex_system_preamble(s))
+                            .map(derive_title)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                format_subagent_title(nick.as_deref(), agent_path.as_deref())
+                            });
+                        if let Some(t) = candidate {
+                            titles.insert(id, t);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(raw) = fs::read_to_string(&index_path) {
+        for line in raw.lines() {
+            let Ok(val) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let Some(id) = val.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if let Some(name) = val
+                .get("thread_name")
+                .and_then(Value::as_str)
+                .map(derive_title)
+                .filter(|s| !s.is_empty())
+            {
+                titles.insert(id.to_string(), name);
+            }
+        }
+    }
+
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.codex_home = codex_home.to_path_buf();
+    guard.sqlite_stamp = sqlite_stamp;
+    guard.index_stamp = index_stamp;
+    guard.titles = titles.clone();
+    titles
 }
 
 /// Streaming SIMD-prefiltered Codex parser supporting incremental tail appends and lazy steps.
@@ -612,11 +789,7 @@ pub fn parse_codex_indexed_incremental(
         .map(|wt| (wt.byte_start, wt.byte_end))
         .collect();
 
-    let title = turns
-        .first()
-        .map(|t| derive_title(&t.user_text))
-        .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| id.clone());
+    let title = derive_codex_title(&turns, None, &id);
 
     let (last_context_tokens, last_cache_read_tokens) = turns
         .iter()
@@ -908,12 +1081,7 @@ pub fn parse_codex_session(path: &Path) -> Result<(SessionSummary, Vec<Turn>)> {
         .unwrap_or_default();
     let cwd = latest_cwd(&records, &(0..records.len()).collect::<Vec<_>>()).unwrap_or_default();
     let updated_at = latest_timestamp(&records).unwrap_or_default();
-    let title = analysis
-        .turns
-        .first()
-        .map(|t| derive_title(&t.user_text))
-        .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| id.clone());
+    let title = derive_codex_title(&analysis.turns, None, &id);
 
     let (last_context_tokens, last_cache_read_tokens) = analysis
         .turns
@@ -951,8 +1119,10 @@ pub fn parse_codex_summary_fast(path: &Path) -> Result<SessionSummary> {
     let mut valid_records = 0usize;
     let mut id: Option<String> = None;
     let mut parent_thread_id: Option<String> = None;
+    let mut subagent_title: Option<String> = None;
     let mut cwd: Option<String> = None;
     let mut title: Option<String> = None;
+    let mut fallback_preamble_title: Option<String> = None;
     let mut updated_at: Option<String> = None;
     let mut turn_count = 0usize;
     let mut last_context_tokens: Option<u64> = None;
@@ -989,6 +1159,9 @@ pub fn parse_codex_summary_fast(path: &Path) -> Result<SessionSummary> {
                     {
                         parent_thread_id = Some(parent.to_string());
                     }
+                    if subagent_title.is_none() {
+                        subagent_title = extract_subagent_title_from_meta(payload);
+                    }
                 }
             }
             Some("response_item") => {
@@ -1002,9 +1175,16 @@ pub fn parse_codex_summary_fast(path: &Path) -> Result<SessionSummary> {
                         ) {
                             turn_count += 1;
                             if title.is_none() {
-                                let derived = derive_title(&user_text);
-                                if !derived.is_empty() {
-                                    title = Some(derived);
+                                if !is_codex_system_preamble(&user_text) {
+                                    let derived = derive_title(&user_text);
+                                    if !derived.is_empty() {
+                                        title = Some(derived);
+                                    }
+                                } else if fallback_preamble_title.is_none() {
+                                    let derived = derive_title(&user_text);
+                                    if !derived.is_empty() {
+                                        fallback_preamble_title = Some(derived);
+                                    }
                                 }
                             }
                         }
@@ -1037,7 +1217,10 @@ pub fn parse_codex_summary_fast(path: &Path) -> Result<SessionSummary> {
                 .map(str::to_string)
         })
         .unwrap_or_default();
-    let title = title.unwrap_or_else(|| id.clone());
+    let title = title
+        .or(subagent_title)
+        .or(fallback_preamble_title)
+        .unwrap_or_else(|| id.clone());
     let updated_at = updated_at
         .or_else(|| file_mtime_rfc3339(path))
         .unwrap_or_default();
@@ -2689,5 +2872,76 @@ mod tests {
             json!(["/tmp/wt/isolated-codex"])
         );
         assert_eq!(forked_records[0]["payload"]["cwd"], "/tmp/wt/isolated-codex");
+    }
+
+    #[test]
+    fn fast_summary_skips_agents_md_preamble_and_labels_subagents() {
+        let dir = tempdir().unwrap();
+        let real_path = dir.path().join("rollout-real.jsonl");
+        write_jsonl(
+            &real_path,
+            &[
+                json!({
+                    "timestamp": "2026-12-22T01:00:00Z",
+                    "type": "session_meta",
+                    "payload": { "id": "codex-real", "cwd": "/Users/dev/SportsClub" }
+                }),
+                json!({
+                    "timestamp": "2026-12-22T01:00:01Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{ "type": "input_text", "text": "# AGENTS.md instructions for /Users/dev/SportsClub\n\n<INSTRUCTIONS>..." }]
+                    }
+                }),
+                json!({
+                    "timestamp": "2026-12-22T01:00:02Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{ "type": "input_text", "text": "看看现在的分支和PR状态" }]
+                    }
+                }),
+            ],
+        );
+
+        let summary = parse_codex_summary_fast(&real_path).unwrap();
+        assert_eq!(summary.title, "看看现在的分支和PR状态");
+
+        let sub_path = dir.path().join("rollout-subagent.jsonl");
+        write_jsonl(
+            &sub_path,
+            &[
+                json!({
+                    "timestamp": "2026-12-22T01:00:00Z",
+                    "type": "session_meta",
+                    "payload": {
+                        "id": "codex-sub",
+                        "cwd": "/Users/dev/SportsClub",
+                        "source": {
+                            "subagent": {
+                                "thread_spawn": {
+                                    "agent_nickname": "Pasteur",
+                                    "agent_path": "/root/language_world_review"
+                                }
+                            }
+                        }
+                    }
+                }),
+                json!({
+                    "timestamp": "2026-12-22T01:00:01Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{ "type": "input_text", "text": "# AGENTS.md instructions for /Users/dev/SportsClub" }]
+                    }
+                }),
+            ],
+        );
+        let sub_summary = parse_codex_summary_fast(&sub_path).unwrap();
+        assert_eq!(sub_summary.title, "[Subagent · Pasteur] language_world_review");
     }
 }
