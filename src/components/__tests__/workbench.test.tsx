@@ -371,7 +371,7 @@ describe("Workbench UI", () => {
     // Toggling language must not re-fetch session detail or re-register Tauri listeners
     const detailCalls = mockInvoke.mock.calls.filter(([cmd]) => cmd === "get_session_detail");
     expect(detailCalls).toHaveLength(1);
-    expect(mockListen).toHaveBeenCalledTimes(3);
+    expect(mockListen).toHaveBeenCalledTimes(6);
   });
 
   it("displays_turn_context_fullness_and_collapsed_tools", async () => {
@@ -2149,6 +2149,75 @@ describe("Workbench UI", () => {
     await user.click(screen.getByTestId("update-run-terminal-btn"));
     await waitFor(() => {
       expect(mockInvoke).toHaveBeenCalledWith("run_update_in_terminal_cmd", undefined);
+    });
+  });
+
+  it("handles_tray_menu_events_for_about_settings_and_check_updates", async () => {
+    const user = userEvent.setup();
+    setupMockBackend({
+      handlers: {
+        get_app_version_cmd: () => "0.1.0",
+        open_release_url_cmd: () => undefined,
+        check_for_update_cmd: () => ({
+          current_version: "0.1.0",
+          latest_version: "0.2.0",
+          has_update: true,
+          release_url: "https://github.com/wenzhang1/notefork/releases/tag/v0.2.0",
+          release_notes: "",
+          asset_name: "NoteFork_0.2.0_aarch64.app.tar.gz",
+          asset_url:
+            "https://github.com/wenzhang1/notefork/releases/download/v0.2.0/NoteFork_0.2.0_aarch64.app.tar.gz",
+          checksums_url: null,
+          can_auto_update: true,
+          install_path: "/Applications/NoteFork.app",
+          install_command:
+            "curl -fsSL https://raw.githubusercontent.com/wenzhang1/notefork/main/scripts/install.sh | bash",
+        }),
+      },
+    });
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(eventHandlers["tray-open-about"]).toBeDefined();
+      expect(eventHandlers["tray-open-settings"]).toBeDefined();
+      expect(eventHandlers["tray-check-update"]).toBeDefined();
+    });
+
+    // Tray -> About opens AboutModal with logo, version, and GitHub link
+    await act(async () => {
+      eventHandlers["tray-open-about"]?.({ payload: undefined });
+    });
+    const aboutModal = await screen.findByTestId("about-modal");
+    expect(within(aboutModal).getByAltText("NoteFork")).toBeInTheDocument();
+    expect(within(aboutModal).getByText("v0.1.0")).toBeInTheDocument();
+
+    await user.click(screen.getByTestId("about-github-btn"));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("open_release_url_cmd", {
+        url: "https://github.com/wenzhang1/notefork",
+      });
+    });
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByTestId("about-modal")).not.toBeInTheDocument();
+    });
+
+    // Tray -> Settings opens SettingsModal
+    await act(async () => {
+      eventHandlers["tray-open-settings"]?.({ payload: undefined });
+    });
+    expect(await screen.findByRole("dialog", { name: "Settings" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Close" }));
+
+    // Tray -> Check for Updates triggers update check and surfaces TopBar pill
+    await act(async () => {
+      eventHandlers["tray-check-update"]?.({ payload: undefined });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("update-action-pill")).toHaveTextContent(
+        "Update v0.2.0 →",
+      );
     });
   });
 });

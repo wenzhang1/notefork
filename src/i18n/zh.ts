@@ -262,6 +262,13 @@ export const zh = {
   "settings.saving": "保存中...",
   "settings.cancel": "取消",
 
+  // About Modal
+  "about.title": "关于 NoteFork",
+  "about.description":
+    "面向 AI 编程工具的轻量悬浮伴侣：Google Docs 式划词批注与无损对话分叉。",
+  "about.github": "GitHub 仓库",
+  "about.footer": "MIT 开源协议 · 基于 Tauri 2 与 Rust 构建",
+
   // Toasts & Common
   "toast.feedbackSent": "批注已粘贴到 {app}。",
   "toast.feedbackCopied": "批注已复制到剪贴板。",

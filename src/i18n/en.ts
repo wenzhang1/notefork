@@ -264,6 +264,13 @@ export const en = {
   "settings.saving": "Saving...",
   "settings.cancel": "Cancel",
 
+  // About Modal
+  "about.title": "About NoteFork",
+  "about.description":
+    "Google Docs-style inline commenting & non-destructive conversation branching for your AI coding harnesses.",
+  "about.github": "GitHub",
+  "about.footer": "MIT License · Built with Tauri 2 & Rust",
+
   // Toasts & Common
   "toast.feedbackSent": "Feedback pasted into {app}.",
   "toast.feedbackCopied": "Feedback copied to clipboard.",

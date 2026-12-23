@@ -7,6 +7,7 @@ import {
   type ReactNode,
 } from "react";
 import { useI18n, normalizeLang } from "./i18n";
+import { AboutModal } from "./components/AboutModal";
 import { BranchModal } from "./components/BranchModal";
 import { BranchTree, type DeleteBranchOptions } from "./components/BranchTree";
 import { DraftCommentsSidebar, type SidebarScope } from "./components/DraftCommentsSidebar";
@@ -182,6 +183,7 @@ export function App({
   const [branchTargetTurn, setBranchTargetTurn] = useState<Turn | null>(null);
   const [worktreesOpen, setWorktreesOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [aboutOpen, setAboutOpen] = useState(false);
   const [latestCandidateSessionId, setLatestCandidateSessionId] = useState<string | null>(
     null,
   );
@@ -204,6 +206,7 @@ export function App({
   const toastTimerRef = useRef<number | null>(null);
   const popoverOpenRef = useRef(false);
   const lockedSessionIdRef = useRef<string | null>(null);
+  const manualCheckUpdateRef = useRef<() => void>(() => {});
   const tRef = useRef(t);
 
   selectedSessionRef.current = selectedSession;
@@ -1017,6 +1020,46 @@ export function App({
         return;
       }
       unlisteners.push(unlistenCandidate);
+
+      const unlistenAbout = await tauriApi.onTrayOpenAbout(() => {
+        if (!active) {
+          return;
+        }
+        setSettingsOpen(false);
+        setWorktreesOpen(false);
+        setAboutOpen(true);
+      });
+      if (!active) {
+        unlistenAbout();
+        return;
+      }
+      unlisteners.push(unlistenAbout);
+
+      const unlistenSettings = await tauriApi.onTrayOpenSettings(() => {
+        if (!active) {
+          return;
+        }
+        setAboutOpen(false);
+        setWorktreesOpen(false);
+        setSettingsOpen(true);
+      });
+      if (!active) {
+        unlistenSettings();
+        return;
+      }
+      unlisteners.push(unlistenSettings);
+
+      const unlistenCheckUpdate = await tauriApi.onTrayCheckUpdate(() => {
+        if (!active) {
+          return;
+        }
+        manualCheckUpdateRef.current();
+      });
+      if (!active) {
+        unlistenCheckUpdate();
+        return;
+      }
+      unlisteners.push(unlistenCheckUpdate);
     };
 
     void register();
@@ -1053,6 +1096,11 @@ export function App({
         setSettingsOpen(false);
         return;
       }
+      if (aboutOpen) {
+        event.preventDefault();
+        setAboutOpen(false);
+        return;
+      }
       if (mismatchPending) {
         event.preventDefault();
         setMismatchPending(false);
@@ -1070,6 +1118,7 @@ export function App({
     branchTargetTurn,
     worktreesOpen,
     settingsOpen,
+    aboutOpen,
     mismatchPending,
     commentPopoverOpen,
   ]);
@@ -1575,6 +1624,18 @@ export function App({
       showToast(t("toast.error", { error: String(err) }), "error");
     }
   }, [updateInfo, showToast, t]);
+
+  const handleOpenGitHubRepo = useCallback(async () => {
+    try {
+      await tauriApi.openReleaseUrl("https://github.com/wenzhang1/notefork");
+    } catch (err) {
+      showToast(t("toast.error", { error: String(err) }), "error");
+    }
+  }, [showToast, t]);
+
+  manualCheckUpdateRef.current = () => {
+    void handleManualCheckForUpdate();
+  };
 
   const handleCreateAnnotation = useCallback(
     async (anchor: TextAnchor, body: string) => {
@@ -2403,6 +2464,18 @@ export function App({
             onClose={() => setSettingsOpen(false)}
           />
         ))}
+
+      {aboutOpen && (
+        <AboutModal
+          appVersion={appVersion}
+          updateStatus={updateStatus}
+          updateInfo={updateInfo}
+          onCheckForUpdate={() => void handleManualCheckForUpdate()}
+          onApplyUpdate={() => void handleApplyUpdate()}
+          onOpenGitHub={() => void handleOpenGitHubRepo()}
+          onClose={() => setAboutOpen(false)}
+        />
+      )}
     </div>
   );
 }

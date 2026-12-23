@@ -343,4 +343,16 @@ export const tauriApi = {
   ): Promise<UnlistenFn> {
     return subscribeEvent<OverlayContext>("overlay-summoned", handler);
   },
+
+  onTrayOpenAbout(handler: () => void): Promise<UnlistenFn> {
+    return subscribeEvent<void>("tray-open-about", () => handler());
+  },
+
+  onTrayOpenSettings(handler: () => void): Promise<UnlistenFn> {
+    return subscribeEvent<void>("tray-open-settings", () => handler());
+  },
+
+  onTrayCheckUpdate(handler: () => void): Promise<UnlistenFn> {
+    return subscribeEvent<void>("tray-check-update", () => handler());
+  },
 };

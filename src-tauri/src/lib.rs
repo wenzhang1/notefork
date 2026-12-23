@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
@@ -27,6 +27,25 @@ use crate::store::Store;
 use crate::watcher::{SessionIndexer, SessionWatcher, WatchRoots, WatcherEvent};
 
 struct WatcherGuard(#[allow(dead_code)] Mutex<Option<SessionWatcher>>);
+
+pub(crate) struct TrayMenuHandles {
+    check_update_item: Mutex<Option<MenuItem<tauri::Wry>>>,
+}
+
+pub(crate) fn set_tray_update_item_ready(app: &AppHandle, ready: bool) {
+    if let Some(handles) = app.try_state::<TrayMenuHandles>() {
+        if let Ok(guard) = handles.check_update_item.lock() {
+            if let Some(item) = guard.as_ref() {
+                let label = if ready {
+                    "Restart to Update"
+                } else {
+                    "Check for Updates"
+                };
+                let _ = item.set_text(label);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 struct SessionUpdatedEvent {
@@ -623,17 +642,87 @@ fn toggle_overlay(app: &AppHandle) {
     let _ = app.emit("overlay-summoned", ctx);
 }
 
+fn show_overlay_for_action(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let state = app.state::<AppState>();
+    let needs_initial_position = match state.overlay.lock() {
+        Ok(mut overlay) => {
+            let needs_pos = !overlay.has_positioned;
+            overlay.has_positioned = true;
+            overlay.last_shown_at = Some(std::time::Instant::now());
+            needs_pos
+        }
+        Err(_) => false,
+    };
+    if needs_initial_position {
+        resize_and_center_overlay(&window);
+    } else {
+        let _ = window.set_always_on_top(true);
+        let _ = window.set_visible_on_all_workspaces(true);
+    }
+    let _ = window.show();
+    let _ = window.set_focus();
+}
+
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    let about_item = MenuItem::with_id(app, "about", "About NoteFork", true, None::<&str>)?;
+    let check_update_item =
+        MenuItem::with_id(app, "check_update", "Check for Updates", true, None::<&str>)?;
+    let sep1 = PredefinedMenuItem::separator(app)?;
     let open_item = MenuItem::with_id(app, "open", "Open NoteFork", true, None::<&str>)?;
+    let settings_item = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
+    let sep2 = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit NoteFork", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open_item, &quit_item])?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &about_item,
+            &check_update_item,
+            &sep1,
+            &open_item,
+            &settings_item,
+            &sep2,
+            &quit_item,
+        ],
+    )?;
+
+    app.manage(TrayMenuHandles {
+        check_update_item: Mutex::new(Some(check_update_item)),
+    });
 
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)
         .tooltip("NoteFork")
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
+            "about" => {
+                show_overlay_for_action(app);
+                let _ = app.emit("tray-open-about", ());
+            }
+            "check_update" => {
+                let state = app.state::<AppState>();
+                let staged = state
+                    .staged_update
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.take());
+                if let Some(staged_update) = staged {
+                    if crate::updater::spawn_apply_update_helper(&staged_update).is_ok() {
+                        app.exit(0);
+                        return;
+                    }
+                    set_tray_update_item_ready(app, false);
+                }
+                show_overlay_for_action(app);
+                let _ = app.emit("tray-check-update", ());
+            }
             "open" => toggle_overlay(app),
+            "settings" => {
+                show_overlay_for_action(app);
+                let _ = app.emit("tray-open-settings", ());
+            }
             "quit" => app.exit(0),
             _ => {}
         })

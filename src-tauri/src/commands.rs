@@ -2102,10 +2102,11 @@ pub async fn download_update_cmd(
     asset_name: String,
     asset_url: String,
     checksums_url: Option<String>,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<UpdateDownloadResult, String> {
     let staged_slot = Arc::clone(&state.staged_update);
-    tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
         let verified_sha256 = checksums_url.is_some();
         let staged = updater::download_and_stage_update(
             &version,
@@ -2122,10 +2123,13 @@ pub async fn download_update_cmd(
         if let Ok(mut guard) = staged_slot.lock() {
             *guard = Some(staged);
         }
-        Ok(result)
+        Ok::<UpdateDownloadResult, String>(result)
     })
     .await
-    .map_err(|e| format!("download_update task failed: {e}"))?
+    .map_err(|e| format!("download_update task failed: {e}"))??;
+
+    crate::set_tray_update_item_ready(&app, true);
+    Ok(result)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -2139,7 +2143,10 @@ pub fn apply_update_and_restart_cmd(
         .map_err(|_| "staged_update mutex poisoned".to_string())?
         .take()
         .ok_or_else(|| "No downloaded update is staged. Download an update first.".to_string())?;
-    updater::spawn_apply_update_helper(&staged)?;
+    if let Err(err) = updater::spawn_apply_update_helper(&staged) {
+        crate::set_tray_update_item_ready(&app, false);
+        return Err(err);
+    }
     app.exit(0);
     Ok(())
 }
