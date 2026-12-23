@@ -148,10 +148,13 @@ impl SessionIndexer {
         }
 
         let cursor_meta = cursor::load_cursor_metadata(&roots.cursor_user_dir);
+        let cursor_archived = cursor::load_molten_archived_ids(&roots.cursor_user_dir);
         let mut cursor_candidates: Vec<(SystemTime, PathBuf)> = Vec::new();
         let mut seen_cursor_ids = HashSet::new();
         for (id, path) in discover_cursor_transcripts(&roots.cursor_projects) {
-            if cursor_meta.get(&id).is_some_and(|m| m.is_subagent) {
+            if cursor_meta.get(&id).is_some_and(|m| m.is_subagent)
+                || cursor_archived.contains(&id)
+            {
                 continue;
             }
             seen_cursor_ids.insert(id);
@@ -161,7 +164,7 @@ impl SessionIndexer {
             cursor_candidates.push((mtime, path));
         }
         for (id, molten_path, mtime) in cursor::discover_molten_sessions(&roots.cursor_user_dir) {
-            if seen_cursor_ids.insert(id) {
+            if !cursor_archived.contains(&id) && seen_cursor_ids.insert(id) {
                 cursor_candidates.push((mtime, molten_path));
             }
         }
@@ -245,9 +248,12 @@ impl SessionIndexer {
 
         if include(HarnessKind::Cursor) {
             let cursor_meta = cursor::load_cursor_metadata(&roots.cursor_user_dir);
+            let cursor_archived = cursor::load_molten_archived_ids(&roots.cursor_user_dir);
             let mut seen_cursor_ids = HashSet::new();
             for (composer_id, path) in discover_cursor_transcripts(&roots.cursor_projects) {
-                if cursor_meta.get(&composer_id).is_some_and(|m| m.is_subagent) {
+                if cursor_meta.get(&composer_id).is_some_and(|m| m.is_subagent)
+                    || cursor_archived.contains(&composer_id)
+                {
                     continue;
                 }
                 seen_cursor_ids.insert(composer_id);
@@ -263,7 +269,7 @@ impl SessionIndexer {
             for (session_id, molten_path, mtime) in
                 cursor::discover_molten_sessions(&roots.cursor_user_dir)
             {
-                if seen_cursor_ids.insert(session_id) {
+                if !cursor_archived.contains(&session_id) && seen_cursor_ids.insert(session_id) {
                     entries.push(CatalogEntry {
                         mtime,
                         harness: HarnessKind::Cursor,

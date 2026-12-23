@@ -380,18 +380,96 @@ fn read_workspace_active_composer(
     None
 }
 
+fn read_molten_recent_active_session(
+    cursor_user_dir: &Path,
+    archived: &HashSet<String>,
+) -> Option<String> {
+    let app_support = cursor_user_dir.parent()?;
+    let leveldb_dir = app_support
+        .join("Partitions")
+        .join("molten")
+        .join("Local Storage")
+        .join("leveldb");
+    let entries = fs::read_dir(&leveldb_dir).ok()?;
+    let mut files: Vec<(bool, SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if ext != "log" && ext != "ldb" {
+            continue;
+        }
+        let mtime = fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        files.push((ext == "log", mtime, path));
+    }
+    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    const MARKER: &[u8] = b"molten-glass.recent-agents";
+    for (_is_log, _mtime, path) in files {
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let mut search_end = bytes.len();
+        while let Some(pos) = bytes[..search_end]
+            .windows(MARKER.len())
+            .rposition(|w| w == MARKER)
+        {
+            let tail = &bytes[pos + MARKER.len()..search_end];
+            if let Some(rel_open) = tail.iter().position(|&b| b == b'{') {
+                let json_slice = &tail[rel_open..];
+                if let Some(rel_close) = json_slice.iter().position(|&b| b == b'}') {
+                    if let Ok(json_str) = std::str::from_utf8(&json_slice[..=rel_close]) {
+                        if let Ok(val) = serde_json::from_str::<Value>(json_str) {
+                            if let Some(arr) = val.get("order").and_then(Value::as_array) {
+                                for item in arr {
+                                    if let Some(id) = item
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty() && !archived.contains(*s))
+                                    {
+                                        return Some(id.to_string());
+                                    }
+                                }
+                            }
+                            if let Some(id) = val
+                                .get("keptId")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty() && !archived.contains(*s))
+                            {
+                                return Some(id.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            search_end = pos;
+        }
+    }
+    None
+}
+
 /// Detect the currently focused Cursor / Grok Build composer session ID.
 ///
 /// Priority:
-/// 1. `molten/read-cursors.json` (most recently viewed non-archived Grok Build session)
-/// 2. `molten/sidebar-state.json` `rankedAtMs` (most recently active non-archived session)
-/// 3. Classic Cursor `workspaceStorage/*/state.vscdb` `composer.composerData.lastFocusedComposerIds`
+/// 1. `Partitions/molten/Local Storage/leveldb/*.log` (`molten-glass.recent-agents` -> `order[0]`)
+///    which Grok Build updates live on every sidebar session switch.
+/// 2. `molten/read-cursors.json` (most recently viewed non-archived Grok Build session)
+/// 3. `molten/sidebar-state.json` `rankedAtMs` (most recently active non-archived session)
+/// 4. Classic Cursor `workspaceStorage/*/state.vscdb` `composer.composerData.lastFocusedComposerIds`
 ///    (excluding any archived sessions).
 pub fn detect_active_cursor_composer(
     cursor_user_dir: &Path,
     window_title_hint: Option<&str>,
 ) -> Option<String> {
     let archived = load_molten_archived_ids(cursor_user_dir);
+
+    if let Some(active_id) = read_molten_recent_active_session(cursor_user_dir, &archived) {
+        return Some(active_id);
+    }
 
     if let Some(molten_dir) = molten_dir_from_user_dir(cursor_user_dir) {
         if let Ok(raw) = fs::read_to_string(molten_dir.join("read-cursors.json")) {
@@ -1303,6 +1381,29 @@ mod tests {
             detect_active_cursor_composer(&user_dir, None).as_deref(),
             Some("comp-new"),
             "must ignore archived session and pick newest non-archived read-cursor"
+        );
+
+        // Molten Local Storage leveldb `molten-glass.recent-agents` overrides read-cursors on live tab switch
+        let leveldb_dir = user_dir
+            .parent()
+            .unwrap()
+            .join("Partitions")
+            .join("molten")
+            .join("Local Storage")
+            .join("leveldb");
+        fs::create_dir_all(&leveldb_dir).unwrap();
+        let mut fake_log = Vec::new();
+        fake_log.extend_from_slice(
+            b"\x00molten-glass.recent-agents\x01{\"order\":[\"comp-new\",\"comp-main\"]}\x00",
+        );
+        fake_log.extend_from_slice(
+            b"\x00molten-glass.recent-agents\x01{\"order\":[\"comp-archived\",\"comp-main\",\"comp-new\"],\"keptId\":\"comp-main\"}\x00",
+        );
+        fs::write(leveldb_dir.join("000006.log"), &fake_log).unwrap();
+        assert_eq!(
+            detect_active_cursor_composer(&user_dir, None).as_deref(),
+            Some("comp-main"),
+            "must pick newest non-archived entry from latest molten-glass.recent-agents record"
         );
 
         let molten_db = molten_dir.join("molten-search-index.sqlite");

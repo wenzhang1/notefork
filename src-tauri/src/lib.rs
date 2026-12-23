@@ -245,14 +245,6 @@ fn match_summoned_session(
         || name.contains("cursor")
         || name.contains("grok build")
     {
-        if let Some(wh) = window_hint {
-            if let Some(exact) = match_session_by_window_hint(summaries, HarnessKind::Cursor, wh) {
-                return Some(SummonMatch {
-                    session: exact,
-                    is_exact: true,
-                });
-            }
-        }
         if let Some(cid) = cursor_active_id {
             if let Some(exact) = summaries
                 .iter()
@@ -260,6 +252,14 @@ fn match_summoned_session(
             {
                 return Some(SummonMatch {
                     session: exact.clone(),
+                    is_exact: true,
+                });
+            }
+        }
+        if let Some(wh) = window_hint {
+            if let Some(exact) = match_session_by_window_hint(summaries, HarnessKind::Cursor, wh) {
+                return Some(SummonMatch {
+                    session: exact,
                     is_exact: true,
                 });
             }
