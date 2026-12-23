@@ -15,6 +15,7 @@ export const zh = {
   "topBar.loadMore": "加载更多 (+10)",
   "topBar.showingCount": "已显示 {shown} / {total} 条",
   "topBar.summonedFrom": "唤起来自 {app}",
+  "topBar.copySessionId": "复制会话 ID",
   "topBar.langToggle": "EN / 中文",
   "topBar.worktrees": "工作树",
   "topBar.settings": "设置",
@@ -28,6 +29,7 @@ export const zh = {
   "branchTree.worktreeBadge": "WT",
   "branchTree.returnToBranch": "回到此分支",
   "branchTree.editMeta": "编辑分支信息",
+  "branchTree.copySessionId": "复制会话 ID",
   "branchTree.deleteBranch": "删除分支",
   "branchTree.confirmDelete": "从 NoteFork 移除此分支？",
   "branchTree.deleteLocalFile": "同时删除 {harness} 本地会话文件",
@@ -152,6 +154,11 @@ export const zh = {
   "branchModal.worktreeBaseCommit": "指定历史 Git 提交",
   "branchModal.worktreeCommitPlaceholder": "选择一个提交...",
   "branchModal.noCommits": "未找到提交记录",
+  "branchModal.openInNewWindowToggle": "在新终端窗口中打开分支会话",
+  "branchModal.openInNewWindowHint":
+    "默认：直接向当前 Codex 对话框粘贴 `/resume <session_id>` 切换分支。",
+  "branchModal.openInNewWindowRequiredByWorktree":
+    "启用 git worktree 代码隔离时需要在新窗口打开。",
   "branchModal.attachDrafts": "附加 {count} 条待发送批注",
   "branchModal.openingPrompt": "新分支首条提示词（可选）",
   "branchModal.openingPromptPlaceholder":
@@ -209,6 +216,7 @@ export const zh = {
   // Toasts & Common
   "toast.feedbackSent": "批注已粘贴到 {app}。",
   "toast.feedbackCopied": "批注已复制到剪贴板。",
+  "toast.sessionIdCopied": "已复制会话 ID：{id}",
   "toast.openingPromptCopied": "首条提示词已复制 — 会话加载后按 Cmd+V 粘贴。",
   "toast.branchLaunched": "分支已启动。",
   "toast.alreadyRunning": "该分支会话已在运行 — 已切换到 {app}。",

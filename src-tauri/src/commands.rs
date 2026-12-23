@@ -848,6 +848,59 @@ pub(crate) fn execute_branch_session(
     };
     store.insert_branch_edge(&edge).map_err(|e| e.to_string())?;
 
+    // Codex defaults to pasting `/resume <session_id>` into the active Codex dialog in Ghostty,
+    // unless the user explicitly chooses a new terminal window or enables git worktree isolation
+    // (which requires a new working directory).
+    let open_in_new_window =
+        req.harness != HarnessKind::Codex || req.isolate_worktree || req.open_in_new_window;
+
+    if !open_in_new_window {
+        let resume_slash = format!("/resume {}", forked.new_session_id);
+        let copied = driver.set_clipboard(&resume_slash).is_ok();
+        let trusted = driver.is_accessibility_trusted();
+        let pasted = if trusted && copied {
+            on_before_switch();
+            let _ = driver.activate_app(GHOSTTY_BUNDLE_ID);
+            driver.send_paste(false).is_ok()
+        } else {
+            false
+        };
+
+        let message = if !trusted {
+            if copied {
+                format!(
+                    "Accessibility permission is missing. Copied `{resume_slash}` to clipboard — paste it into Codex."
+                )
+            } else {
+                format!(
+                    "Accessibility permission is missing and failed to copy `{resume_slash}` to clipboard."
+                )
+            }
+        } else if pasted {
+            format!(
+                "Forked branch ready. Pasted `{resume_slash}` into Codex — press Enter to switch."
+            )
+        } else if copied {
+            format!(
+                "Forked branch ready. Copied `{resume_slash}` to clipboard — paste it into Codex."
+            )
+        } else {
+            format!("Forked branch `{}` created, but failed to copy `{resume_slash}` to clipboard.", forked.new_session_id)
+        };
+
+        return Ok(BranchLaunchResult {
+            new_session_id: Some(forked.new_session_id),
+            branch_edge: Some(edge),
+            pending_link: None,
+            worktree: created_worktree,
+            handoff_markdown: None,
+            handoff_exceeds_budget: false,
+            opening_prompt_copied: false,
+            accessibility_missing: !trusted,
+            message,
+        });
+    }
+
     let resume_cmd = macos::build_shell_resume_command(req.harness, &forked.new_session_id)
         .map_err(|e| e.to_string())?;
 
@@ -1793,6 +1846,11 @@ pub fn open_accessibility_settings_cmd(state: State<'_, AppState>) -> Result<(),
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command(rename_all = "snake_case")]
+pub fn copy_to_clipboard_cmd(text: String, state: State<'_, AppState>) -> Result<(), String> {
+    state.driver.set_clipboard(&text).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -2113,6 +2171,7 @@ mod tests {
                 worktree_base: None,
                 opening_prompt: Some("Explore option B".to_string()),
                 is_latest_turn: true,
+                open_in_new_window: true,
             },
             || {},
         )
@@ -2173,6 +2232,7 @@ mod tests {
                 worktree_base: None,
                 opening_prompt: None,
                 is_latest_turn: false,
+                open_in_new_window: false,
             },
             || {},
         )
@@ -2201,6 +2261,7 @@ mod tests {
                 worktree_base: None,
                 opening_prompt: None,
                 is_latest_turn: true,
+                open_in_new_window: false,
             },
             || {},
         )
@@ -2281,6 +2342,7 @@ mod tests {
                 worktree_base: None,
                 opening_prompt: Some("Explore option C".to_string()),
                 is_latest_turn: true,
+                open_in_new_window: true,
             },
             || {},
         )
@@ -2463,6 +2525,7 @@ mod tests {
                 worktree_base: None,
                 opening_prompt: None,
                 is_latest_turn: true,
+                open_in_new_window: false,
             },
             || {},
         )
@@ -2491,6 +2554,7 @@ mod tests {
                 worktree_base: None,
                 opening_prompt: Some("Start".to_string()),
                 is_latest_turn: false,
+                open_in_new_window: false,
             },
             || {},
         )
@@ -2993,6 +3057,7 @@ mod tests {
                 worktree_base: None,
                 opening_prompt: None,
                 is_latest_turn: true,
+                open_in_new_window: false,
             },
             || hid = true,
         )
@@ -3203,5 +3268,178 @@ mod tests {
         );
         assert!(err.is_err());
         assert!(outside_file.exists());
+    }
+
+    #[test]
+    fn codex_fork_pastes_slash_resume_by_default_and_spawns_window_when_requested() {
+        let dir = tempdir().unwrap();
+        let codex_dir = dir.path().join(".codex/sessions/2026/12/23");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let src_id = "019d0000-3333-7000-8000-000000000001";
+        let src_file = codex_dir.join(format!("rollout-2026-12-23T01-00-00-{src_id}.jsonl"));
+        let lines = [
+            json!({
+                "timestamp": "2026-12-23T01:00:00Z",
+                "type": "session_meta",
+                "payload": { "id": src_id, "cwd": "/tmp/repo" }
+            }),
+            json!({
+                "timestamp": "2026-12-23T01:00:01Z",
+                "type": "event_msg",
+                "payload": { "type": "task_started", "turn_id": "t-1" }
+            }),
+            json!({
+                "timestamp": "2026-12-23T01:00:02Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": "Inspect PR" }]
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-23T01:00:03Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": "PR looks good." }]
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-23T01:00:04Z",
+                "type": "event_msg",
+                "payload": { "type": "task_complete", "turn_id": "t-1" }
+            }),
+        ];
+        fs::write(
+            &src_file,
+            lines
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let roots = WatchRoots {
+            codex_sessions: dir.path().join(".codex/sessions"),
+            ..WatchRoots::default()
+        };
+        let store = Store::open_in_memory().unwrap();
+
+        // 1. Default (open_in_new_window = false): pastes `/resume <new_id>` in Ghostty without spawning a new window.
+        let driver = StubDriver::new(true);
+        let mut hid = false;
+        let inline_res = execute_branch_session(
+            &store,
+            &roots,
+            dir.path(),
+            &driver,
+            BranchRequest {
+                harness: HarnessKind::Codex,
+                source_session_id: src_id.into(),
+                source_file_path: src_file.to_string_lossy().into_owned(),
+                source_cwd: "/tmp/repo".into(),
+                target_turn_id: "t-1".into(),
+                target_turn_index: 1,
+                target_anchor_id: "t-1".into(),
+                label: "inline-resume".into(),
+                notes: "".into(),
+                excluded_turn_ids: vec![],
+                selected_turn_ids: vec![],
+                isolate_worktree: false,
+                worktree_base: None,
+                opening_prompt: None,
+                is_latest_turn: true,
+                open_in_new_window: false,
+            },
+            || hid = true,
+        )
+        .unwrap();
+        let new_id = inline_res.new_session_id.expect("new codex session id");
+        assert!(hid);
+        assert!(!inline_res.accessibility_missing);
+        {
+            let st = driver.state.lock().unwrap();
+            assert!(st.ghostty_spawns.is_empty(), "must not spawn new Ghostty window");
+            assert_eq!(st.clipboard, vec![format!("/resume {new_id}")]);
+            assert_eq!(st.activated, vec![GHOSTTY_BUNDLE_ID.to_string()]);
+            assert_eq!(st.pastes, vec![false]);
+        }
+
+        // 2. Explicit new window (open_in_new_window = true): spawns Ghostty with `codex resume`.
+        let driver_new_win = StubDriver::new(true);
+        let new_win_res = execute_branch_session(
+            &store,
+            &roots,
+            dir.path(),
+            &driver_new_win,
+            BranchRequest {
+                harness: HarnessKind::Codex,
+                source_session_id: src_id.into(),
+                source_file_path: src_file.to_string_lossy().into_owned(),
+                source_cwd: "/tmp/repo".into(),
+                target_turn_id: "t-1".into(),
+                target_turn_index: 1,
+                target_anchor_id: "t-1".into(),
+                label: "new-win-fork".into(),
+                notes: "".into(),
+                excluded_turn_ids: vec![],
+                selected_turn_ids: vec![],
+                isolate_worktree: false,
+                worktree_base: None,
+                opening_prompt: None,
+                is_latest_turn: true,
+                open_in_new_window: true,
+            },
+            || {},
+        )
+        .unwrap();
+        let new_win_id = new_win_res.new_session_id.expect("new window session id");
+        {
+            let st = driver_new_win.state.lock().unwrap();
+            assert_eq!(st.ghostty_spawns.len(), 1);
+            assert!(st.ghostty_spawns[0].1.contains(&new_win_id));
+            assert!(st.pastes.is_empty());
+        }
+
+        // 3. Inline mode with missing Accessibility keeps NoteFork open and copies `/resume <id>`.
+        let untrusted = StubDriver::new(false);
+        let mut hid_untrusted = false;
+        let untrusted_res = execute_branch_session(
+            &store,
+            &roots,
+            dir.path(),
+            &untrusted,
+            BranchRequest {
+                harness: HarnessKind::Codex,
+                source_session_id: src_id.into(),
+                source_file_path: src_file.to_string_lossy().into_owned(),
+                source_cwd: "/tmp/repo".into(),
+                target_turn_id: "t-1".into(),
+                target_turn_index: 1,
+                target_anchor_id: "t-1".into(),
+                label: "untrusted-inline".into(),
+                notes: "".into(),
+                excluded_turn_ids: vec![],
+                selected_turn_ids: vec![],
+                isolate_worktree: false,
+                worktree_base: None,
+                opening_prompt: None,
+                is_latest_turn: true,
+                open_in_new_window: false,
+            },
+            || hid_untrusted = true,
+        )
+        .unwrap();
+        let untrusted_id = untrusted_res.new_session_id.unwrap();
+        assert!(!hid_untrusted);
+        assert!(untrusted_res.accessibility_missing);
+        assert_eq!(
+            untrusted.state.lock().unwrap().clipboard,
+            vec![format!("/resume {untrusted_id}")]
+        );
     }
 }

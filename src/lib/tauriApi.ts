@@ -262,6 +262,10 @@ export const tauriApi = {
     return invoke<void>("open_accessibility_settings_cmd", undefined);
   },
 
+  copyToClipboard(text: string): Promise<void> {
+    return invoke<void>("copy_to_clipboard_cmd", { text });
+  },
+
   onSessionUpdated(
     handler: (event: SessionUpdatedEvent) => void,
   ): Promise<UnlistenFn> {

@@ -41,6 +41,7 @@ export function BranchModal({
   const { lang, t } = useI18n();
   const isAntigravity = session.harness === "antigravity";
   const isCursor = session.harness === "cursor";
+  const isCodex = session.harness === "codex";
   const isHandoffHarness = isAntigravity || isCursor;
 
   const [label, setLabel] = useState("");
@@ -48,6 +49,7 @@ export function BranchModal({
   const [pruningOpen, setPruningOpen] = useState(true);
   const [excludedIds, setExcludedIds] = useState<Set<string>>(() => new Set());
   const [isolateWorktree, setIsolateWorktree] = useState(false);
+  const [openInNewWindow, setOpenInNewWindow] = useState(false);
   const [worktreeBaseMode, setWorktreeBaseMode] = useState<"current" | "commit">("current");
   const [commits, setCommits] = useState<GitCommitInfo[]>([]);
   const [selectedCommitSha, setSelectedCommitSha] = useState("");
@@ -80,6 +82,7 @@ export function BranchModal({
   useEffect(() => {
     setExcludedIds(new Set());
     setIsolateWorktree(false);
+    setOpenInNewWindow(false);
     setWorktreeBaseMode("current");
     setErrorMsg(null);
   }, [session.id, targetTurn.id]);
@@ -269,6 +272,9 @@ export function BranchModal({
       worktree_base: worktreeBase,
       opening_prompt: combinedPrompt.length > 0 ? combinedPrompt : null,
       is_latest_turn: false,
+      open_in_new_window: isCodex
+        ? (!worktreeDisabled && isolateWorktree) || openInNewWindow
+        : !isHandoffHarness,
     };
 
     try {
@@ -554,6 +560,37 @@ export function BranchModal({
                 </div>
               )}
             </section>
+
+            {/* Codex launch mode: default pastes `/resume <id>` in current dialog; optional new window */}
+            {isCodex && (
+              <section className="rounded-xl border nf-border bg-white/50 p-3 dark:bg-neutral-900/40">
+                <label
+                  className={`flex items-start gap-2 select-none ${
+                    !worktreeDisabled && isolateWorktree
+                      ? "cursor-not-allowed opacity-75"
+                      : "cursor-pointer"
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={(!worktreeDisabled && isolateWorktree) || openInNewWindow}
+                    disabled={!worktreeDisabled && isolateWorktree}
+                    onChange={(e) => setOpenInNewWindow(e.target.checked)}
+                    className="mt-0.5 rounded border-neutral-300 text-blue-600 disabled:cursor-not-allowed"
+                  />
+                  <span className="flex flex-col">
+                    <span className="font-medium text-neutral-800 dark:text-neutral-100">
+                      {t("branchModal.openInNewWindowToggle")}
+                    </span>
+                    <span className="mt-0.5 text-[11px] text-neutral-500 dark:text-neutral-400">
+                      {!worktreeDisabled && isolateWorktree
+                        ? t("branchModal.openInNewWindowRequiredByWorktree")
+                        : t("branchModal.openInNewWindowHint")}
+                    </span>
+                  </span>
+                </label>
+              </section>
+            )}
 
             {/* Opening prompt + optional draft comment attachment */}
             <section className="space-y-2">

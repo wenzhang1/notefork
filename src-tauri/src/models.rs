@@ -376,6 +376,8 @@ pub struct BranchRequest {
     pub worktree_base: Option<WorktreeBase>,
     pub opening_prompt: Option<String>,
     pub is_latest_turn: bool,
+    #[serde(default)]
+    pub open_in_new_window: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

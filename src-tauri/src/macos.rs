@@ -566,6 +566,9 @@ if (!app) {
     }
 
     fn spawn_ghostty(&self, cwd: &str, command: &str) -> Result<()> {
+        if spawn_ghostty_via_applescript(cwd, command).is_ok() {
+            return Ok(());
+        }
         let args = build_ghostty_args(cwd, command);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         run_checked("open", &arg_refs)
@@ -925,6 +928,36 @@ pub fn build_shell_resume_command(harness: HarnessKind, session_id: &str) -> Res
     }
 }
 
+#[cfg(target_os = "macos")]
+fn spawn_ghostty_via_applescript(cwd: &str, command: &str) -> Result<()> {
+    const SCRIPT: &str = r#"on run argv
+  set targetCwd to item 1 of argv
+  set targetInput to item 2 of argv
+  tell application id "com.mitchellh.ghostty"
+    set cfg to new surface configuration
+    if targetCwd is not "" then
+      set initial working directory of cfg to targetCwd
+    end if
+    if targetInput is not "" then
+      set initial input of cfg to targetInput & linefeed
+    end if
+    set win to new window with configuration cfg
+    activate window win
+    activate
+  end tell
+end run"#;
+    let out = Command::new("osascript")
+        .args(["-e", SCRIPT, "--", cwd, command.trim()])
+        .output()?;
+    if !out.status.success() {
+        return Err(MacOsError::CommandFailed {
+            program: "osascript".to_string(),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    Ok(())
+}
+
 pub fn build_ghostty_args(cwd: &str, command: &str) -> Vec<String> {
     let trimmed_cmd = command.trim();
     let mut args = vec![
@@ -933,26 +966,23 @@ pub fn build_ghostty_args(cwd: &str, command: &str) -> Vec<String> {
         "--args".to_string(),
     ];
 
-    let shell_script = if cwd.is_empty() {
-        if trimmed_cmd.is_empty() {
-            "exec /bin/zsh".to_string()
-        } else {
-            format!("{trimmed_cmd}; exec /bin/zsh")
-        }
-    } else {
+    if !cwd.is_empty() {
         args.push(format!("--working-directory={cwd}"));
-        let quoted_cwd = posix_shell_quote(cwd);
-        if trimmed_cmd.is_empty() {
-            format!("cd {quoted_cwd}; exec /bin/zsh")
-        } else {
-            format!("cd {quoted_cwd} && {trimmed_cmd}; exec /bin/zsh")
-        }
-    };
+    }
 
-    args.push("-e".to_string());
-    args.push("/bin/zsh".to_string());
-    args.push("-ic".to_string());
-    args.push(shell_script);
+    if !trimmed_cmd.is_empty() {
+        let shell_script = if cwd.is_empty() {
+            format!("{trimmed_cmd}; exec /bin/zsh -il")
+        } else {
+            let quoted_cwd = posix_shell_quote(cwd);
+            format!("cd {quoted_cwd} && {trimmed_cmd}; exec /bin/zsh -il")
+        };
+        let quoted_script = posix_shell_quote(&shell_script);
+        // Pass as a single `--initial-command=` config flag rather than `-e /bin/zsh`
+        // so macOS `open` / Ghostty never mistakes `/bin/zsh` for an executable file to open.
+        args.push(format!("--initial-command=shell:/bin/zsh -ic {quoted_script}"));
+    }
+
     args
 }
 
@@ -1389,16 +1419,17 @@ mod tests {
         assert_eq!(args[1], "Ghostty.app");
         assert_eq!(args[2], "--args");
         assert_eq!(args[3], "--working-directory=/Users/a b/c'd/笔记");
-        assert_eq!(args[4], "-e");
-        assert_eq!(args[5], "/bin/zsh");
-        assert_eq!(args[6], "-ic");
-        assert_eq!(
-            args[7],
-            "cd '/Users/a b/c'\\''d/笔记' && claude --resume abc; exec /bin/zsh"
+        assert!(
+            !args.iter().any(|a| a == "-e" || a == "/bin/zsh"),
+            "must never pass bare `-e /bin/zsh` args that trigger macOS file-open prompts"
         );
+        let initial_cmd = args[4]
+            .strip_prefix("--initial-command=shell:")
+            .expect("uses --initial-command=shell:");
+        assert!(initial_cmd.starts_with("/bin/zsh -ic "));
 
         let syntax = Command::new("/bin/sh")
-            .args(["-n", "-c", &args[7]])
+            .args(["-n", "-c", initial_cmd])
             .output()
             .expect("run sh -n");
         assert!(
@@ -1418,8 +1449,13 @@ mod tests {
 
         let bare_args = build_ghostty_args("/Users/a b/c'd/笔记", "");
         assert_eq!(
-            bare_args[7],
-            "cd '/Users/a b/c'\\''d/笔记'; exec /bin/zsh"
+            bare_args,
+            vec![
+                "-na",
+                "Ghostty.app",
+                "--args",
+                "--working-directory=/Users/a b/c'd/笔记"
+            ]
         );
     }
 

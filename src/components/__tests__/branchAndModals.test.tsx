@@ -1033,4 +1033,63 @@ describe("BranchModal, PendingLinkBanner, WorktreeManager & SettingsModal", () =
     expect(within(detectedBanner).getByText(/Brand New Cursor Fork/i)).toBeInTheDocument();
     expect(within(detectedBanner).getByRole("button", { name: /Link Branch/i })).toBeEnabled();
   });
+
+  it("codex_branch_modal_defaults_to_inline_resume_and_allows_new_window_opt_in", async () => {
+    const user = userEvent.setup();
+    createMockBackend({
+      sessions: [codexSession],
+      overlayContext: {
+        ...defaultOverlayContext,
+        summoned_session_id: codexSession.id,
+      },
+    });
+    renderApp();
+
+    const branchBtn = await screen.findByRole("button", {
+      name: /Branch from Turn #1/i,
+    });
+    await user.click(branchBtn);
+
+    const modal = await screen.findByRole("dialog", { name: /Branch from Turn #1/i });
+    const newWindowToggle = within(modal).getByRole("checkbox", {
+      name: /Open forked session in a new terminal window/i,
+    });
+    expect(newWindowToggle).not.toBeChecked();
+
+    // Default submission uses open_in_new_window: false (inline /resume paste)
+    await user.click(within(modal).getByRole("button", { name: /Launch Branch/i }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "branch_session_cmd",
+        expect.objectContaining({
+          req: expect.objectContaining({
+            harness: "codex",
+            open_in_new_window: false,
+          }),
+        }),
+      );
+    });
+
+    // Re-open modal and opt into new window
+    await user.click(branchBtn);
+    const modal2 = await screen.findByRole("dialog", { name: /Branch from Turn #1/i });
+    const newWindowToggle2 = within(modal2).getByRole("checkbox", {
+      name: /Open forked session in a new terminal window/i,
+    });
+    await user.click(newWindowToggle2);
+    expect(newWindowToggle2).toBeChecked();
+
+    await user.click(within(modal2).getByRole("button", { name: /Launch Branch/i }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "branch_session_cmd",
+        expect.objectContaining({
+          req: expect.objectContaining({
+            harness: "codex",
+            open_in_new_window: true,
+          }),
+        }),
+      );
+    });
+  });
 });

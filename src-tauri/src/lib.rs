@@ -820,6 +820,7 @@ pub fn run() {
             commands::get_overlay_context,
             commands::hide_overlay_cmd,
             commands::open_accessibility_settings_cmd,
+            commands::copy_to_clipboard_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running NoteFork");

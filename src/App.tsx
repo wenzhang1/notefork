@@ -1302,14 +1302,34 @@ export function App({
     async (note: string) => {
       const formatted = buildFormattedFeedback(note);
       try {
-        await navigator.clipboard?.writeText(formatted);
+        await tauriApi.copyToClipboard(formatted);
       } catch {
-        // Ignore clipboard permission errors in non-browser/test environments.
+        try {
+          await navigator.clipboard?.writeText(formatted);
+        } catch {
+          // Ignore clipboard permission errors in non-browser/test environments.
+        }
       }
       setMismatchPending(false);
       showToast(t("toast.feedbackCopied"));
     },
     [buildFormattedFeedback, showToast, t],
+  );
+
+  const handleCopySessionId = useCallback(
+    async (sessionId: string) => {
+      try {
+        await tauriApi.copyToClipboard(sessionId);
+      } catch {
+        try {
+          await navigator.clipboard?.writeText(sessionId);
+        } catch {
+          // Ignore clipboard permission errors in non-browser/test environments.
+        }
+      }
+      showToast(t("toast.sessionIdCopied", { id: sessionId }));
+    },
+    [showToast, t],
   );
 
   const dispatchDrafts = useCallback(
@@ -1662,6 +1682,13 @@ export function App({
     [handleDeleteBranch],
   );
 
+  const handleCopySessionIdStable = useCallback(
+    (sessionId: string) => {
+      void handleCopySessionId(sessionId);
+    },
+    [handleCopySessionId],
+  );
+
   const handleCreateAnnotationStable = useCallback(
     (anchor: TextAnchor, body: string) => {
       void handleCreateAnnotation(anchor, body);
@@ -1736,6 +1763,7 @@ export function App({
         onSearchChange={setSessionSearch}
         selectedSession={selectedSession}
         onSelectSession={handleSelectSession}
+        onCopySessionId={handleCopySessionIdStable}
         overlayContext={overlayContext}
         onToggleLang={handleToggleLangStable}
         onOpenWorktrees={handleOpenWorktrees}
@@ -1772,6 +1800,7 @@ export function App({
             selectedSession={selectedSession}
             onSelectSession={handleSelectSession}
             onReturnToBranch={handleReturnToBranchStable}
+            onCopySessionId={handleCopySessionIdStable}
             onDeleteBranch={handleDeleteBranchStable}
             returningSessionId={returningSessionId}
             deletingBranchId={deletingBranchId}

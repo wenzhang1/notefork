@@ -15,6 +15,7 @@ export interface BranchTreeProps {
   selectedSession: SessionSummary | null;
   onSelectSession: (session: SessionSummary) => void;
   onReturnToBranch: (session: SessionSummary) => void;
+  onCopySessionId?: (sessionId: string) => void;
   onDeleteBranch?: (
     childSessionId: string,
     label: string,
@@ -37,6 +38,7 @@ export const BranchTree = memo(function BranchTree({
   selectedSession,
   onSelectSession,
   onReturnToBranch,
+  onCopySessionId,
   onDeleteBranch,
   returningSessionId = null,
   deletingBranchId = null,
@@ -191,6 +193,21 @@ export const BranchTree = memo(function BranchTree({
               </span>
             )}
           </button>
+          {onCopySessionId && (
+            <button
+              type="button"
+              data-testid={`copy-branch-id-${node.id}`}
+              aria-label={t("branchTree.copySessionId")}
+              title={`${t("branchTree.copySessionId")}: ${node.id}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onCopySessionId(node.id);
+              }}
+              className="mt-1 shrink-0 rounded px-1 py-0.5 font-mono text-[9.5px] leading-none text-neutral-400 opacity-0 transition-opacity hover:bg-black/[0.06] hover:text-neutral-700 focus:opacity-100 group-hover/branch:opacity-100 dark:hover:bg-white/[0.08] dark:hover:text-neutral-200"
+            >
+              ID
+            </button>
+          )}
           {canDelete && (
             <button
               type="button"

@@ -1696,4 +1696,35 @@ describe("Workbench UI", () => {
     });
     expect(screen.queryByText("Session mismatch detected")).not.toBeInTheDocument();
   });
+
+  it("copies_session_id_from_topbar_and_branch_tree", async () => {
+    const user = userEvent.setup();
+    setupMockBackend({
+      handlers: {
+        copy_to_clipboard_cmd: () => undefined,
+      },
+    });
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByTestId("copy-current-session-id")).toBeInTheDocument();
+      expect(screen.getByTestId("copy-branch-id-sess-grpc")).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByTestId("copy-current-session-id"));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("copy_to_clipboard_cmd", {
+        text: "sess-main",
+      });
+      expect(screen.getByText("Copied Session ID: sess-main")).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByTestId("copy-branch-id-sess-grpc"));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("copy_to_clipboard_cmd", {
+        text: "sess-grpc",
+      });
+      expect(screen.getByText("Copied Session ID: sess-grpc")).toBeInTheDocument();
+    });
+  });
 });

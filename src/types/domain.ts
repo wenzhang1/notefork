@@ -213,6 +213,7 @@ export interface BranchRequest {
   worktree_base: WorktreeBase | null;
   opening_prompt: string | null;
   is_latest_turn: boolean;
+  open_in_new_window?: boolean;
 }
 
 export interface BranchLaunchResult {

@@ -13,6 +13,7 @@ export const en = {
   "topBar.loadMore": "Load more (+10)",
   "topBar.showingCount": "Showing {shown} of {total}",
   "topBar.summonedFrom": "Summoned from {app}",
+  "topBar.copySessionId": "Copy Session ID",
   "topBar.langToggle": "EN / 中文",
   "topBar.worktrees": "Worktrees",
   "topBar.settings": "Settings",
@@ -26,6 +27,7 @@ export const en = {
   "branchTree.worktreeBadge": "WT",
   "branchTree.returnToBranch": "Return to Branch",
   "branchTree.editMeta": "Edit branch info",
+  "branchTree.copySessionId": "Copy Session ID",
   "branchTree.deleteBranch": "Delete branch",
   "branchTree.confirmDelete": "Remove branch from NoteFork?",
   "branchTree.deleteLocalFile": "Also delete {harness} local session file",
@@ -154,6 +156,11 @@ export const en = {
   "branchModal.worktreeBaseCommit": "Recent Git commit",
   "branchModal.worktreeCommitPlaceholder": "Select a commit...",
   "branchModal.noCommits": "No commits found",
+  "branchModal.openInNewWindowToggle": "Open forked session in a new terminal window",
+  "branchModal.openInNewWindowHint":
+    "Default: pastes `/resume <session_id>` into your current Codex dialog.",
+  "branchModal.openInNewWindowRequiredByWorktree":
+    "Required when isolating code in a git worktree.",
   "branchModal.attachDrafts": "Attach {count} draft comment(s)",
   "branchModal.openingPrompt": "Opening prompt (optional)",
   "branchModal.openingPromptPlaceholder":
@@ -211,6 +218,7 @@ export const en = {
   // Toasts & Common
   "toast.feedbackSent": "Feedback pasted into {app}.",
   "toast.feedbackCopied": "Feedback copied to clipboard.",
+  "toast.sessionIdCopied": "Copied Session ID: {id}",
   "toast.openingPromptCopied": "Opening prompt copied — press Cmd+V once the session loads.",
   "toast.branchLaunched": "Branch launched.",
   "toast.alreadyRunning": "Branch session is already running — focused {app}.",
