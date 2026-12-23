@@ -129,6 +129,24 @@ Follow these steps to run NoteFork locally from source on macOS.
 
 ### Installation
 
+#### Quick Install (macOS Prebuilt App)
+
+Install the latest release directly into `/Applications` (auto-detects Apple Silicon vs Intel, verifies SHA256, and clears macOS quarantine):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/wenzhang1/notefork/main/scripts/install.sh | bash
+```
+
+Pin a specific release tag:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/wenzhang1/notefork/main/scripts/install.sh | bash -s -- --version v0.1.0
+```
+
+Or download `.dmg` installers manually from [GitHub Releases](https://github.com/wenzhang1/notefork/releases).
+
+#### Build from Source
+
 1. Clone the repository:
    ```sh
    git clone https://github.com/wenzhang1/notefork.git

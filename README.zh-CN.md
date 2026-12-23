@@ -127,6 +127,24 @@
 
 ### 安装与运行
 
+#### 一键安装（macOS 预编译版，推荐）
+
+直接从 GitHub Releases 下载并安装到 `/Applications`（自动识别 Apple Silicon / Intel、校验 SHA256 并自动清理 macOS 隔离属性）：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/wenzhang1/notefork/main/scripts/install.sh | bash
+```
+
+如需固定指定版本：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/wenzhang1/notefork/main/scripts/install.sh | bash -s -- --version v0.1.0
+```
+
+也可前往 [GitHub Releases](https://github.com/wenzhang1/notefork/releases) 手动下载 `.dmg` 安装包。
+
+#### 从源码构建
+
 1. 克隆仓库：
    ```sh
    git clone https://github.com/wenzhang1/notefork.git
