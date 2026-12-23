@@ -362,7 +362,16 @@ export function BranchModal({
               </div>
             </div>
 
-            {/* Context pruning (Claude/Codex) or Antigravity handoff selector */}
+            {/* Context Handoff info notice for Cursor & Antigravity */}
+            {isHandoffHarness && !isLatestTurn && (
+              <div className="rounded-lg border border-blue-400/40 bg-blue-500/[0.08] px-3 py-2 text-[11.5px] leading-relaxed text-blue-900 dark:text-blue-200">
+                {t("branchModal.handoffNotice", {
+                  app: isCursor ? "Cursor" : "Antigravity",
+                })}
+              </div>
+            )}
+
+            {/* Context pruning (Claude/Codex) or Antigravity/Cursor handoff selector */}
             {isLatestTurn ? (
               <div className="rounded-lg border border-blue-400/40 bg-blue-500/[0.08] px-3 py-2 text-[11.5px] text-blue-900 dark:text-blue-200">
                 {t("branchModal.latestForkHint")}

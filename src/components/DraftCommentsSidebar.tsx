@@ -7,6 +7,11 @@ export interface DraftCommentsSidebarProps {
   annotations: Annotation[];
   sentAnnotations?: Annotation[];
   sentCount: number;
+  commentScope?: "turn" | "all";
+  onCommentScopeChange?: (scope: "turn" | "all") => void;
+  activeTurnIndex?: number | null;
+  totalDraftCount?: number;
+  totalSentCount?: number;
   turnIndexById: Record<string, number>;
   activeAnnotationId: string | null;
   clearNoteNonce?: number;
@@ -20,6 +25,7 @@ export interface DraftCommentsSidebarProps {
   onLocate: (annotation: Annotation) => void;
   onUpdateAnnotation: (annotation: Annotation, newBody: string) => void;
   onDeleteAnnotation: (annotationId: string) => void;
+  onRequeueAnnotation?: (annotation: Annotation) => void;
   onSend: (extraNote: string) => void;
   onCopyOnly: (extraNote: string) => void;
   onPasteAnyway: (extraNote: string) => void;
@@ -32,6 +38,11 @@ export const DraftCommentsSidebar = memo(function DraftCommentsSidebar({
   annotations,
   sentAnnotations = [],
   sentCount,
+  commentScope = "all",
+  onCommentScopeChange,
+  activeTurnIndex = null,
+  totalDraftCount,
+  totalSentCount,
   turnIndexById,
   activeAnnotationId,
   clearNoteNonce = 0,
@@ -45,6 +56,7 @@ export const DraftCommentsSidebar = memo(function DraftCommentsSidebar({
   onLocate,
   onUpdateAnnotation,
   onDeleteAnnotation,
+  onRequeueAnnotation,
   onSend,
   onCopyOnly,
   onPasteAnyway,
@@ -69,7 +81,10 @@ export const DraftCommentsSidebar = memo(function DraftCommentsSidebar({
     setSentSectionOverride(null);
   }, [selectedSessionId]);
 
-  const effectiveSentCount = Math.max(sentCount, sentAnnotations.length);
+  const effectiveTotalDrafts = totalDraftCount ?? annotations.length;
+  const effectiveTotalSent = totalSentCount ?? Math.max(sentCount, sentAnnotations.length);
+  const effectiveAllCount = effectiveTotalDrafts + effectiveTotalSent;
+  const otherTurnsDraftCount = Math.max(0, effectiveTotalDrafts - annotations.length);
   const isSentExpanded =
     sentSectionOverride ?? (annotations.length === 0 && sentAnnotations.length > 0);
 
@@ -121,17 +136,82 @@ export const DraftCommentsSidebar = memo(function DraftCommentsSidebar({
         <h2 className="text-[11.5px] font-semibold uppercase tracking-wide text-neutral-500 dark:text-neutral-400">
           {t("draft.title", { count: annotations.length })}
         </h2>
-        {effectiveSentCount > 0 && (
+        {effectiveTotalSent > 0 && (
           <button
             type="button"
-            onClick={() => setSentSectionOverride(!isSentExpanded)}
-            aria-expanded={isSentExpanded}
+            onClick={() => {
+              if (commentScope === "turn" && onCommentScopeChange) {
+                onCommentScopeChange("all");
+                setSentSectionOverride(true);
+              } else {
+                setSentSectionOverride(!isSentExpanded);
+              }
+            }}
+            aria-expanded={commentScope === "all" && isSentExpanded}
             className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-700 transition-colors hover:bg-emerald-500/20 dark:text-emerald-300"
           >
-            {t("draft.sentCount", { count: effectiveSentCount })}
+            {t("draft.sentCount", { count: effectiveTotalSent })}
           </button>
         )}
       </div>
+
+      {/* Turn vs All Turns scope switcher */}
+      {selectedSession && onCommentScopeChange && (
+        <div className="shrink-0 border-b nf-border px-2.5 py-1.5">
+          <div
+            role="tablist"
+            aria-label="Comment scope"
+            className="grid grid-cols-2 gap-0.5 rounded-lg bg-black/[0.045] p-0.5 dark:bg-white/[0.06]"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={commentScope === "turn"}
+              onClick={() => onCommentScopeChange("turn")}
+              className={`rounded-md px-2 py-1 text-center text-[11px] font-medium transition-colors ${
+                commentScope === "turn"
+                  ? "bg-white text-neutral-900 shadow-sm dark:bg-neutral-700/90 dark:text-neutral-50"
+                  : "text-neutral-600 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100"
+              }`}
+            >
+              {activeTurnIndex !== null
+                ? t("draft.scopeTurn", { index: activeTurnIndex })
+                : t("draft.scopeTurnEmpty")}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={commentScope === "all"}
+              onClick={() => onCommentScopeChange("all")}
+              className={`flex items-center justify-center gap-1 rounded-md px-2 py-1 text-center text-[11px] font-medium transition-colors ${
+                commentScope === "all"
+                  ? "bg-white text-neutral-900 shadow-sm dark:bg-neutral-700/90 dark:text-neutral-50"
+                  : "text-neutral-600 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100"
+              }`}
+            >
+              <span>{t("draft.scopeAll", { count: effectiveAllCount })}</span>
+              {commentScope === "turn" && otherTurnsDraftCount > 0 && (
+                <span
+                  aria-hidden="true"
+                  className="h-1.5 w-1.5 rounded-full bg-amber-500"
+                />
+              )}
+            </button>
+          </div>
+          {commentScope === "turn" && otherTurnsDraftCount > 0 && (
+            <button
+              type="button"
+              onClick={() => onCommentScopeChange("all")}
+              className="mt-1.5 flex w-full items-center justify-between rounded-md bg-amber-500/10 px-2 py-1 text-[10.5px] font-medium text-amber-800 transition-colors hover:bg-amber-500/15 dark:text-amber-300"
+            >
+              <span>
+                {t("draft.otherTurnsDraftsHint", { count: otherTurnsDraftCount })}
+              </span>
+              <span aria-hidden="true">→</span>
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Accessibility missing banner (preserves drafts) */}
       {accessibilityMissing && (
@@ -168,7 +248,9 @@ export const DraftCommentsSidebar = memo(function DraftCommentsSidebar({
       <div className="nf-scroll min-h-0 flex-1 space-y-2.5 overflow-y-auto p-2.5">
         {annotations.length === 0 ? (
           <div className="rounded-lg border border-dashed nf-border px-3 py-5 text-center text-xs leading-relaxed text-neutral-500">
-            {t("draft.empty")}
+            {commentScope === "turn" && activeTurnIndex !== null
+              ? t("draft.emptyThisTurn", { index: activeTurnIndex })
+              : t("draft.empty")}
           </div>
         ) : (
           annotations.map((ann, idx) => {
@@ -361,6 +443,15 @@ export const DraftCommentsSidebar = memo(function DraftCommentsSidebar({
                         >
                           {t("draft.locate")}
                         </button>
+                        {onRequeueAnnotation && (
+                          <button
+                            type="button"
+                            onClick={() => onRequeueAnnotation(ann)}
+                            className="rounded px-1.5 py-0.5 text-[10.5px] font-medium text-amber-700 hover:bg-amber-500/12 hover:text-amber-800 dark:text-amber-300 dark:hover:bg-amber-500/15"
+                          >
+                            {t("draft.moveToDraft")}
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => onDeleteAnnotation(ann.id)}

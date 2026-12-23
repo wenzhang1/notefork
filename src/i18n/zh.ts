@@ -84,11 +84,17 @@ export const zh = {
 
   // Draft Comments Sidebar
   "draft.title": "待发送批注 ({count})",
+  "draft.scopeTurn": "当前轮 (#{index})",
+  "draft.scopeTurnEmpty": "当前轮",
+  "draft.scopeAll": "全部轮次 ({count})",
   "draft.empty": "在右侧回复中划选任意文本即可添加内联批注。",
+  "draft.emptyThisTurn": "第 {index} 轮暂无待发送批注。划选文本添加，或切换到「全部轮次」查看。",
+  "draft.otherTurnsDraftsHint": "其他轮次还有 {count} 条待发送批注",
   "draft.turnTag": "第 {index} 轮",
   "draft.locate": "定位",
   "draft.edit": "编辑",
   "draft.delete": "删除",
+  "draft.moveToDraft": "转回待发",
   "draft.extraNoteLabel": "补充说明（可选）",
   "draft.extraNotePlaceholder": "添加整体修改要求或补充说明...",
   "draft.autoEnter": "自动按回车发送",
@@ -129,9 +135,12 @@ export const zh = {
     "裁剪中间轮次可精简上下文，但被裁剪轮次之后的 Prompt Cache 将重新计算。",
   "branchModal.handoffTurnsTitle": "选择要纳入 Antigravity 交接的轮次",
   "branchModal.handoffTurnsTitleCursor": "选择要纳入 Cursor 交接的轮次",
+  "branchModal.handoffNotice":
+    "{app} 创建分支采用「上下文交接（Context Handoff）」，会将精简上下文粘贴到新对话中。如果不想使用交接方式，也可以直接在 {app} 客户端内手动 Fork 原会话。",
   "branchModal.handoffBudgetWarning":
     "当前交接内容超出建议字符预算（{chars} 字符），建议取消勾选较早的轮次。",
-  "branchModal.latestForkHint": "从最新一轮分叉时，将向 Antigravity 粘贴 /fork。",
+  "branchModal.latestForkHint":
+    "从最新一轮分叉时，将向 Antigravity 粘贴 /fork。从历史轮次分叉将采用上下文交接（Context Handoff），也可在客户端内手动 Fork。",
   "branchModal.worktreeToggle": "在独立 git worktree 中隔离代码",
   "branchModal.worktreeDisabledAntigravity":
     "V1 中 worktree 代码隔离仅支持 Claude Code 与 Codex。",
@@ -204,6 +213,7 @@ export const zh = {
   "toast.worktreeRemoved": "工作树已移除。",
   "toast.branchLinked": "已将 {app} 会话关联到分支“{label}”。",
   "toast.branchDeleted": "已从分支树中删除分支“{label}”。",
+  "toast.movedToDraft": "已将批注转回待发送。",
   "toast.error": "操作失败：{error}",
   "common.close": "关闭",
   "common.save": "保存",

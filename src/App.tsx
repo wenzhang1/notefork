@@ -149,6 +149,7 @@ export function App({
   const [overlayContext, setOverlayContext] = useState<OverlayContext | null>(null);
 
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
+  const [commentScope, setCommentScope] = useState<"turn" | "all">("turn");
   const [activeAnnotationId, setActiveAnnotationId] = useState<string | null>(null);
   const [scrollRequestNonce, setScrollRequestNonce] = useState(0);
   const [clearNoteNonce, setClearNoteNonce] = useState(0);
@@ -726,6 +727,7 @@ export function App({
     setMismatchPending(false);
     setAccessibilityMissing(false);
     setActiveAnnotationId(null);
+    setCommentScope("turn");
     void loadSessionDetail(selectedSessionRefForLoad, false);
     void loadSessionAnnotations(selectedSessionRefForLoad.id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1027,6 +1029,29 @@ export function App({
 
   const sentCount = sentAnnotations.length;
 
+  const activeTurnIndex = useMemo(() => {
+    if (!activeTurnId) {
+      return null;
+    }
+    return turnIndexById[activeTurnId] ?? null;
+  }, [activeTurnId, turnIndexById]);
+
+  const scopedDraftAnnotations = useMemo(
+    () =>
+      commentScope === "turn" && activeTurnId
+        ? draftAnnotations.filter((ann) => ann.turn_id === activeTurnId)
+        : draftAnnotations,
+    [commentScope, activeTurnId, draftAnnotations],
+  );
+
+  const scopedSentAnnotations = useMemo(
+    () =>
+      commentScope === "turn" && activeTurnId
+        ? sentAnnotations.filter((ann) => ann.turn_id === activeTurnId)
+        : sentAnnotations,
+    [commentScope, activeTurnId, sentAnnotations],
+  );
+
   const commentCountsByTurn = useMemo(() => {
     const counts: Record<string, number> = {};
     for (const ann of draftAnnotations) {
@@ -1114,10 +1139,15 @@ export function App({
   const handleSelectTurn = useCallback(
     (turn: TurnOutlineItem) => {
       setActiveTurnId(turn.id);
+      setScrollRequestNonce((n) => n + 1);
       void focusTurnInWindow(turn.id, turn.index);
     },
     [focusTurnInWindow],
   );
+
+  const handleActiveTurnChange = useCallback((turnId: string) => {
+    setActiveTurnId(turnId);
+  }, []);
 
   const handleSelectAnnotation = useCallback(
     (annotationId: string) => {
@@ -1169,6 +1199,7 @@ export function App({
         sent_at: null,
       };
       setAnnotations((prev) => [...prev, ann]);
+      setActiveTurnId(ann.turn_id);
       setActiveAnnotationId(ann.id);
       try {
         await tauriApi.saveAnnotation(ann);
@@ -1215,6 +1246,32 @@ export function App({
     [annotations, activeAnnotationId, showToast, t],
   );
 
+  const handleRequeueAnnotation = useCallback(
+    async (ann: Annotation) => {
+      const updated: Annotation = {
+        ...ann,
+        status: "draft",
+        batch_id: null,
+        sent_at: null,
+      };
+      setAnnotations((prev) =>
+        prev.map((item) => (item.id === ann.id ? updated : item)),
+      );
+      setActiveTurnId(ann.turn_id);
+      setActiveAnnotationId(ann.id);
+      try {
+        await tauriApi.saveAnnotation(updated);
+        showToast(t("toast.movedToDraft"));
+      } catch (err) {
+        setAnnotations((prev) =>
+          prev.map((item) => (item.id === ann.id ? ann : item)),
+        );
+        showToast(t("toast.error", { error: String(err) }), "error");
+      }
+    },
+    [showToast, t],
+  );
+
   const buildFormattedFeedback = useCallback(
     (note: string) => {
       const template =
@@ -1222,14 +1279,14 @@ export function App({
           ? preferences.feedback_template_zh
           : preferences.feedback_template_en;
       return formatFeedbackPrompt(
-        draftAnnotations,
+        scopedDraftAnnotations,
         turnIndexById,
         note,
         template,
         lang,
       );
     },
-    [lang, preferences, draftAnnotations, turnIndexById],
+    [lang, preferences, scopedDraftAnnotations, turnIndexById],
   );
 
   const handleCopyOnly = useCallback(
@@ -1266,7 +1323,7 @@ export function App({
       }
 
       const formatted = buildFormattedFeedback(note);
-      const draftIds = draftAnnotations.map((ann) => ann.id);
+      const draftIds = scopedDraftAnnotations.map((ann) => ann.id);
       setIsSending(true);
       try {
         const result = await tauriApi.dispatchFeedback(
@@ -1334,7 +1391,7 @@ export function App({
       selectedSession,
       overlayContext,
       buildFormattedFeedback,
-      draftAnnotations,
+      scopedDraftAnnotations,
       autoEnter,
       showToast,
       t,
@@ -1575,6 +1632,13 @@ export function App({
     [handleDeleteAnnotation],
   );
 
+  const handleRequeueAnnotationStable = useCallback(
+    (ann: Annotation) => {
+      void handleRequeueAnnotation(ann);
+    },
+    [handleRequeueAnnotation],
+  );
+
   const handleSendStable = useCallback(
     (note: string) => {
       void dispatchDrafts(false, note);
@@ -1685,6 +1749,7 @@ export function App({
           isLoading={isLoadingDetail}
           onCreateAnnotation={handleCreateAnnotationStable}
           onSelectAnnotation={handleSelectAnnotation}
+          onActiveTurnChange={handleActiveTurnChange}
           onOpenBranchModal={handleOpenBranch}
           onLoadEarlierTurns={handleLoadEarlierTurns}
           onLoadNewerTurns={handleLoadNewerTurns}
@@ -1695,9 +1760,14 @@ export function App({
 
         {/* Right column: Draft Comments Sidebar */}
         <DraftCommentsSidebar
-          annotations={draftAnnotations}
-          sentAnnotations={sentAnnotations}
+          annotations={scopedDraftAnnotations}
+          sentAnnotations={scopedSentAnnotations}
           sentCount={sentCount}
+          commentScope={commentScope}
+          onCommentScopeChange={setCommentScope}
+          activeTurnIndex={activeTurnIndex}
+          totalDraftCount={draftAnnotations.length}
+          totalSentCount={sentCount}
           turnIndexById={turnIndexById}
           activeAnnotationId={activeAnnotationId}
           clearNoteNonce={clearNoteNonce}
@@ -1711,6 +1781,7 @@ export function App({
           onLocate={handleLocateAnnotation}
           onUpdateAnnotation={handleUpdateAnnotationStable}
           onDeleteAnnotation={handleDeleteAnnotationStable}
+          onRequeueAnnotation={handleRequeueAnnotationStable}
           onSend={handleSendStable}
           onCopyOnly={handleCopyOnlyStable}
           onPasteAnyway={handlePasteAnywayStable}

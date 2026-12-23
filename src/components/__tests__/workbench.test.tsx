@@ -1460,4 +1460,119 @@ describe("Workbench UI", () => {
       expect(screen.queryByTestId("delete-branch-sess-grpc")).not.toBeInTheDocument();
     });
   });
+
+  it("filters_annotations_by_active_turn_sends_only_scoped_drafts_and_moves_sent_back_to_draft", async () => {
+    const user = userEvent.setup();
+    const twoTurnDetail: SessionDetail = {
+      ...mainDetail,
+      turns: [
+        mainDetail.turns[0],
+        {
+          ...mainDetail.turns[0],
+          id: "turn-2",
+          index: 2,
+          user_text: "Second turn question",
+          assistant_blocks: [
+            {
+              kind: "text",
+              text: "Second turn assistant recommendation.",
+              is_intermediate: false,
+            },
+          ],
+          assistant_markdown: "Second turn assistant recommendation.",
+          native_anchor_id: "uuid-2",
+        },
+      ],
+    };
+    const turn1Draft: Annotation = {
+      ...draftAnnotation,
+      id: "ann-t1-draft",
+      turn_id: "turn-1",
+      body: "Turn 1 draft comment",
+    };
+    const turn1Sent: Annotation = {
+      ...draftAnnotation,
+      id: "ann-t1-sent",
+      turn_id: "turn-1",
+      body: "Turn 1 already sent comment",
+      status: "sent",
+      batch_id: "batch-old",
+      sent_at: "2026-12-22T01:05:00Z",
+    };
+    const turn2Draft: Annotation = {
+      ...draftAnnotation,
+      id: "ann-t2-draft",
+      turn_id: "turn-2",
+      quote: "assistant recommendation",
+      prefix: "Second turn ",
+      suffix: ".",
+      start_offset: 12,
+      end_offset: 36,
+      body: "Turn 2 draft comment",
+    };
+
+    setupMockBackend({
+      annotationsBySession: {
+        "sess-main": [turn1Draft, turn1Sent, turn2Draft],
+      },
+      handlers: {
+        get_session_detail: () => twoTurnDetail,
+      },
+    });
+    renderWorkbench();
+
+    // Defaults to latest turn (Turn #2): shows only Turn #2's draft and hints about other turns
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Turn #2" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      expect(screen.getByText(/Draft Comments \(1\)/)).toBeInTheDocument();
+      expect(screen.getByText("Turn 2 draft comment")).toBeInTheDocument();
+    });
+    expect(screen.queryByText("Turn 1 draft comment")).not.toBeInTheDocument();
+    expect(screen.getByText("1 more draft(s) in other turns")).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /All Turns \(3\)/ })).toBeInTheDocument();
+
+    // Option A: Sending in Turn #2 scope dispatches ONLY Turn #2's draft
+    await user.click(screen.getByRole("button", { name: /Send to Ghostty/i }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "dispatch_feedback_cmd",
+        expect.objectContaining({
+          session_id: "sess-main",
+          annotation_ids: ["ann-t2-draft"],
+        }),
+      );
+    });
+
+    // Turn #2's comment is now under Sent Comments (1); clicking Move to Draft restores it
+    await waitFor(() => {
+      expect(screen.getByText(/Draft Comments \(0\)/)).toBeInTheDocument();
+      expect(screen.getByText(/Sent Comments \(1\)/)).toBeInTheDocument();
+    });
+    await user.click(screen.getByRole("button", { name: "Move to Draft" }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "save_annotation",
+        expect.objectContaining({
+          ann: expect.objectContaining({
+            id: "ann-t2-draft",
+            status: "draft",
+            batch_id: null,
+            sent_at: null,
+          }),
+        }),
+      );
+      expect(screen.getByText(/Draft Comments \(1\)/)).toBeInTheDocument();
+    });
+
+    // Clicking All Turns tab shows drafts and sent comments from all turns
+    await user.click(screen.getByRole("tab", { name: /All Turns \(3\)/ }));
+    await waitFor(() => {
+      expect(screen.getByText(/Draft Comments \(2\)/)).toBeInTheDocument();
+      expect(screen.getByText("Turn 1 draft comment")).toBeInTheDocument();
+      expect(screen.getByText("Turn 2 draft comment")).toBeInTheDocument();
+    });
+  });
 });

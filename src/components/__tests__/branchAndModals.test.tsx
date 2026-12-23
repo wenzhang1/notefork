@@ -1006,6 +1006,9 @@ describe("BranchModal, PendingLinkBanner, WorktreeManager & SettingsModal", () =
     });
     await user.click(branchBtn);
     const modal = await screen.findByRole("dialog", { name: /Branch from Turn #1/i });
+    expect(
+      within(modal).getByText(/Cursor branches use Context Handoff.*fork the session manually in Cursor/i),
+    ).toBeInTheDocument();
     await user.click(within(modal).getByRole("button", { name: /Launch Branch/i }));
     await waitFor(() => {
       expect(

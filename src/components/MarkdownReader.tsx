@@ -53,6 +53,7 @@ export interface MarkdownReaderProps {
   isLoading?: boolean;
   onCreateAnnotation: (anchor: TextAnchor, body: string) => void;
   onSelectAnnotation: (annotationId: string) => void;
+  onActiveTurnChange?: (turnId: string) => void;
   onOpenBranchModal: (turn: Turn) => void;
   onLoadEarlierTurns?: () => void;
   onLoadNewerTurns?: () => void;
@@ -981,6 +982,7 @@ export const MarkdownReader = memo(function MarkdownReader({
   isLoading = false,
   onCreateAnnotation,
   onSelectAnnotation,
+  onActiveTurnChange,
   onOpenBranchModal,
   onLoadEarlierTurns,
   onLoadNewerTurns,
@@ -997,6 +999,12 @@ export const MarkdownReader = memo(function MarkdownReader({
   const [lightboxImage, setLightboxImage] = useState<{ src: string; name: string } | null>(
     null,
   );
+  const lastScrollSpyTurnRef = useRef<string | null>(null);
+  const prevScrollNonceRef = useRef<number>(scrollRequestNonce);
+  const scrollSpyRafRef = useRef<number | null>(null);
+  const programmaticScrollUntilRef = useRef<number>(0);
+  const activeTurnIdRef = useRef<string | null>(activeTurnId);
+  activeTurnIdRef.current = activeTurnId;
 
   const handleOpenImagePreview = useCallback((src: string, name: string) => {
     setLightboxImage({ src, name });
@@ -1024,11 +1032,33 @@ export const MarkdownReader = memo(function MarkdownReader({
     setPendingSelection(null);
     setTurnOpenOverrides({});
     setLightboxImage(null);
+    lastScrollSpyTurnRef.current = null;
   }, [session?.id]);
 
-  // Auto-expand a turn when selected from TurnOutline or located from DraftCommentsSidebar.
+  // Suppress scroll-spy briefly after explicit programmatic scroll requests (outline/locate clicks).
+  useEffect(() => {
+    if (scrollRequestNonce !== prevScrollNonceRef.current) {
+      prevScrollNonceRef.current = scrollRequestNonce;
+      lastScrollSpyTurnRef.current = null;
+      programmaticScrollUntilRef.current = Date.now() + 450;
+    }
+  }, [scrollRequestNonce]);
+
+  useEffect(() => {
+    return () => {
+      if (scrollSpyRafRef.current !== null) {
+        cancelAnimationFrame(scrollSpyRafRef.current);
+      }
+    };
+  }, []);
+
+  // Auto-expand a turn when explicitly selected from TurnOutline or located from DraftCommentsSidebar
+  // (but do NOT auto-expand collapsed turns when passive scroll-spy passes over them).
   useEffect(() => {
     if (!activeTurnId) {
+      return;
+    }
+    if (lastScrollSpyTurnRef.current === activeTurnId) {
       return;
     }
     setTurnOpenOverrides((prev) =>
@@ -1040,12 +1070,18 @@ export const MarkdownReader = memo(function MarkdownReader({
 
   const handleToggleTurnExpand = useCallback(
     (turnId: string) => {
+      let nextOpen = false;
       setTurnOpenOverrides((prev) => {
         const currentlyOpen = prev[turnId] ?? (turnId === latestTurnId);
-        return { ...prev, [turnId]: !currentlyOpen };
+        nextOpen = !currentlyOpen;
+        return { ...prev, [turnId]: nextOpen };
       });
+      if (nextOpen && onActiveTurnChange) {
+        lastScrollSpyTurnRef.current = null;
+        onActiveTurnChange(turnId);
+      }
     },
-    [latestTurnId],
+    [latestTurnId, onActiveTurnChange],
   );
 
   const turnIndexById = useMemo(() => {
@@ -1137,10 +1173,48 @@ export const MarkdownReader = memo(function MarkdownReader({
 
   const handleScroll = useCallback(
     (event: React.UIEvent<HTMLDivElement>) => {
+      const el = event.currentTarget;
+
+      // Update activeTurnId to follow the turn currently near the upper viewport reading line.
+      if (onActiveTurnChange && Date.now() >= programmaticScrollUntilRef.current) {
+        const detectActiveTurn = () => {
+          scrollSpyRafRef.current = null;
+          const containerRect = el.getBoundingClientRect();
+          if (containerRect.height <= 0) {
+            return;
+          }
+          const anchorY = containerRect.top + Math.min(120, containerRect.height * 0.25);
+          const articles = el.querySelectorAll<HTMLElement>('article[id^="turn-"]');
+          if (articles.length === 0) {
+            return;
+          }
+          let candidateId: string | null = null;
+          for (const article of articles) {
+            const rect = article.getBoundingClientRect();
+            const turnId = article.id.slice("turn-".length);
+            if (!candidateId) {
+              candidateId = turnId;
+            }
+            if (rect.top <= anchorY) {
+              candidateId = turnId;
+            } else {
+              break;
+            }
+          }
+          if (candidateId && candidateId !== activeTurnIdRef.current) {
+            lastScrollSpyTurnRef.current = candidateId;
+            onActiveTurnChange(candidateId);
+          }
+        };
+
+        if (scrollSpyRafRef.current === null) {
+          scrollSpyRafRef.current = requestAnimationFrame(detectActiveTurn);
+        }
+      }
+
       if (isLoadingTurnWindow) {
         return;
       }
-      const el = event.currentTarget;
       if (hasEarlierTurns && onLoadEarlierTurns && el.scrollTop <= 80) {
         onLoadEarlierTurns();
       } else if (
@@ -1152,6 +1226,7 @@ export const MarkdownReader = memo(function MarkdownReader({
       }
     },
     [
+      onActiveTurnChange,
       isLoadingTurnWindow,
       hasEarlierTurns,
       hasLaterTurns,

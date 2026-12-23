@@ -83,11 +83,18 @@ export const en = {
 
   // Draft Comments Sidebar
   "draft.title": "Draft Comments ({count})",
+  "draft.scopeTurn": "Turn #{index}",
+  "draft.scopeTurnEmpty": "This Turn",
+  "draft.scopeAll": "All Turns ({count})",
   "draft.empty": "Highlight any text in a response to attach an inline comment.",
+  "draft.emptyThisTurn":
+    "No draft comments on Turn #{index}. Highlight text to add one, or switch to All Turns.",
+  "draft.otherTurnsDraftsHint": "{count} more draft(s) in other turns",
   "draft.turnTag": "Turn #{index}",
   "draft.locate": "Locate",
   "draft.edit": "Edit",
   "draft.delete": "Delete",
+  "draft.moveToDraft": "Move to Draft",
   "draft.extraNoteLabel": "Extra note (optional)",
   "draft.extraNotePlaceholder": "Add overall guidance or closing instructions...",
   "draft.autoEnter": "Auto-press Enter",
@@ -129,10 +136,12 @@ export const en = {
     "Pruning middle turns cleans context, but prompt cache after the pruned turn will recalculate.",
   "branchModal.handoffTurnsTitle": "Include turns in Antigravity handoff",
   "branchModal.handoffTurnsTitleCursor": "Include turns in Cursor handoff",
+  "branchModal.handoffNotice":
+    "{app} branches use Context Handoff (pasting distilled context into a new chat). If you prefer not to use handoff, you can fork the session manually in {app}.",
   "branchModal.handoffBudgetWarning":
     "Selected handoff exceeds recommended character budget ({chars} chars). Consider unchecking earlier turns.",
   "branchModal.latestForkHint":
-    "Branching from the latest Antigravity turn will paste /fork into Antigravity.",
+    "Branching from the latest Antigravity turn will paste /fork into Antigravity. Branching from earlier turns uses Context Handoff (or you can fork manually in Antigravity).",
   "branchModal.worktreeToggle": "Isolate code in a git worktree",
   "branchModal.worktreeDisabledAntigravity":
     "Worktree isolation is available for Claude Code and Codex in V1.",
@@ -206,6 +215,7 @@ export const en = {
   "toast.worktreeRemoved": "Worktree removed.",
   "toast.branchLinked": "Linked {app} session to branch \"{label}\".",
   "toast.branchDeleted": "Branch \"{label}\" removed from tree.",
+  "toast.movedToDraft": "Comment moved back to drafts.",
   "toast.error": "Action failed: {error}",
   "common.close": "Close",
   "common.save": "Save",
