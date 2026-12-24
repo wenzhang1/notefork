@@ -144,6 +144,12 @@ pub trait PlatformDriver: Send + Sync {
     fn focused_window_hint(&self, _pid: i32) -> WindowFocusHint {
         WindowFocusHint::default()
     }
+    /// Best-effort: for GUI chat apps (Antigravity / Cursor / Claude Desktop / Codex Desktop),
+    /// locate and focus the chat composer input box when keyboard focus was lost (e.g. after
+    /// clicking a sidebar, file tree, or menu) so Cmd+V pastes cleanly into the dialog.
+    fn focus_chat_input(&self, _app: &FrontmostApp) -> bool {
+        false
+    }
 }
 
 pub struct MacOsDriver;
@@ -158,6 +164,15 @@ extern "C" {
         attribute: *const std::ffi::c_void,
         value: *mut *const std::ffi::c_void,
     ) -> i32;
+    fn AXUIElementSetAttributeValue(
+        element: *const std::ffi::c_void,
+        attribute: *const std::ffi::c_void,
+        value: *const std::ffi::c_void,
+    ) -> i32;
+    fn AXUIElementPerformAction(
+        element: *const std::ffi::c_void,
+        action: *const std::ffi::c_void,
+    ) -> i32;
     fn AXValueGetValue(
         value: *const std::ffi::c_void,
         the_type: i32,
@@ -168,6 +183,15 @@ extern "C" {
 #[cfg(target_os = "macos")]
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
+    fn CGEventCreate(source: *const std::ffi::c_void) -> *mut std::ffi::c_void;
+    fn CGEventGetLocation(event: *const std::ffi::c_void) -> AxPoint;
+    fn CGEventCreateMouseEvent(
+        source: *const std::ffi::c_void,
+        mouse_type: u32,
+        mouse_cursor_position: AxPoint,
+        mouse_button: u32,
+    ) -> *mut std::ffi::c_void;
+    fn CGWarpMouseCursorPosition(new_cursor_position: AxPoint) -> i32;
     fn CGEventCreateKeyboardEvent(
         source: *const std::ffi::c_void,
         virtual_key: u16,
@@ -180,6 +204,7 @@ extern "C" {
 #[cfg(target_os = "macos")]
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
+    static kCFBooleanTrue: *const std::ffi::c_void;
     fn CFRelease(cf: *const std::ffi::c_void);
     fn CFRetain(cf: *const std::ffi::c_void) -> *const std::ffi::c_void;
     fn CFGetTypeID(cf: *const std::ffi::c_void) -> usize;
@@ -496,6 +521,389 @@ fn read_focused_window_hint_macos(pid: i32) -> WindowFocusHint {
 }
 
 #[cfg(target_os = "macos")]
+const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
+#[cfg(target_os = "macos")]
+const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
+#[cfg(target_os = "macos")]
+const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
+
+#[derive(Debug, Clone)]
+pub(crate) struct ChatInputCandidate {
+    pub role: String,
+    pub subrole: String,
+    pub label: String,
+    pub enabled: bool,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub win_x: f64,
+    pub win_y: f64,
+    pub win_w: f64,
+    pub win_h: f64,
+}
+
+fn is_disallowed_input_label(label_lc: &str, subrole_lc: &str) -> bool {
+    if subrole_lc == "axsearchfield" {
+        return true;
+    }
+    const DISALLOWED: &[&str] = &[
+        "search",
+        "filter",
+        "find",
+        "editor content",
+        "code editor",
+        "搜索",
+        "筛选",
+        "查找",
+    ];
+    DISALLOWED.iter().any(|kw| label_lc.contains(kw))
+}
+
+pub(crate) fn is_chat_composer_focused_meta(
+    role: &str,
+    subrole: &str,
+    label: &str,
+    enabled: bool,
+) -> bool {
+    if !enabled {
+        return false;
+    }
+    let role_lc = role.to_ascii_lowercase();
+    if role_lc != "axtextarea" && role_lc != "axtextfield" {
+        return false;
+    }
+    let subrole_lc = subrole.to_ascii_lowercase();
+    let label_lc = label.to_ascii_lowercase();
+    !is_disallowed_input_label(&label_lc, &subrole_lc)
+}
+
+pub(crate) fn score_chat_input_candidate(c: &ChatInputCandidate) -> Option<i32> {
+    if !c.enabled || c.width < 100.0 || c.height < 18.0 {
+        return None;
+    }
+    let role_lc = c.role.to_ascii_lowercase();
+    let mut score: i32 = match role_lc.as_str() {
+        "axtextarea" => 100,
+        "axtextfield" => 25,
+        _ => return None,
+    };
+    let subrole_lc = c.subrole.to_ascii_lowercase();
+    let label_lc = c.label.to_ascii_lowercase();
+    if is_disallowed_input_label(&label_lc, &subrole_lc) {
+        return None;
+    }
+
+    const COMPOSER_CUES: &[&str] = &[
+        "ask",
+        "message",
+        "follow",
+        "chat",
+        "prompt",
+        "plan",
+        "type",
+        "send",
+        "agent",
+        "reply",
+        "anything",
+        "输入",
+        "发送",
+        "对话",
+        "提问",
+        "指令",
+        "回复",
+    ];
+    if COMPOSER_CUES.iter().any(|kw| label_lc.contains(kw)) {
+        score += 70;
+    }
+
+    let win_h = c.win_h.max(200.0);
+    let win_w = c.win_w.max(300.0);
+    let center_y = c.y + c.height * 0.5;
+    let y_ratio = ((center_y - c.win_y) / win_h).clamp(0.0, 1.0);
+    let x_ratio = ((c.x - c.win_x) / win_w).clamp(0.0, 1.0);
+
+    // Chat composers live in the lower region of Antigravity / Cursor / Claude / Codex Desktop.
+    if y_ratio >= 0.45 {
+        score += 50 + (y_ratio * 40.0) as i32;
+    } else if y_ratio < 0.22 {
+        score -= 70;
+    }
+
+    // Penalize narrow inputs tucked inside the far-left sidebar.
+    if x_ratio < 0.16 && c.width < 260.0 {
+        score -= 55;
+    }
+
+    // Prefer wider composer boxes over tiny inline inputs.
+    score += (c.width / 25.0).min(25.0) as i32;
+
+    if score <= 0 {
+        None
+    } else {
+        Some(score)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_element_input_meta(
+    elem: &CfRef,
+    k_role: &CfRef,
+    k_subrole: &CfRef,
+    k_placeholder: &CfRef,
+    k_desc: &CfRef,
+    k_title: &CfRef,
+    k_help: &CfRef,
+    k_enabled: &CfRef,
+) -> (String, String, String, bool) {
+    let role = ax_copy_attr(elem, k_role)
+        .and_then(|v| v.as_rust_string())
+        .unwrap_or_default();
+    let subrole = ax_copy_attr(elem, k_subrole)
+        .and_then(|v| v.as_rust_string())
+        .unwrap_or_default();
+    let mut parts = Vec::new();
+    for attr in [k_placeholder, k_desc, k_title, k_help] {
+        if let Some(text) = ax_copy_attr(elem, attr).and_then(|v| v.as_rust_string()) {
+            let t = text.trim();
+            if !t.is_empty() {
+                parts.push(t.to_string());
+            }
+        }
+    }
+    let enabled = ax_copy_attr(elem, k_enabled)
+        .map(|val| unsafe { CFGetTypeID(val.0) != CFBooleanGetTypeID() || CFBooleanGetValue(val.0) != 0 })
+        .unwrap_or(true);
+    (role, subrole, parts.join(" "), enabled)
+}
+
+#[cfg(target_os = "macos")]
+fn post_synthetic_click_restoring_cursor(pt: AxPoint) {
+    unsafe {
+        let probe = CGEventCreate(std::ptr::null());
+        let saved = if !probe.is_null() {
+            let loc = CGEventGetLocation(probe);
+            CFRelease(probe);
+            Some(loc)
+        } else {
+            None
+        };
+
+        let down = CGEventCreateMouseEvent(
+            std::ptr::null(),
+            K_CG_EVENT_LEFT_MOUSE_DOWN,
+            pt,
+            K_CG_MOUSE_BUTTON_LEFT,
+        );
+        if !down.is_null() {
+            CGEventPost(K_CG_HID_EVENT_TAP, down);
+            CFRelease(down);
+        }
+        thread::sleep(Duration::from_millis(12));
+        let up = CGEventCreateMouseEvent(
+            std::ptr::null(),
+            K_CG_EVENT_LEFT_MOUSE_UP,
+            pt,
+            K_CG_MOUSE_BUTTON_LEFT,
+        );
+        if !up.is_null() {
+            CGEventPost(K_CG_HID_EVENT_TAP, up);
+            CFRelease(up);
+        }
+
+        if let Some(orig) = saved {
+            thread::sleep(Duration::from_millis(12));
+            let _ = CGWarpMouseCursorPosition(orig);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn focus_chat_input_macos(pid: i32) -> bool {
+    use std::collections::VecDeque;
+
+    if pid <= 0 || !unsafe { AXIsProcessTrusted() } {
+        return false;
+    }
+    let Some(app_elem) = CfRef::from_owned(unsafe { AXUIElementCreateApplication(pid) }) else {
+        return false;
+    };
+    let (
+        Some(k_focused_ui),
+        Some(k_focused_win),
+        Some(k_main_win),
+        Some(k_role),
+        Some(k_subrole),
+        Some(k_placeholder),
+        Some(k_desc),
+        Some(k_title),
+        Some(k_help),
+        Some(k_enabled),
+        Some(k_position),
+        Some(k_size),
+        Some(k_children),
+        Some(k_focused),
+        Some(k_press),
+    ) = (
+        CfRef::from_str("AXFocusedUIElement"),
+        CfRef::from_str("AXFocusedWindow"),
+        CfRef::from_str("AXMainWindow"),
+        CfRef::from_str("AXRole"),
+        CfRef::from_str("AXSubrole"),
+        CfRef::from_str("AXPlaceholderValue"),
+        CfRef::from_str("AXDescription"),
+        CfRef::from_str("AXTitle"),
+        CfRef::from_str("AXHelp"),
+        CfRef::from_str("AXEnabled"),
+        CfRef::from_str("AXPosition"),
+        CfRef::from_str("AXSize"),
+        CfRef::from_str("AXChildren"),
+        CfRef::from_str("AXFocused"),
+        CfRef::from_str("AXPress"),
+    )
+    else {
+        return false;
+    };
+
+    // 1. If a valid chat composer text input is already focused, keep it untouched.
+    if let Some(focused) = ax_copy_attr(&app_elem, &k_focused_ui) {
+        let (role, subrole, label, enabled) = read_element_input_meta(
+            &focused,
+            &k_role,
+            &k_subrole,
+            &k_placeholder,
+            &k_desc,
+            &k_title,
+            &k_help,
+            &k_enabled,
+        );
+        if is_chat_composer_focused_meta(&role, &subrole, &label, enabled) {
+            return true;
+        }
+    }
+
+    // 2. Otherwise walk the focused/main window to find the chat composer box.
+    let Some(win_elem) =
+        ax_copy_attr(&app_elem, &k_focused_win).or_else(|| ax_copy_attr(&app_elem, &k_main_win))
+    else {
+        return false;
+    };
+    let win_pos = ax_copy_point(&win_elem, &k_position).unwrap_or_default();
+    let win_size = ax_copy_size(&win_elem, &k_size).unwrap_or(AxSize {
+        width: 1200.0,
+        height: 800.0,
+    });
+
+    let mut queue: VecDeque<(CfRef, usize)> = VecDeque::new();
+    queue.push_back((win_elem, 0));
+    let mut visited = 0usize;
+    const MAX_NODES: usize = 1400;
+    const MAX_DEPTH: usize = 24;
+
+    let mut best: Option<(i32, CfRef, AxPoint, AxSize)> = None;
+
+    while let Some((elem, depth)) = queue.pop_front() {
+        if visited >= MAX_NODES {
+            break;
+        }
+        visited += 1;
+
+        let (role, subrole, label, enabled) = read_element_input_meta(
+            &elem,
+            &k_role,
+            &k_subrole,
+            &k_placeholder,
+            &k_desc,
+            &k_title,
+            &k_help,
+            &k_enabled,
+        );
+        if role == "AXTextArea" || role == "AXTextField" {
+            if let (Some(pos), Some(sz)) = (
+                ax_copy_point(&elem, &k_position),
+                ax_copy_size(&elem, &k_size),
+            ) {
+                let candidate = ChatInputCandidate {
+                    role,
+                    subrole,
+                    label,
+                    enabled,
+                    x: pos.x,
+                    y: pos.y,
+                    width: sz.width,
+                    height: sz.height,
+                    win_x: win_pos.x,
+                    win_y: win_pos.y,
+                    win_w: win_size.width,
+                    win_h: win_size.height,
+                };
+                if let Some(score) = score_chat_input_candidate(&candidate) {
+                    if best.as_ref().is_none_or(|(prev, _, _, _)| score > *prev) {
+                        if let Some(retained) = CfRef::from_borrowed(elem.0) {
+                            best = Some((score, retained, pos, sz));
+                        }
+                    }
+                }
+            }
+        }
+
+        if depth < MAX_DEPTH {
+            if let Some(children) = ax_copy_attr(&elem, &k_children) {
+                unsafe {
+                    if CFGetTypeID(children.0) == CFArrayGetTypeID() {
+                        let count = CFArrayGetCount(children.0).min(80);
+                        for idx in 0..count {
+                            let child_ptr = CFArrayGetValueAtIndex(children.0, idx);
+                            if let Some(child_ref) = CfRef::from_borrowed(child_ptr) {
+                                queue.push_back((child_ref, depth + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let Some((_, target_elem, pos, sz)) = best else {
+        return false;
+    };
+
+    // 3. Try native AX focus + press first.
+    unsafe {
+        let _ = AXUIElementSetAttributeValue(target_elem.0, k_focused.0, kCFBooleanTrue);
+        let _ = AXUIElementPerformAction(target_elem.0, k_press.0);
+    }
+    thread::sleep(Duration::from_millis(35));
+
+    // Check if Electron/Chromium actually moved keyboard focus into the composer.
+    if let Some(focused) = ax_copy_attr(&app_elem, &k_focused_ui) {
+        let (role, subrole, label, enabled) = read_element_input_meta(
+            &focused,
+            &k_role,
+            &k_subrole,
+            &k_placeholder,
+            &k_desc,
+            &k_title,
+            &k_help,
+            &k_enabled,
+        );
+        if is_chat_composer_focused_meta(&role, &subrole, &label, enabled) {
+            return true;
+        }
+    }
+
+    // 4. Fallback for Electron contenteditable composers that ignore AXFocused: click center
+    //    of the composer box and restore the user's cursor immediately afterward.
+    let click_pt = AxPoint {
+        x: pos.x + (sz.width * 0.5).clamp(12.0, sz.width - 12.0),
+        y: pos.y + (sz.height * 0.5).clamp(8.0, sz.height - 8.0),
+    };
+    post_synthetic_click_restoring_cursor(click_pt);
+    thread::sleep(Duration::from_millis(55));
+    true
+}
+
+#[cfg(target_os = "macos")]
 fn post_key_event(virtual_key: u16, flags: u64) -> Result<()> {
     for key_down in [true, false] {
         unsafe {
@@ -651,6 +1059,28 @@ if (!app) {
 
     fn focused_window_hint(&self, pid: i32) -> WindowFocusHint {
         read_focused_window_hint_macos(pid)
+    }
+
+    fn focus_chat_input(&self, app: &FrontmostApp) -> bool {
+        if !is_gui_chat_host(app) {
+            return false;
+        }
+        thread::sleep(FOCUS_SETTLE_DELAY);
+        let pid = if app.pid > 0 {
+            app.pid
+        } else {
+            self.frontmost_app()
+                .filter(|front| {
+                    front.bundle_id.eq_ignore_ascii_case(&app.bundle_id)
+                        || front.name.eq_ignore_ascii_case(&app.name)
+                })
+                .map(|front| front.pid)
+                .unwrap_or(0)
+        };
+        if pid <= 0 {
+            return false;
+        }
+        focus_chat_input_macos(pid)
     }
 }
 
@@ -1473,6 +1903,10 @@ pub fn dispatch_feedback_with_hook(
         };
     }
 
+    if is_gui_chat_host(&app) {
+        let _ = driver.focus_chat_input(&app);
+    }
+
     if let Err(err) = driver.send_paste(req.auto_enter) {
         return DispatchResult {
             status: DispatchStatus::CopiedOnly,
@@ -1512,6 +1946,7 @@ mod tests {
         trusted: bool,
         clipboard_writes: Vec<String>,
         activated_apps: Vec<String>,
+        focused_chat_apps: Vec<String>,
         paste_calls: Vec<bool>,
         cmd_n_calls: usize,
         running_cmdlines: Vec<String>,
@@ -1560,6 +1995,15 @@ mod tests {
                 .activated_apps
                 .push(bundle_id.to_string());
             Ok(())
+        }
+
+        fn focus_chat_input(&self, app: &FrontmostApp) -> bool {
+            self.state
+                .lock()
+                .unwrap()
+                .focused_chat_apps
+                .push(app.bundle_id.clone());
+            true
         }
 
         fn send_paste(&self, auto_enter: bool) -> Result<()> {
@@ -2043,5 +2487,100 @@ mod tests {
 
         // Terminal.app (4863) has no running CLI children -> returns None (not Ghostty's codex)
         assert!(extract_terminal_hint_from_ps_rows(4863, &rows).is_none());
+    }
+
+    #[test]
+    fn scores_chat_composer_above_sidebar_search_and_code_editor_and_focuses_gui_hosts() {
+        let sidebar_search = ChatInputCandidate {
+            role: "AXTextField".to_string(),
+            subrole: "AXSearchField".to_string(),
+            label: "Search conversations".to_string(),
+            enabled: true,
+            x: 20.0,
+            y: 80.0,
+            width: 210.0,
+            height: 28.0,
+            win_x: 0.0,
+            win_y: 0.0,
+            win_w: 1440.0,
+            win_h: 900.0,
+        };
+        let code_editor = ChatInputCandidate {
+            role: "AXTextArea".to_string(),
+            subrole: String::new(),
+            label: "Editor content".to_string(),
+            enabled: true,
+            x: 280.0,
+            y: 120.0,
+            width: 650.0,
+            height: 600.0,
+            win_x: 0.0,
+            win_y: 0.0,
+            win_w: 1440.0,
+            win_h: 900.0,
+        };
+        let chat_composer = ChatInputCandidate {
+            role: "AXTextArea".to_string(),
+            subrole: String::new(),
+            label: "Ask anything...".to_string(),
+            enabled: true,
+            x: 960.0,
+            y: 760.0,
+            width: 440.0,
+            height: 84.0,
+            win_x: 0.0,
+            win_y: 0.0,
+            win_w: 1440.0,
+            win_h: 900.0,
+        };
+
+        assert!(score_chat_input_candidate(&sidebar_search).is_none());
+        assert!(score_chat_input_candidate(&code_editor).is_none());
+        let composer_score =
+            score_chat_input_candidate(&chat_composer).expect("composer should score positively");
+        assert!(composer_score >= 200);
+
+        assert!(!is_chat_composer_focused_meta("AXButton", "", "Sidebar", true));
+        assert!(!is_chat_composer_focused_meta("AXTextArea", "", "Editor content", true));
+        assert!(is_chat_composer_focused_meta("AXTextArea", "", "Ask anything", true));
+
+        // dispatch_feedback calls focus_chat_input for Antigravity & Cursor, but not Ghostty
+        let driver = MockDriver::new(true);
+        let agy_res = dispatch_feedback(
+            &driver,
+            DispatchRequest {
+                viewed_session_id: "agy-1".to_string(),
+                summoned_session_id: Some("agy-1".to_string()),
+                summoned_app: Some(FrontmostApp {
+                    bundle_id: ANTIGRAVITY_BUNDLE_ID.to_string(),
+                    pid: 777,
+                    name: "Antigravity".to_string(),
+                }),
+                formatted_text: "hello".to_string(),
+                auto_enter: false,
+                force_paste: false,
+            },
+        );
+        assert_eq!(agy_res.status, DispatchStatus::Sent);
+
+        let ghostty_res = dispatch_feedback(
+            &driver,
+            DispatchRequest {
+                viewed_session_id: "codex-1".to_string(),
+                summoned_session_id: Some("codex-1".to_string()),
+                summoned_app: Some(FrontmostApp {
+                    bundle_id: GHOSTTY_BUNDLE_ID.to_string(),
+                    pid: 888,
+                    name: "Ghostty".to_string(),
+                }),
+                formatted_text: "hello".to_string(),
+                auto_enter: false,
+                force_paste: false,
+            },
+        );
+        assert_eq!(ghostty_res.status, DispatchStatus::Sent);
+
+        let state = driver.state.lock().unwrap();
+        assert_eq!(state.focused_chat_apps, vec![ANTIGRAVITY_BUNDLE_ID.to_string()]);
     }
 }
