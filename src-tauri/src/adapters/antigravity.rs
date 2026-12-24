@@ -124,6 +124,19 @@ pub fn load_antigravity_metadata(
     meta
 }
 
+/// Reads metadata for both the Antigravity desktop app and the `agy` CLI, whose data
+/// directories (`~/.gemini/antigravity/` and `~/.gemini/antigravity-cli/`) each contain
+/// their own `conversation_summaries.db`.
+pub fn load_antigravity_metadata_for_brains(
+    antigravity_brain_roots: &[&Path],
+) -> HashMap<String, AntigravityConversationMeta> {
+    let mut merged = HashMap::new();
+    for brain_root in antigravity_brain_roots {
+        merged.extend(load_antigravity_metadata(brain_root));
+    }
+    merged
+}
+
 fn is_supported_image_path(path: &str) -> bool {
     let trimmed = path.trim();
     if trimmed.is_empty() {

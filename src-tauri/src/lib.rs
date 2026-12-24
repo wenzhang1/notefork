@@ -71,6 +71,10 @@ fn default_watch_roots(home: &PathBuf) -> WatchRoots {
         claude_projects: home.join(".claude").join("projects"),
         codex_sessions: home.join(".codex").join("sessions"),
         antigravity_brain: home.join(".gemini").join("antigravity").join("brain"),
+        antigravity_cli_brain: home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain"),
         cursor_projects: home.join(".cursor").join("projects"),
         cursor_user_dir: home
             .join("Library")
@@ -496,6 +500,7 @@ fn toggle_overlay(app: &AppHandle) {
                 app_info.pid,
                 &state.watch_roots.codex_sessions,
                 &state.watch_roots.claude_projects,
+                &state.watch_roots.antigravity_cli_brain,
             ))
         } else {
             None
@@ -578,6 +583,7 @@ fn toggle_overlay(app: &AppHandle) {
         &mut fresh_candidates,
         Some(&state.watch_roots.codex_sessions),
         Some(&state.watch_roots.antigravity_brain),
+        Some(&state.watch_roots.antigravity_cli_brain),
         Some(&state.watch_roots.cursor_user_dir),
     );
     if !fresh_candidates.is_empty() {
@@ -857,8 +863,8 @@ pub fn run() {
                             .contains(&session_id)
                         }
                         HarnessKind::Antigravity => {
-                            crate::adapters::antigravity::load_antigravity_metadata(
-                                &watcher_roots.antigravity_brain,
+                            crate::adapters::antigravity::load_antigravity_metadata_for_brains(
+                                &watcher_roots.antigravity_brain_roots(),
                             )
                             .get(&session_id)
                             .is_some_and(|m| m.is_subagent)
@@ -888,8 +894,8 @@ pub fn run() {
                     );
                 }
                 WatcherEvent::NewAntigravitySession { session_id, path } => {
-                    if crate::adapters::antigravity::load_antigravity_metadata(
-                        &watcher_roots.antigravity_brain,
+                    if crate::adapters::antigravity::load_antigravity_metadata_for_brains(
+                        &watcher_roots.antigravity_brain_roots(),
                     )
                     .get(&session_id)
                     .is_some_and(|m| m.is_subagent)
@@ -1236,6 +1242,32 @@ mod tests {
             match_summoned_session(Some(&ghostty), &list, Some(&hint), None, None).unwrap();
         assert!(matched.is_exact);
         assert_eq!(matched.session.id, "session1");
+    }
+
+    #[test]
+    fn match_summoned_session_exact_antigravity_hint_selects_cli_session_in_ghostty() {
+        let ghostty = FrontmostApp {
+            bundle_id: GHOSTTY_BUNDLE_ID.to_string(),
+            pid: 99,
+            name: "Ghostty".to_string(),
+        };
+        let mut app_session =
+            summary("app-session", HarnessKind::Antigravity, "2026-12-24T06:00:00Z");
+        app_session.cwd = "/workspace/notefork".to_string();
+        let mut cli_session =
+            summary("cli-session", HarnessKind::Antigravity, "2026-12-24T05:00:00Z");
+        cli_session.cwd = "/workspace/notefork".to_string();
+        let list = vec![app_session, cli_session];
+
+        let hint = ActiveTerminalHint {
+            harness: Some(HarnessKind::Antigravity),
+            session_id: Some("cli-session".to_string()),
+            cwd: Some("/workspace/notefork".to_string()),
+        };
+        let matched =
+            match_summoned_session(Some(&ghostty), &list, Some(&hint), None, None).unwrap();
+        assert!(matched.is_exact);
+        assert_eq!(matched.session.id, "cli-session");
     }
 
     #[test]

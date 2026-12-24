@@ -529,6 +529,7 @@ describe("Workbench UI", () => {
         session_id: "sess-main",
         cwd: "/Users/dev/project",
         title: "Auth Refactor",
+        file_path: "/Users/dev/.claude/projects/project/sess-main.jsonl",
       });
     });
     expect(

@@ -2520,6 +2520,7 @@ function AppWorkbench({
           session.id,
           session.worktree_path ?? session.cwd,
           session.title,
+          session.file_path,
         );
         if (result.already_running) {
           showToast(

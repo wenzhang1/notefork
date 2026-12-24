@@ -139,6 +139,7 @@ pub trait PlatformDriver: Send + Sync {
         _pid: i32,
         _codex_sessions_root: &std::path::Path,
         _claude_projects_root: &std::path::Path,
+        _antigravity_cli_brain: &std::path::Path,
     ) -> ActiveTerminalHint {
         ActiveTerminalHint::default()
     }
@@ -1383,8 +1384,14 @@ if (!app) {
         pid: i32,
         codex_sessions_root: &std::path::Path,
         claude_projects_root: &std::path::Path,
+        antigravity_cli_brain: &std::path::Path,
     ) -> ActiveTerminalHint {
-        detect_ghostty_active_session_hint(pid, codex_sessions_root, claude_projects_root)
+        detect_ghostty_active_session_hint(
+            pid,
+            codex_sessions_root,
+            claude_projects_root,
+            antigravity_cli_brain,
+        )
     }
 
     fn focused_window_hint(&self, pid: i32) -> WindowFocusHint {
@@ -1511,6 +1518,34 @@ pub(crate) fn extract_terminal_hint_candidates_from_ps_rows(
                         cwd: None,
                     },
                 ));
+            } else if bin == "agy" {
+                let mut session_id = None;
+                for i in 1..tokens.len() {
+                    if matches!(tokens[i], "--conversation" | "-r" | "--resume") {
+                        if let Some(next) = tokens.get(i + 1) {
+                            if !next.is_empty() && !next.starts_with('-') {
+                                session_id = Some((*next).to_string());
+                                break;
+                            }
+                        }
+                    } else if let Some(rest) = tokens[i]
+                        .strip_prefix("--conversation=")
+                        .or_else(|| tokens[i].strip_prefix("--resume="))
+                    {
+                        if !rest.is_empty() {
+                            session_id = Some(rest.to_string());
+                            break;
+                        }
+                    }
+                }
+                candidates.push((
+                    pid,
+                    ActiveTerminalHint {
+                        harness: Some(HarnessKind::Antigravity),
+                        session_id,
+                        cwd: None,
+                    },
+                ));
             }
         }
     }
@@ -1581,6 +1616,60 @@ fn take_latest(
         (Some(a), Some(b)) => Some(a.max(b)),
         (a, b) => a.or(b),
     }
+}
+
+fn file_mtime(path: &std::path::Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+/// Reads the `agy` CLI's last-opened conversation for a working directory from
+/// `~/.gemini/antigravity-cli/cache/last_conversations.json` (`{ cwd: conversation_id }`).
+#[cfg(any(target_os = "macos", test))]
+fn read_agy_cli_last_conversation(
+    antigravity_cli_brain: &std::path::Path,
+    cwd: &str,
+) -> Option<String> {
+    let cli_home = antigravity_cli_brain.parent()?;
+    let path = cli_home.join("cache").join("last_conversations.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let map = value.as_object()?;
+    let id = [cwd, cwd.trim_end_matches('/')]
+        .into_iter()
+        .find_map(|key| map.get(key).and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .filter(|s| is_session_id_token(s))?;
+    Some(id.to_string())
+}
+
+/// Activity timestamps for an `agy` CLI conversation: presence lock, per-conversation
+/// SQLite db, and transcript file mtimes under `~/.gemini/antigravity-cli/`.
+#[cfg(any(target_os = "macos", test))]
+fn agy_cli_session_activity_mtime(
+    antigravity_cli_brain: &std::path::Path,
+    session_id: &str,
+) -> Option<std::time::SystemTime> {
+    if !is_session_id_token(session_id) {
+        return None;
+    }
+    let mut activity = file_mtime(
+        &antigravity_cli_brain
+            .join(session_id)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl"),
+    );
+    if let Some(cli_home) = antigravity_cli_brain.parent() {
+        activity = take_latest(
+            activity,
+            file_mtime(&cli_home.join("presence").join(format!("{session_id}.lock"))),
+        );
+        activity = take_latest(
+            activity,
+            file_mtime(&cli_home.join("conversations").join(format!("{session_id}.db"))),
+        );
+    }
+    activity
 }
 
 /// Latest transcript mtime for a Claude session (`~/.claude/projects/<project>/<id>.jsonl`).
@@ -1829,6 +1918,7 @@ fn enrich_terminal_hint_activity(
     child_pid: i32,
     codex_sessions_root: &std::path::Path,
     claude_projects_root: &std::path::Path,
+    antigravity_cli_brain: &std::path::Path,
     rollouts: &std::collections::HashMap<String, std::time::SystemTime>,
 ) -> Option<std::time::SystemTime> {
     match hint.harness {
@@ -1890,6 +1980,33 @@ fn enrich_terminal_hint_activity(
                 }
             }
         }
+        Some(HarnessKind::Antigravity) => {
+            if hint.cwd.is_none() {
+                hint.cwd = detect_process_cwd(child_pid);
+            }
+            let mut used_mapping = false;
+            if let Some(cwd) = hint.cwd.as_deref() {
+                if let Some(active_id) =
+                    read_agy_cli_last_conversation(antigravity_cli_brain, cwd)
+                {
+                    hint.session_id = Some(active_id);
+                    used_mapping = true;
+                }
+            }
+            let mut activity = hint
+                .session_id
+                .as_deref()
+                .and_then(|sid| agy_cli_session_activity_mtime(antigravity_cli_brain, sid));
+            if used_mapping {
+                if let Some(cli_home) = antigravity_cli_brain.parent() {
+                    activity = take_latest(
+                        activity,
+                        file_mtime(&cli_home.join("cache").join("last_conversations.json")),
+                    );
+                }
+            }
+            activity
+        }
         _ => {
             if hint.session_id.is_none() && hint.cwd.is_none() {
                 hint.cwd = detect_process_cwd(child_pid);
@@ -1905,6 +2022,7 @@ fn enrich_terminal_hint(
     child_pid: i32,
     codex_sessions_root: &std::path::Path,
     claude_projects_root: &std::path::Path,
+    antigravity_cli_brain: &std::path::Path,
 ) {
     let rollouts = codex_rollout_activity(codex_sessions_root);
     let _ = enrich_terminal_hint_activity(
@@ -1912,17 +2030,19 @@ fn enrich_terminal_hint(
         child_pid,
         codex_sessions_root,
         claude_projects_root,
+        antigravity_cli_brain,
         &rollouts,
     );
 }
 
 /// Enrich every candidate under the terminal and keep the one with the newest activity,
-/// so a Ghostty window running both Codex and Claude selects the conversation in use.
+/// so a Ghostty window running several harnesses selects the conversation in use.
 #[cfg(any(target_os = "macos", test))]
 fn pick_active_terminal_hint(
     candidates: Vec<(i32, ActiveTerminalHint)>,
     codex_sessions_root: &std::path::Path,
     claude_projects_root: &std::path::Path,
+    antigravity_cli_brain: &std::path::Path,
 ) -> Option<(i32, ActiveTerminalHint)> {
     if candidates.len() <= 1 {
         let (pid, mut hint) = candidates.into_iter().next()?;
@@ -1932,6 +2052,7 @@ fn pick_active_terminal_hint(
             pid,
             codex_sessions_root,
             claude_projects_root,
+            antigravity_cli_brain,
             &rollouts,
         );
         return Some((pid, hint));
@@ -1944,6 +2065,7 @@ fn pick_active_terminal_hint(
             pid,
             codex_sessions_root,
             claude_projects_root,
+            antigravity_cli_brain,
             &rollouts,
         );
         let is_newer = match (&best, activity) {
@@ -1984,6 +2106,7 @@ pub fn detect_ghostty_active_session_hint(
     terminal_pid: i32,
     codex_sessions_root: &std::path::Path,
     claude_projects_root: &std::path::Path,
+    antigravity_cli_brain: &std::path::Path,
 ) -> ActiveTerminalHint {
     let Ok(output) = Command::new("ps")
         .args(["-axww", "-o", "pid=,ppid=,args="])
@@ -2017,7 +2140,12 @@ pub fn detect_ghostty_active_session_hint(
         }
     }
 
-    match pick_active_terminal_hint(candidates, codex_sessions_root, claude_projects_root) {
+    match pick_active_terminal_hint(
+        candidates,
+        codex_sessions_root,
+        claude_projects_root,
+        antigravity_cli_brain,
+    ) {
         Some((_, hint)) => hint,
         None => ActiveTerminalHint::default(),
     }
@@ -2028,6 +2156,7 @@ pub fn detect_ghostty_active_session_hint(
     _ghostty_pid: i32,
     _codex_sessions_root: &std::path::Path,
     _claude_projects_root: &std::path::Path,
+    _antigravity_cli_brain: &std::path::Path,
 ) -> ActiveTerminalHint {
     ActiveTerminalHint::default()
 }
@@ -2283,9 +2412,7 @@ pub fn is_session_running(
     harness: HarnessKind,
     session_id: &str,
 ) -> bool {
-    if session_id.is_empty()
-        || matches!(harness, HarnessKind::Antigravity | HarnessKind::Cursor)
-    {
+    if session_id.is_empty() || matches!(harness, HarnessKind::Cursor) {
         return false;
     }
 
@@ -2331,7 +2458,23 @@ fn cmdline_matches_session(line: &str, harness: HarnessKind, session_id: &str) -
                 .any(|w| matches!(w[0].as_str(), "resume" | "--resume") && w[1] == session_id)
                 || tokens[1..].iter().any(|tok| tok == &resume_eq)
         }
-        HarnessKind::Antigravity | HarnessKind::Cursor => false,
+        HarnessKind::Antigravity => {
+            if bin != "agy" {
+                return false;
+            }
+            let conv_eq = format!("--conversation={session_id}");
+            let resume_eq = format!("--resume={session_id}");
+            tokens[1..]
+                .windows(2)
+                .any(|w| {
+                    matches!(w[0].as_str(), "--conversation" | "-r" | "--resume")
+                        && w[1] == session_id
+                })
+                || tokens[1..]
+                    .iter()
+                    .any(|tok| tok == &conv_eq || tok == &resume_eq)
+        }
+        HarnessKind::Cursor => false,
     }
 }
 
@@ -2440,7 +2583,11 @@ pub fn app_matches_harness(app: &FrontmostApp, harness: HarnessKind) -> bool {
     let bid = app.bundle_id.to_ascii_lowercase();
     let name = app.name.to_ascii_lowercase();
     match harness {
-        HarnessKind::Antigravity => bid.contains("antigravity") || name.contains("antigravity"),
+        HarnessKind::Antigravity => {
+            bid.contains("antigravity")
+                || name.contains("antigravity")
+                || is_terminal_app(app)
+        }
         HarnessKind::Cursor => {
             bid == CURSOR_BUNDLE_ID
                 || bid.contains("cursor")
@@ -2496,9 +2643,13 @@ pub fn resolve_dispatch_target_with_terminal(
     };
     if let Some(app) = summoned_app.as_ref() {
         if app_matches_harness(app, harness) {
-            // For GUI chat apps (Antigravity / Cursor / Codex Desktop / Claude Desktop),
-            // only enforce mismatch guard when we positively identified the exact open chat.
-            if summoned_session_id.is_none() && is_gui_chat_host(app) {
+            // For GUI chat apps (Antigravity / Cursor / Codex Desktop / Claude Desktop)
+            // and `agy` CLI sessions hosted in a terminal, only enforce the mismatch guard
+            // when we positively identified the exact open chat.
+            if summoned_session_id.is_none()
+                && (is_gui_chat_host(app)
+                    || (harness == HarnessKind::Antigravity && is_terminal_app(app)))
+            {
                 return (summoned_app, Some(viewed_session_id.to_string()));
             }
             return (summoned_app, summoned_session_id);
@@ -2992,6 +3143,7 @@ mod tests {
             "claude --resume 'claude-quoted'".to_string(),
             "/opt/homebrew/bin/codex resume codex-789".to_string(),
             "node /opt/codex/bin/codex.js --profile dev resume codex-node".to_string(),
+            "/Users/u/.local/bin/agy --conversation=conv-123".to_string(),
             "grep claude --resume fake-grep".to_string(),
             "vim /Users/u/.claude/projects/p/claude-vim.jsonl".to_string(),
             "claude --resume claude-1234".to_string(),
@@ -3003,6 +3155,7 @@ mod tests {
         assert!(is_session_running(&cmdlines, HarnessKind::Claude, "claude-quoted"));
         assert!(is_session_running(&cmdlines, HarnessKind::Codex, "codex-789"));
         assert!(is_session_running(&cmdlines, HarnessKind::Codex, "codex-node"));
+        assert!(is_session_running(&cmdlines, HarnessKind::Antigravity, "conv-123"));
 
         // Exact-token match must reject prefix collisions, wrong harnesses, and non-harness processes.
         assert!(!is_session_running(&cmdlines, HarnessKind::Claude, "claude-12"));
@@ -3012,6 +3165,7 @@ mod tests {
         assert!(!is_session_running(&cmdlines, HarnessKind::Claude, "fake-grep"));
         assert!(!is_session_running(&cmdlines, HarnessKind::Claude, "claude-vim"));
         assert!(!is_session_running(&cmdlines, HarnessKind::Antigravity, "claude-123"));
+        assert!(!is_session_running(&cmdlines, HarnessKind::Antigravity, "conv-12"));
         assert!(!is_session_running(&cmdlines, HarnessKind::Claude, ""));
     }
 
@@ -3089,7 +3243,13 @@ mod tests {
             session_id: Some(stale_id.to_string()),
             cwd: None,
         };
-        enrich_terminal_hint(&mut hint, 4242, &codex_sessions_root, &claude_projects_root);
+        enrich_terminal_hint(
+            &mut hint,
+            4242,
+            &codex_sessions_root,
+            &claude_projects_root,
+            std::path::Path::new(""),
+        );
         assert_eq!(hint.session_id.as_deref(), Some(live_id));
         assert_eq!(hint.cwd.as_deref(), Some("/Users/dev/notefork"));
 
@@ -3109,6 +3269,7 @@ mod tests {
             4242,
             &codex_sessions_root,
             &claude_projects_root,
+            std::path::Path::new(""),
         );
         assert_eq!(stale_hint.session_id.as_deref(), Some(stale_id));
 
@@ -3124,6 +3285,7 @@ mod tests {
             4242,
             &codex_sessions_root,
             &claude_projects_root,
+            std::path::Path::new(""),
         );
         assert_eq!(legacy_hint.session_id.as_deref(), Some(stale_id));
     }
@@ -3168,6 +3330,7 @@ mod tests {
             4242,
             &codex_sessions_root,
             &claude_projects_root,
+            std::path::Path::new(""),
         );
         assert_eq!(hint.session_id.as_deref(), Some(new_id));
 
@@ -3183,6 +3346,7 @@ mod tests {
             4242,
             &codex_sessions_root,
             &claude_projects_root,
+            std::path::Path::new(""),
         );
         assert_eq!(hint2.session_id.as_deref(), Some(old_id));
 
@@ -3202,6 +3366,7 @@ mod tests {
             4242,
             &codex_sessions_root,
             &claude_projects_root,
+            std::path::Path::new(""),
         );
         assert_eq!(hint3.session_id.as_deref(), Some(new_id));
     }
@@ -3278,9 +3443,13 @@ mod tests {
         // Codex appears first in process-tree order, but Claude was active more recently.
         let candidates = extract_terminal_hint_candidates_from_ps_rows(100, &rows);
         assert_eq!(candidates.len(), 2);
-        let (pid, hint) =
-            pick_active_terminal_hint(candidates.clone(), &codex_sessions_root, &claude_projects_root)
-                .unwrap();
+        let (pid, hint) = pick_active_terminal_hint(
+            candidates.clone(),
+            &codex_sessions_root,
+            &claude_projects_root,
+            std::path::Path::new(""),
+        )
+        .unwrap();
         assert_eq!(pid, 104);
         assert_eq!(hint.harness, Some(HarnessKind::Claude));
         assert_eq!(hint.session_id.as_deref(), Some(claude_id));
@@ -3291,12 +3460,229 @@ mod tests {
         set_mtime(&rollout_path, newer);
         set_mtime(&transcript_path, codex_ts);
         set_mtime(&registry_path, codex_ts);
-        let (pid, hint) =
-            pick_active_terminal_hint(candidates, &codex_sessions_root, &claude_projects_root)
-                .unwrap();
+        let (pid, hint) = pick_active_terminal_hint(
+            candidates,
+            &codex_sessions_root,
+            &claude_projects_root,
+            std::path::Path::new(""),
+        )
+        .unwrap();
         assert_eq!(pid, 102);
         assert_eq!(hint.harness, Some(HarnessKind::Codex));
         assert_eq!(hint.session_id.as_deref(), Some(codex_id));
+    }
+
+    #[test]
+    fn detects_agy_cli_hints_and_resolves_last_conversation_mapping() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli_home = dir.path().join(".gemini/antigravity-cli");
+        let brain = cli_home.join("brain");
+        let conv_id = "34305e88-c7e0-467d-89dc-352aa78dde49";
+        let stale_id = "11111111-2222-7333-8444-555555555555";
+        std::fs::create_dir_all(cli_home.join("cache")).unwrap();
+        std::fs::create_dir_all(cli_home.join("presence")).unwrap();
+        std::fs::create_dir_all(&brain).unwrap();
+        std::fs::write(
+            cli_home.join("cache").join("last_conversations.json"),
+            serde_json::json!({
+                "/workspace/notefork": conv_id,
+                "/workspace/other/": stale_id
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let rows = parse_ps_rows(
+            "\
+100 1 /Applications/Ghostty.app/Contents/MacOS/ghostty
+101 100 -/bin/zsh
+102 101 agy --conversation=34305e88-c7e0-467d-89dc-352aa78dde49
+103 100 -/bin/zsh
+104 103 agy --conversation 11111111-2222-7333-8444-555555555555
+",
+        );
+        let candidates = extract_terminal_hint_candidates_from_ps_rows(100, &rows);
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].1.harness, Some(HarnessKind::Antigravity));
+        assert_eq!(candidates[0].1.session_id.as_deref(), Some(conv_id));
+        assert_eq!(candidates[1].1.session_id.as_deref(), Some(stale_id));
+
+        let codex_root = dir.path().join(".codex/sessions");
+        let claude_root = dir.path().join(".claude/projects");
+
+        // last_conversations.json wins over a stale launch-time `--conversation` id.
+        let mut hint = ActiveTerminalHint {
+            harness: Some(HarnessKind::Antigravity),
+            session_id: Some(stale_id.to_string()),
+            cwd: Some("/workspace/notefork".to_string()),
+        };
+        enrich_terminal_hint(&mut hint, 4242, &codex_root, &claude_root, &brain);
+        assert_eq!(hint.session_id.as_deref(), Some(conv_id));
+
+        // Bare `agy` with no argv id resolves through last_conversations.json too.
+        let mut bare = ActiveTerminalHint {
+            harness: Some(HarnessKind::Antigravity),
+            session_id: None,
+            cwd: Some("/workspace/notefork".to_string()),
+        };
+        enrich_terminal_hint(&mut bare, 4242, &codex_root, &claude_root, &brain);
+        assert_eq!(bare.session_id.as_deref(), Some(conv_id));
+
+        // Unknown cwd keeps the argv-derived session id.
+        let mut unknown = ActiveTerminalHint {
+            harness: Some(HarnessKind::Antigravity),
+            session_id: Some(stale_id.to_string()),
+            cwd: Some("/workspace/unknown".to_string()),
+        };
+        enrich_terminal_hint(&mut unknown, 4242, &codex_root, &claude_root, &brain);
+        assert_eq!(unknown.session_id.as_deref(), Some(stale_id));
+    }
+
+    #[test]
+    fn picks_agy_cli_when_its_activity_is_newest_among_ghostty_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude_home = dir.path().join(".claude");
+        let claude_projects_root = claude_home.join("projects");
+        let claude_project_dir = claude_projects_root.join("-workspace-notefork");
+        let claude_sessions_dir = claude_home.join("sessions");
+        let cli_home = dir.path().join(".gemini/antigravity-cli");
+        let agy_brain = cli_home.join("brain");
+        for path in [
+            &claude_project_dir,
+            &claude_sessions_dir,
+            &cli_home.join("cache"),
+            &cli_home.join("presence"),
+            &agy_brain,
+        ] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let codex_root = dir.path().join(".codex/sessions");
+
+        let claude_id = "0b33478a-fdfd-49ef-ace1-810fa2cdcb6d";
+        let agy_id = "34305e88-c7e0-467d-89dc-352aa78dde49";
+        let now = std::time::SystemTime::now();
+        let set_mtime = |path: &std::path::Path, mtime: std::time::SystemTime| {
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_modified(mtime).unwrap();
+        };
+        let ms = |t: std::time::SystemTime| {
+            t.duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+        };
+        let old = now - std::time::Duration::from_secs(60);
+        let agy_newer = now - std::time::Duration::from_secs(10);
+
+        let registry_path = claude_sessions_dir.join("102.json");
+        std::fs::write(
+            &registry_path,
+            serde_json::json!({
+                "pid": 102,
+                "sessionId": claude_id,
+                "cwd": "/workspace/notefork",
+                "updatedAt": ms(old)
+            })
+            .to_string(),
+        )
+        .unwrap();
+        set_mtime(&registry_path, old);
+        let transcript = claude_project_dir.join(format!("{claude_id}.jsonl"));
+        std::fs::write(&transcript, b"{}\n").unwrap();
+        set_mtime(&transcript, old);
+
+        let last_convs = cli_home.join("cache").join("last_conversations.json");
+        std::fs::write(
+            &last_convs,
+            serde_json::json!({ "/workspace/notefork": agy_id }).to_string(),
+        )
+        .unwrap();
+        set_mtime(&last_convs, agy_newer);
+        let presence = cli_home.join("presence").join(format!("{agy_id}.lock"));
+        std::fs::write(&presence, b"").unwrap();
+        set_mtime(&presence, agy_newer);
+
+        let candidates = vec![
+            (
+                102,
+                ActiveTerminalHint {
+                    harness: Some(HarnessKind::Claude),
+                    session_id: None,
+                    cwd: None,
+                },
+            ),
+            (
+                103,
+                ActiveTerminalHint {
+                    harness: Some(HarnessKind::Antigravity),
+                    session_id: None,
+                    cwd: Some("/workspace/notefork".to_string()),
+                },
+            ),
+        ];
+
+        // agy CLI was active more recently than Claude.
+        let (pid, hint) = pick_active_terminal_hint(
+            candidates.clone(),
+            &codex_root,
+            &claude_projects_root,
+            &agy_brain,
+        )
+        .unwrap();
+        assert_eq!(pid, 103);
+        assert_eq!(hint.harness, Some(HarnessKind::Antigravity));
+        assert_eq!(hint.session_id.as_deref(), Some(agy_id));
+
+        // When Claude becomes newer, Claude wins instead.
+        let claude_newer = now - std::time::Duration::from_secs(2);
+        std::fs::write(
+            &registry_path,
+            serde_json::json!({
+                "pid": 102,
+                "sessionId": claude_id,
+                "cwd": "/workspace/notefork",
+                "updatedAt": ms(claude_newer)
+            })
+            .to_string(),
+        )
+        .unwrap();
+        set_mtime(&registry_path, claude_newer);
+        set_mtime(&transcript, claude_newer);
+        set_mtime(&last_convs, old);
+        set_mtime(&presence, old);
+        let (pid, hint) = pick_active_terminal_hint(
+            candidates,
+            &codex_root,
+            &claude_projects_root,
+            &agy_brain,
+        )
+        .unwrap();
+        assert_eq!(pid, 102);
+        assert_eq!(hint.harness, Some(HarnessKind::Claude));
+        assert_eq!(hint.session_id.as_deref(), Some(claude_id));
+    }
+
+    #[test]
+    fn terminal_antigravity_cli_dispatches_to_summoned_terminal_without_false_mismatch() {
+        let ghostty = FrontmostApp {
+            bundle_id: GHOSTTY_BUNDLE_ID.to_string(),
+            pid: 501,
+            name: "Ghostty".to_string(),
+        };
+        let (target, sid) = resolve_dispatch_target_with_terminal(
+            Some(HarnessKind::Antigravity),
+            Some(ghostty),
+            None,
+            "agy-cli-1",
+            TerminalApp::ITerm2,
+        );
+        assert_eq!(target.as_ref().map(|a| a.name.as_str()), Some("Ghostty"));
+        assert_eq!(sid.as_deref(), Some("agy-cli-1"));
+        assert!(!is_session_mismatch(
+            "agy-cli-1",
+            sid.as_deref(),
+            target.as_ref(),
+            false
+        ));
     }
 
     #[test]

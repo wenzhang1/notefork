@@ -459,7 +459,7 @@ pub(crate) fn normalize_shortcut(hotkey: &str) -> Result<Shortcut, String> {
 }
 
 fn enrich_summaries(store: &Store, summaries: &mut [SessionSummary]) {
-    enrich_summaries_with_roots(store, summaries, None, None, None);
+    enrich_summaries_with_roots(store, summaries, None, None, None, None);
 }
 
 pub(crate) fn enrich_summaries_with_roots(
@@ -467,6 +467,7 @@ pub(crate) fn enrich_summaries_with_roots(
     summaries: &mut [SessionSummary],
     codex_sessions_root: Option<&Path>,
     antigravity_brain_root: Option<&Path>,
+    antigravity_cli_brain_root: Option<&Path>,
     cursor_user_dir: Option<&Path>,
 ) {
     let codex_titles = if summaries.iter().any(|s| s.harness == HarnessKind::Codex) {
@@ -481,9 +482,14 @@ pub(crate) fn enrich_summaries_with_roots(
         .iter()
         .any(|s| s.harness == HarnessKind::Antigravity)
     {
-        antigravity_brain_root
-            .map(antigravity::load_antigravity_metadata)
-            .unwrap_or_default()
+        let mut roots = Vec::new();
+        if let Some(root) = antigravity_brain_root {
+            roots.push(root);
+        }
+        if let Some(root) = antigravity_cli_brain_root {
+            roots.push(root);
+        }
+        antigravity::load_antigravity_metadata_for_brains(&roots)
     } else {
         HashMap::new()
     };
@@ -608,6 +614,12 @@ pub(crate) fn execute_branch_session(
         TerminalApp::Ghostty,
         on_before_switch,
     )
+}
+
+fn is_antigravity_cli_session_file(file_path: &str) -> bool {
+    file_path
+        .replace('\\', "/")
+        .contains("/.gemini/antigravity-cli/")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -772,6 +784,46 @@ pub(crate) fn execute_branch_session_with_host(
         let copied = driver.set_clipboard(&payload).is_ok();
         let opening_prompt_copied = opening_prompt.is_some() && copied;
         let trusted = driver.is_accessibility_trusted();
+        if is_antigravity_cli_session_file(&req.source_file_path) {
+            let term_name = default_terminal.display_name();
+            let spawned = if trusted && copied {
+                on_before_switch();
+                driver
+                    .spawn_terminal(default_terminal, &req.source_cwd, "agy")
+                    .is_ok()
+            } else {
+                false
+            };
+            let message = if !trusted {
+                if copied {
+                    "Accessibility permission is missing. Context handoff copied to clipboard — run `agy` and press Cmd+V to paste it."
+                        .to_string()
+                } else {
+                    "Accessibility permission is missing and failed to copy context handoff to clipboard."
+                        .to_string()
+                }
+            } else if spawned {
+                format!(
+                    "Opened a new agy CLI session in {term_name} and copied context handoff — press Cmd+V to paste it."
+                )
+            } else if copied {
+                "Context handoff copied to clipboard — run `agy` and press Cmd+V to paste it."
+                    .to_string()
+            } else {
+                "Failed to copy context handoff to clipboard.".to_string()
+            };
+            return Ok(BranchLaunchResult {
+                new_session_id: None,
+                branch_edge: None,
+                pending_link: Some(pending_link),
+                worktree: None,
+                handoff_markdown: Some(payload),
+                handoff_exceeds_budget: handoff.exceeds_budget,
+                opening_prompt_copied,
+                accessibility_missing: !trusted,
+                message,
+            });
+        }
         let pasted = if trusted && copied {
             on_before_switch();
             let _ = driver.activate_app(ANTIGRAVITY_BUNDLE_ID);
@@ -1043,6 +1095,7 @@ pub(crate) fn execute_return_to_branch(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_return_to_branch_with_host(
     driver: &dyn PlatformDriver,
@@ -1050,6 +1103,31 @@ pub(crate) fn execute_return_to_branch_with_host(
     session_id: String,
     cwd: String,
     title: String,
+    summoned_app: Option<&FrontmostApp>,
+    default_terminal: TerminalApp,
+    on_before_switch: impl FnOnce(),
+) -> Result<ReturnBranchResult, String> {
+    execute_return_to_branch_with_source(
+        driver,
+        harness,
+        session_id,
+        cwd,
+        title,
+        None,
+        summoned_app,
+        default_terminal,
+        on_before_switch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_return_to_branch_with_source(
+    driver: &dyn PlatformDriver,
+    harness: HarnessKind,
+    session_id: String,
+    cwd: String,
+    title: String,
+    source_file_path: Option<&str>,
     summoned_app: Option<&FrontmostApp>,
     default_terminal: TerminalApp,
     on_before_switch: impl FnOnce(),
@@ -1082,6 +1160,44 @@ pub(crate) fn execute_return_to_branch_with_host(
             activated_app: "Cursor".to_string(),
             copied_identifier,
             message,
+        });
+    }
+
+    if harness == HarnessKind::Antigravity && source_file_path.is_some_and(is_antigravity_cli_session_file) {
+        let active_terminal = summoned_app
+            .filter(|app| macos::is_terminal_app(app))
+            .cloned()
+            .unwrap_or_else(|| default_terminal.as_frontmost_app());
+        let cmdlines = driver.list_running_cmdlines().map_err(|e| e.to_string())?;
+        if macos::is_session_running(&cmdlines, HarnessKind::Antigravity, &session_id) {
+            on_before_switch();
+            driver
+                .activate_app(&active_terminal.bundle_id)
+                .map_err(|e| e.to_string())?;
+            return Ok(ReturnBranchResult {
+                already_running: true,
+                activated_app: active_terminal.name.clone(),
+                copied_identifier: None,
+                message: format!(
+                    "This branch session is already running in {} — switched to {} to avoid duplicate writers.",
+                    active_terminal.name, active_terminal.name
+                ),
+            });
+        }
+        let resume_cmd = format!(
+            "agy --conversation {}",
+            macos::posix_shell_quote(&session_id)
+        );
+        on_before_switch();
+        driver
+            .spawn_terminal(default_terminal, &cwd, &resume_cmd)
+            .map_err(|e| e.to_string())?;
+        let term_name = default_terminal.display_name();
+        return Ok(ReturnBranchResult {
+            already_running: false,
+            activated_app: term_name.to_string(),
+            copied_identifier: None,
+            message: format!("Launched agy CLI branch session in {term_name}."),
         });
     }
 
@@ -1219,6 +1335,7 @@ pub(crate) fn list_sessions_from_cache(
         &mut summaries,
         Some(&watch_roots.codex_sessions),
         Some(&watch_roots.antigravity_brain),
+        Some(&watch_roots.antigravity_cli_brain),
         Some(&watch_roots.cursor_user_dir),
     );
     summaries
@@ -1282,6 +1399,7 @@ pub async fn list_sessions_page(
             &mut page.sessions,
             Some(&watch_roots.codex_sessions),
             Some(&watch_roots.antigravity_brain),
+            Some(&watch_roots.antigravity_cli_brain),
             Some(&watch_roots.cursor_user_dir),
         );
         if !page.sessions.is_empty() {
@@ -1303,6 +1421,7 @@ pub async fn get_session_detail(
     let detail_cache = Arc::clone(&state.detail_cache);
     let watch_roots_codex = state.watch_roots.codex_sessions.clone();
     let watch_roots_agy = state.watch_roots.antigravity_brain.clone();
+    let watch_roots_agy_cli = state.watch_roots.antigravity_cli_brain.clone();
     let watch_roots_cursor = state.watch_roots.cursor_user_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let path = Path::new(&file_path);
@@ -1318,6 +1437,7 @@ pub async fn get_session_detail(
             std::slice::from_mut(&mut summary),
             Some(&watch_roots_codex),
             Some(&watch_roots_agy),
+            Some(&watch_roots_agy_cli),
             Some(&watch_roots_cursor),
         );
         if summary.harness == HarnessKind::Cursor && summary.last_context_tokens.is_none() {
@@ -1351,6 +1471,7 @@ pub async fn get_session_window(
     let detail_cache = Arc::clone(&state.detail_cache);
     let watch_roots_codex = state.watch_roots.codex_sessions.clone();
     let watch_roots_agy = state.watch_roots.antigravity_brain.clone();
+    let watch_roots_agy_cli = state.watch_roots.antigravity_cli_brain.clone();
     let watch_roots_cursor = state.watch_roots.cursor_user_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let path = Path::new(&file_path);
@@ -1371,6 +1492,7 @@ pub async fn get_session_window(
             std::slice::from_mut(&mut win.summary),
             Some(&watch_roots_codex),
             Some(&watch_roots_agy),
+            Some(&watch_roots_agy_cli),
             Some(&watch_roots_cursor),
         );
         if win.summary.harness == HarnessKind::Cursor && win.summary.last_context_tokens.is_none() {
@@ -1856,6 +1978,7 @@ pub async fn return_to_branch_cmd(
     session_id: String,
     cwd: String,
     title: String,
+    file_path: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ReturnBranchResult, String> {
@@ -1871,12 +1994,13 @@ pub async fn return_to_branch_cmd(
         .map(|p| TerminalApp::from_pref(&p.default_terminal))
         .unwrap_or(TerminalApp::Ghostty);
     tauri::async_runtime::spawn_blocking(move || {
-        execute_return_to_branch_with_host(
+        execute_return_to_branch_with_source(
             driver.as_ref(),
             harness,
             session_id,
             cwd,
             title,
+            file_path.as_deref(),
             summoned_app.as_ref(),
             default_terminal,
             || {
@@ -3510,6 +3634,138 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_cli_branch_and_return_use_agy_cli_in_terminal() {
+        let dir = tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let cli_file = dir
+            .path()
+            .join(".gemini/antigravity-cli/brain/conv-cli/.system_generated/logs/transcript.jsonl");
+        fs::create_dir_all(cli_file.parent().unwrap()).unwrap();
+        let lines = [
+            json!({
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-24T07:00:00Z",
+                "content": "<USER_REQUEST>\nInspect branch\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-24T07:01:00Z",
+                "content": "Current branch is main."
+            }),
+        ];
+        fs::write(
+            &cli_file,
+            lines
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+
+        let watch_roots = WatchRoots {
+            antigravity_cli_brain: dir.path().join(".gemini/antigravity-cli/brain"),
+            ..WatchRoots::default()
+        };
+        let driver = StubDriver::new(true);
+        let mut hid = false;
+        let res = execute_branch_session(
+            &store,
+            &watch_roots,
+            dir.path(),
+            &driver,
+            BranchRequest {
+                harness: HarnessKind::Antigravity,
+                source_session_id: "conv-cli".into(),
+                source_file_path: cli_file.to_string_lossy().to_string(),
+                source_cwd: dir.path().to_string_lossy().to_string(),
+                target_turn_id: "step-0".into(),
+                target_turn_index: 1,
+                target_anchor_id: "step-0".into(),
+                label: "CLI branch".into(),
+                notes: "".into(),
+                excluded_turn_ids: vec![],
+                selected_turn_ids: vec!["step-0".into()],
+                isolate_worktree: false,
+                worktree_base: None,
+                opening_prompt: None,
+                is_latest_turn: true,
+                open_in_new_window: false,
+            },
+            || hid = true,
+        )
+        .unwrap();
+
+        assert!(hid);
+        assert!(res.pending_link.is_some());
+        assert!(res.message.contains("agy CLI"));
+        {
+            let state = driver.state.lock().unwrap();
+            assert_eq!(state.ghostty_spawns.len(), 1);
+            assert_eq!(state.ghostty_spawns[0].1, "agy");
+            assert!(state.activated.is_empty());
+            assert_eq!(state.cmd_n, 0);
+            assert!(state.pastes.is_empty());
+            assert!(!state.clipboard.is_empty());
+        }
+
+        // Return to branch launches the conversation in a terminal via agy CLI.
+        let mut hid_return = false;
+        driver.state.lock().unwrap().ghostty_spawns.clear();
+        let ret = execute_return_to_branch_with_source(
+            &driver,
+            HarnessKind::Antigravity,
+            "conv-cli".into(),
+            dir.path().to_string_lossy().to_string(),
+            "CLI branch".into(),
+            Some(cli_file.to_str().unwrap()),
+            None,
+            TerminalApp::Ghostty,
+            || hid_return = true,
+        )
+        .unwrap();
+        assert!(hid_return);
+        assert!(!ret.already_running);
+        assert!(ret.message.contains("agy CLI"));
+        {
+            let state = driver.state.lock().unwrap();
+            assert_eq!(state.ghostty_spawns.len(), 1);
+            assert_eq!(state.ghostty_spawns[0].1, "agy --conversation 'conv-cli'");
+        }
+
+        // If the CLI conversation is already running, switch to that terminal instead.
+        {
+            let mut state = driver.state.lock().unwrap();
+            state.ghostty_spawns.clear();
+            state.activated.clear();
+            state.cmdlines = vec!["/Users/u/.local/bin/agy --conversation=conv-cli".into()];
+        }
+        let ghostty = FrontmostApp {
+            bundle_id: GHOSTTY_BUNDLE_ID.to_string(),
+            pid: 1,
+            name: "Ghostty".to_string(),
+        };
+        let ret_running = execute_return_to_branch_with_source(
+            &driver,
+            HarnessKind::Antigravity,
+            "conv-cli".into(),
+            dir.path().to_string_lossy().to_string(),
+            "CLI branch".into(),
+            Some(cli_file.to_str().unwrap()),
+            Some(&ghostty),
+            TerminalApp::Ghostty,
+            || {},
+        )
+        .unwrap();
+        assert!(ret_running.already_running);
+        let state = driver.state.lock().unwrap();
+        assert!(state.ghostty_spawns.is_empty());
+        assert_eq!(state.activated, vec![GHOSTTY_BUNDLE_ID.to_string()]);
+    }
+
+    #[test]
     fn cursor_handoff_keeps_window_open_when_accessibility_missing_and_delete_hides_synthetic_branch(
     ) {
         let dir = tempdir().unwrap();
@@ -3539,6 +3795,7 @@ mod tests {
             claude_projects: dir.path().join("claude"),
             codex_sessions: dir.path().join("codex"),
             antigravity_brain: dir.path().join("agy"),
+            antigravity_cli_brain: dir.path().join("agy-cli"),
             cursor_projects: dir.path().join("cursor"),
             cursor_user_dir: dir.path().join("cursor-user"),
         };
@@ -3594,9 +3851,67 @@ mod tests {
             branch_label: Some("old-fork".into()),
             worktree_path: None,
         }];
-        enrich_summaries_with_roots(&store, &mut summaries, None, None, None);
+        enrich_summaries_with_roots(&store, &mut summaries, None, None, None, None);
         assert!(summaries[0].branch_parent_id.is_none());
         assert!(summaries[0].branch_label.is_none());
+    }
+
+    #[test]
+    fn enrich_summaries_reads_antigravity_cli_metadata_db() {
+        let dir = tempdir().unwrap();
+        let app_home = dir.path().join(".gemini/antigravity");
+        let app_brain = app_home.join("brain");
+        let cli_home = dir.path().join(".gemini/antigravity-cli");
+        let cli_brain = cli_home.join("brain");
+        fs::create_dir_all(&app_brain).unwrap();
+        fs::create_dir_all(&cli_brain).unwrap();
+
+        let conn = rusqlite::Connection::open(cli_home.join("conversation_summaries.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                preview TEXT NOT NULL DEFAULT '',
+                workspace_uris TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                nesting_depth INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO conversation_summaries VALUES (
+                'cli-conv-1',
+                'CLI Session Title',
+                'CLI Session Title',
+                '[\"file:///Users/dev/workspace/notefork\"]',
+                '',
+                0
+            );",
+        )
+        .unwrap();
+
+        let store = Store::open_in_memory().unwrap();
+        let mut summaries = vec![SessionSummary {
+            id: "cli-conv-1".into(),
+            harness: HarnessKind::Antigravity,
+            title: "cli-conv-1".into(),
+            cwd: String::new(),
+            file_path: "/tmp/transcript.jsonl".into(),
+            updated_at: "2026-12-24T07:00:00Z".into(),
+            turn_count: 1,
+            last_context_tokens: None,
+            last_cache_read_tokens: None,
+            branch_parent_id: None,
+            branch_label: None,
+            worktree_path: None,
+        }];
+        enrich_summaries_with_roots(
+            &store,
+            &mut summaries,
+            None,
+            Some(&app_brain),
+            Some(&cli_brain),
+            None,
+        );
+        assert_eq!(summaries[0].title, "CLI Session Title");
+        assert_eq!(summaries[0].cwd, "/Users/dev/workspace/notefork");
     }
 
     #[test]

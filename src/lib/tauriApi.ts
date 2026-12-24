@@ -191,12 +191,14 @@ export const tauriApi = {
     session_id: string,
     cwd: string,
     title: string,
+    file_path?: string,
   ): Promise<ReturnBranchResult> {
     return invoke<ReturnBranchResult>("return_to_branch_cmd", {
       harness,
       session_id,
       cwd,
       title,
+      ...(file_path ? { file_path } : {}),
     });
   },
 
