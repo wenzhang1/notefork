@@ -207,7 +207,7 @@ export function appMatchesHarness(
   const name = app.name.toLowerCase();
   switch (harness) {
     case "antigravity":
-      return bid.includes("antigravity") || name.includes("antigravity");
+      return bid.includes("antigravity") || name.includes("antigravity") || isTerminalApp(app);
     case "cursor":
       return (
         bid === "com.todesktop.230313mzl4w4u92" ||

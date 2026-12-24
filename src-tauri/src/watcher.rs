@@ -40,8 +40,23 @@ pub struct WatchRoots {
     pub claude_projects: PathBuf,
     pub codex_sessions: PathBuf,
     pub antigravity_brain: PathBuf,
+    /// `agy` CLI transcripts live under `~/.gemini/antigravity-cli/brain`.
+    pub antigravity_cli_brain: PathBuf,
     pub cursor_projects: PathBuf,
     pub cursor_user_dir: PathBuf,
+}
+
+impl WatchRoots {
+    pub fn antigravity_brain_roots(&self) -> Vec<&Path> {
+        let mut roots = Vec::new();
+        if !self.antigravity_brain.as_os_str().is_empty() {
+            roots.push(self.antigravity_brain.as_path());
+        }
+        if !self.antigravity_cli_brain.as_os_str().is_empty() {
+            roots.push(self.antigravity_cli_brain.as_path());
+        }
+        roots
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,12 +150,14 @@ impl SessionIndexer {
             }
         }
 
-        let agy_meta = antigravity::load_antigravity_metadata(&roots.antigravity_brain);
-        let agy_files: Vec<PathBuf> = discover_antigravity_transcripts(&roots.antigravity_brain)
-            .into_iter()
-            .filter(|(id, _path)| !agy_meta.get(id).is_some_and(|m| m.is_subagent))
-            .map(|(_id, path)| path)
-            .collect();
+        let agy_roots = roots.antigravity_brain_roots();
+        let agy_meta = antigravity::load_antigravity_metadata_for_brains(&agy_roots);
+        let agy_files: Vec<PathBuf> =
+            discover_antigravity_transcripts_for_roots(&agy_roots)
+                .into_iter()
+                .filter(|(id, _path)| !agy_meta.get(id).is_some_and(|m| m.is_subagent))
+                .map(|(_id, path)| path)
+                .collect();
         for path in newest_by_mtime(agy_files, max_per_harness) {
             if let Ok(summary) = parse_summary_fast(HarnessKind::Antigravity, &path) {
                 summaries.push(summary);
@@ -247,8 +264,9 @@ impl SessionIndexer {
         }
 
         if include(HarnessKind::Antigravity) {
-            let agy_meta = antigravity::load_antigravity_metadata(&roots.antigravity_brain);
-            for (conv_id, path) in discover_antigravity_transcripts(&roots.antigravity_brain) {
+            let agy_roots = roots.antigravity_brain_roots();
+            let agy_meta = antigravity::load_antigravity_metadata_for_brains(&agy_roots);
+            for (conv_id, path) in discover_antigravity_transcripts_for_roots(&agy_roots) {
                 if agy_meta.get(&conv_id).is_some_and(|m| m.is_subagent)
                     || excluded_ids.contains(&conv_id)
                 {
@@ -346,7 +364,9 @@ impl SessionIndexer {
 
         if let Some(q) = query {
             let codex_titles = codex::load_codex_metadata_titles(&roots.codex_sessions);
-            let agy_meta = antigravity::load_antigravity_metadata(&roots.antigravity_brain);
+            let agy_meta = antigravity::load_antigravity_metadata_for_brains(
+                &roots.antigravity_brain_roots(),
+            );
             let cursor_meta = cursor::load_cursor_metadata(&roots.cursor_user_dir);
             let mut matched = Vec::new();
             let mut skipped = 0usize;
@@ -505,7 +525,7 @@ impl SessionWatcher {
         on_event: impl Fn(WatcherEvent) + Send + 'static,
     ) -> Result<SessionWatcher> {
         let known_antigravity_ids: HashSet<String> =
-            discover_antigravity_transcripts(&roots.antigravity_brain)
+            discover_antigravity_transcripts_for_roots(&roots.antigravity_brain_roots())
                 .into_iter()
                 .map(|(id, _path)| id)
                 .collect();
@@ -530,6 +550,7 @@ impl SessionWatcher {
             &roots.claude_projects,
             &roots.codex_sessions,
             &roots.antigravity_brain,
+            &roots.antigravity_cli_brain,
             &roots.cursor_projects,
         ] {
             if dir.is_dir() {
@@ -774,6 +795,9 @@ impl WatchedRoot {
     }
 
     fn normalize_relative<'a>(&self, path: &'a Path) -> Option<(PathBuf, &'a Path)> {
+        if self.raw.as_os_str().is_empty() {
+            return None;
+        }
         if let Ok(rel) = path.strip_prefix(&self.raw) {
             return Some((path.to_path_buf(), rel));
         }
@@ -790,6 +814,7 @@ struct NormalizedRoots {
     claude_projects: WatchedRoot,
     codex_sessions: WatchedRoot,
     antigravity_brain: WatchedRoot,
+    antigravity_cli_brain: WatchedRoot,
     cursor_projects: WatchedRoot,
     cursor_molten: Option<WatchedRoot>,
     cursor_user_dir: PathBuf,
@@ -803,6 +828,7 @@ impl NormalizedRoots {
             claude_projects: WatchedRoot::new(roots.claude_projects.clone()),
             codex_sessions: WatchedRoot::new(roots.codex_sessions.clone()),
             antigravity_brain: WatchedRoot::new(roots.antigravity_brain.clone()),
+            antigravity_cli_brain: WatchedRoot::new(roots.antigravity_cli_brain.clone()),
             cursor_projects: WatchedRoot::new(roots.cursor_projects.clone()),
             cursor_molten,
             cursor_user_dir: roots.cursor_user_dir.clone(),
@@ -835,6 +861,11 @@ impl NormalizedRoots {
             }
         }
         if let Some((normalized, rel)) = self.antigravity_brain.normalize_relative(path) {
+            if is_valid_antigravity_rel(rel) {
+                return Some((HarnessKind::Antigravity, normalized));
+            }
+        }
+        if let Some((normalized, rel)) = self.antigravity_cli_brain.normalize_relative(path) {
             if is_valid_antigravity_rel(rel) {
                 return Some((HarnessKind::Antigravity, normalized));
             }
@@ -1039,6 +1070,21 @@ fn discover_antigravity_transcripts(brain_root: &Path) -> Vec<(String, PathBuf)>
             .join("transcript.jsonl");
         if transcript_path.is_file() {
             results.push((conv_id.to_string(), transcript_path));
+        }
+    }
+    results
+}
+
+fn discover_antigravity_transcripts_for_roots(
+    brain_roots: &[&Path],
+) -> Vec<(String, PathBuf)> {
+    let mut seen = HashSet::new();
+    let mut results = Vec::new();
+    for root in brain_roots {
+        for (conv_id, path) in discover_antigravity_transcripts(root) {
+            if seen.insert(conv_id.clone()) {
+                results.push((conv_id, path));
+            }
         }
     }
     results
@@ -1284,6 +1330,72 @@ mod tests {
         assert_eq!(summaries[1].id, "conv-ag");
         assert_eq!(summaries[2].harness, HarnessKind::Claude);
         assert_eq!(summaries[2].id, "sess-claude");
+    }
+
+    #[test]
+    fn scan_all_discovers_antigravity_cli_sessions_and_watcher_classifies_them() {
+        let dir = tempdir().unwrap();
+        let app_brain = dir.path().join(".gemini/antigravity/brain");
+        let cli_brain = dir.path().join(".gemini/antigravity-cli/brain");
+        let roots = WatchRoots {
+            antigravity_brain: app_brain.clone(),
+            antigravity_cli_brain: cli_brain.clone(),
+            ..WatchRoots::default()
+        };
+
+        let cli_logs = cli_brain
+            .join("cli-conv-1")
+            .join(".system_generated")
+            .join("logs");
+        write_jsonl(
+            &cli_logs.join("transcript.jsonl"),
+            &[
+                json!({
+                    "type": "USER_INPUT",
+                    "step_index": 0,
+                    "created_at": "2026-12-24T06:55:00Z",
+                    "content": "CLI prompt"
+                }),
+                json!({
+                    "type": "PLANNER_RESPONSE",
+                    "step_index": 1,
+                    "created_at": "2026-12-24T06:56:00Z",
+                    "content": "CLI answer"
+                }),
+            ],
+        );
+        let app_logs = app_brain
+            .join("app-conv-1")
+            .join(".system_generated")
+            .join("logs");
+        write_jsonl(
+            &app_logs.join("transcript.jsonl"),
+            &[json!({
+                "type": "USER_INPUT",
+                "step_index": 0,
+                "created_at": "2026-12-23T01:00:00Z",
+                "content": "App prompt"
+            })],
+        );
+
+        let summaries = SessionIndexer::scan_all(&roots);
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].harness, HarnessKind::Antigravity);
+        assert_eq!(summaries[0].id, "cli-conv-1");
+        assert_eq!(summaries[1].id, "app-conv-1");
+
+        let catalog = SessionIndexer::discover_catalog(&roots, Some(HarnessKind::Antigravity));
+        assert_eq!(catalog.len(), 2);
+        assert!(catalog.iter().any(|entry| entry.path.starts_with(&cli_brain)));
+
+        let normalized = NormalizedRoots::from_watch_roots(&roots);
+        let transcript = cli_logs.join("transcript.jsonl");
+        let (harness, normalized_path) = normalized.classify(&transcript).unwrap();
+        assert_eq!(harness, HarnessKind::Antigravity);
+        assert_eq!(
+            extract_antigravity_session_id(&normalized_path).as_deref(),
+            Some("cli-conv-1")
+        );
     }
 
     #[test]
