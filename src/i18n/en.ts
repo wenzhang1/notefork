@@ -21,6 +21,10 @@ export const en = {
   "topBar.worktrees": "Worktrees",
   "topBar.settings": "Settings",
   "topBar.hideOverlay": "Hide ({key})",
+  "topBar.hideLeftSidebar": "Hide left sidebar (⌘[)",
+  "topBar.showLeftSidebar": "Show left sidebar (⌘[)",
+  "topBar.hideRightSidebar": "Hide right sidebar (⌘])",
+  "topBar.showRightSidebar": "Show right sidebar (⌘])",
   "update.pillAvailable": "Update v{version} →",
   "update.pillDownloading": "Updating...",
   "update.pillReady": "Restart to Update →",
@@ -115,6 +119,10 @@ export const en = {
   "fileViewer.backToChat": "Conversation",
   "fileViewer.selectToComment": "Highlight any text or code to add an inline comment or bookmark.",
   "fileViewer.noDiff": "No uncommitted git diff for this file.",
+  "fileViewer.turnDiffBadge": "Turn #{index} changes",
+  "fileViewer.gitDiffBadge": "Working tree git diff",
+  "fileViewer.diffSourceTurn": "Turn #{index}",
+  "fileViewer.diffSourceGit": "Git diff",
   "fileViewer.previewFallback": "Unable to render Markdown preview. Switch to Source view to inspect the file.",
 
   // Comment Popover

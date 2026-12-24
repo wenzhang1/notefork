@@ -36,6 +36,13 @@ export interface ModifiedFileSummary {
   added_lines: number;
   removed_lines: number;
   kind: FileChangeKind;
+  diff_preview?: string | null;
+}
+
+export interface OpenLocalFileOptions {
+  turnDiff?: string | null;
+  turnIndex?: number;
+  preferredMode?: "preview" | "source" | "diff";
 }
 
 export interface LocalFileContent {

@@ -36,10 +36,15 @@ import type { Annotation, Bookmark, LocalFileContent } from "../types/domain";
 
 export interface FileViewerProps {
   file: LocalFileContent | null;
+  fallbackPath?: string;
+  fallbackDisplayPath?: string;
   isLoading: boolean;
   error: string | null;
   targetLineStart?: number;
   targetLineEnd?: number;
+  turnDiff?: string | null;
+  turnIndex?: number;
+  preferredMode?: "preview" | "source" | "diff";
   scrollRequestNonce: number;
   annotations: Annotation[];
   bookmarks: Bookmark[];
@@ -453,10 +458,15 @@ function findLineNumber(node: Node | null): number | undefined {
 
 export const FileViewer = memo(function FileViewer({
   file,
+  fallbackPath,
+  fallbackDisplayPath,
   isLoading,
   error,
   targetLineStart,
   targetLineEnd,
+  turnDiff,
+  turnIndex,
+  preferredMode,
   scrollRequestNonce,
   annotations,
   bookmarks,
@@ -474,34 +484,75 @@ export const FileViewer = memo(function FileViewer({
   onPopoverOpenChange,
 }: FileViewerProps) {
   const { t } = useI18n();
-  const [viewMode, setViewMode] = useState<FileViewMode>(() =>
-    file?.is_markdown && !targetLineStart ? "preview" : "source",
+  const hasTurnDiff = Boolean(turnDiff && turnDiff.trim().length > 0);
+  const hasGitDiff = Boolean(file?.git_diff && file.git_diff.trim().length > 0);
+  const hasAnyDiff = hasTurnDiff || hasGitDiff;
+  const [diffSource, setDiffSource] = useState<"turn" | "git">(() =>
+    hasTurnDiff ? "turn" : "git",
   );
+  const [viewMode, setViewMode] = useState<FileViewMode>(() => {
+    if (preferredMode === "diff" && hasAnyDiff) {
+      return "diff";
+    }
+    if (targetLineStart && targetLineStart > 0) {
+      return "source";
+    }
+    if (file?.is_markdown) {
+      return "preview";
+    }
+    return "source";
+  });
   const [pendingSelection, setPendingSelection] = useState<PendingSelection | null>(null);
   const anchorContainerRef = useRef<HTMLDivElement | null>(null);
   const lineRefs = useRef<Record<number, HTMLDivElement | null>>({});
   const lastScrolledKeyRef = useRef<string>("");
 
-  // Reset mode when switching to a different file or jumping to explicit line numbers
+  const effectivePath = file?.path ?? fallbackPath ?? "";
+  const effectiveDisplayPath = file?.display_path ?? fallbackDisplayPath ?? effectivePath;
+  const activeDiffText =
+    diffSource === "turn"
+      ? (turnDiff ?? file?.git_diff ?? null)
+      : (file?.git_diff ?? turnDiff ?? null);
+
+  // Reset mode when switching to a different file, jumping to line numbers, or opening a turn diff
   useEffect(() => {
-    if (!file) {
+    if (!file && !hasTurnDiff) {
       return;
     }
-    if (targetLineStart && targetLineStart > 0) {
+    setDiffSource(hasTurnDiff ? "turn" : "git");
+    if (preferredMode === "diff" && hasAnyDiff) {
+      setViewMode("diff");
+    } else if (targetLineStart && targetLineStart > 0) {
       setViewMode("source");
-    } else {
+    } else if (file) {
       setViewMode(file.is_markdown ? "preview" : "source");
+    } else if (hasTurnDiff) {
+      setViewMode("diff");
     }
     setPendingSelection(null);
-  }, [file?.path, file?.is_markdown, targetLineStart]);
+  }, [
+    file?.path,
+    file?.is_markdown,
+    targetLineStart,
+    preferredMode,
+    hasTurnDiff,
+    hasAnyDiff,
+    turnDiff,
+    scrollRequestNonce,
+  ]);
 
   useEffect(() => {
     onPopoverOpenChange?.(pendingSelection !== null);
   }, [pendingSelection, onPopoverOpenChange]);
 
   const contentHash = useMemo(
-    () => (file ? stableTextHash(`${file.path}:${viewMode}:${file.content}`) : ""),
-    [file, viewMode],
+    () =>
+      effectivePath
+        ? stableTextHash(
+            `${effectivePath}:${viewMode}:${viewMode === "diff" ? (activeDiffText ?? "") : (file?.content ?? "")}`,
+          )
+        : "",
+    [effectivePath, viewMode, activeDiffText, file?.content],
   );
 
   // Scroll to requested line number in Source mode
@@ -513,10 +564,10 @@ export const FileViewer = memo(function FileViewer({
     row?.scrollIntoView?.({ behavior: "smooth", block: "center" });
   }, [file, viewMode, targetLineStart, scrollRequestNonce]);
 
-  // Apply inline highlights for annotations & bookmarks in Preview and Source modes
+  // Apply inline highlights for annotations & bookmarks in Preview, Source, and Diff modes
   useLayoutEffect(() => {
     const el = anchorContainerRef.current;
-    if (!el || !file || viewMode === "diff") {
+    if (!el || (!file && !hasTurnDiff)) {
       return;
     }
     const containerText = getAnchorableTextContent(el);
@@ -626,7 +677,7 @@ export const FileViewer = memo(function FileViewer({
 
   const handleMouseUp = useCallback(() => {
     const container = anchorContainerRef.current;
-    if (!container || !file || viewMode === "diff") {
+    if (!container || !effectivePath) {
       return;
     }
     const selection = window.getSelection();
@@ -644,7 +695,7 @@ export const FileViewer = memo(function FileViewer({
         lineEnd = endLn !== undefined ? Math.max(startLn, endLn) : startLn;
       }
     }
-    const turnId = makeFileTurnId(file.path, lineStart, lineEnd);
+    const turnId = makeFileTurnId(effectivePath, lineStart, lineEnd);
     const anchor = captureTextAnchor(container, range, turnId);
     if (!anchor) {
       return;
@@ -660,7 +711,7 @@ export const FileViewer = memo(function FileViewer({
         left: rect && rect.left > 0 ? rect.left : 280,
       },
     });
-  }, [file, viewMode]);
+  }, [effectivePath, viewMode]);
 
   const handleSaveComment = useCallback(
     (body: string) => {
@@ -733,11 +784,11 @@ export const FileViewer = memo(function FileViewer({
   }, [file?.path, onOpenExternalUrl, onOpenLocalFile]);
 
   const diffLines = useMemo(() => {
-    if (!file?.git_diff) {
+    if (!activeDiffText) {
       return [];
     }
-    return file.git_diff.replace(/\r\n/g, "\n").split("\n");
-  }, [file?.git_diff]);
+    return activeDiffText.replace(/\r\n/g, "\n").split("\n");
+  }, [activeDiffText]);
 
   return (
     <div
@@ -749,7 +800,7 @@ export const FileViewer = memo(function FileViewer({
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
             <span className="truncate font-mono text-xs font-semibold text-neutral-800 dark:text-neutral-100">
-              {file?.display_path ?? ""}
+              {effectiveDisplayPath}
             </span>
             {file && (
               <span className="shrink-0 rounded bg-black/[0.05] px-1.5 py-0.5 font-mono text-[10px] text-neutral-500 dark:bg-white/[0.08] dark:text-neutral-400">
@@ -763,9 +814,9 @@ export const FileViewer = memo(function FileViewer({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
-          {file && (
+          {(file || hasAnyDiff) && (
             <div className="flex items-center rounded-lg bg-black/[0.045] p-0.5 dark:bg-white/[0.06]">
-              {file.is_markdown && (
+              {file?.is_markdown && (
                 <button
                   type="button"
                   data-testid="file-mode-preview"
@@ -779,19 +830,21 @@ export const FileViewer = memo(function FileViewer({
                   {t("fileViewer.preview")}
                 </button>
               )}
-              <button
-                type="button"
-                data-testid="file-mode-source"
-                onClick={() => setViewMode("source")}
-                className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
-                  viewMode === "source"
-                    ? "bg-white text-neutral-900 shadow-sm dark:bg-neutral-700 dark:text-neutral-50"
-                    : "text-neutral-600 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100"
-                }`}
-              >
-                {t("fileViewer.source")}
-              </button>
-              {file.git_diff && (
+              {file && (
+                <button
+                  type="button"
+                  data-testid="file-mode-source"
+                  onClick={() => setViewMode("source")}
+                  className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                    viewMode === "source"
+                      ? "bg-white text-neutral-900 shadow-sm dark:bg-neutral-700 dark:text-neutral-50"
+                      : "text-neutral-600 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100"
+                  }`}
+                >
+                  {t("fileViewer.source")}
+                </button>
+              )}
+              {hasAnyDiff && (
                 <button
                   type="button"
                   data-testid="file-mode-diff"
@@ -835,6 +888,79 @@ export const FileViewer = memo(function FileViewer({
             <div className="h-4 w-4 animate-spin rounded-full border-2 border-neutral-400 border-t-transparent" />
             <span>{t("fileViewer.loading")}</span>
           </div>
+        ) : viewMode === "diff" && hasAnyDiff ? (
+          <div className="mx-auto max-w-5xl pb-16">
+            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-neutral-500 dark:text-neutral-400">
+              <span
+                data-testid="file-diff-source-label"
+                className="inline-flex items-center gap-1.5 rounded-full border nf-border bg-black/[0.025] px-2.5 py-0.5 font-medium text-neutral-700 dark:bg-white/[0.04] dark:text-neutral-200"
+              >
+                {diffSource === "turn" && hasTurnDiff
+                  ? t("fileViewer.turnDiffBadge", { index: turnIndex ?? 1 })
+                  : t("fileViewer.gitDiffBadge")}
+              </span>
+              {hasTurnDiff && hasGitDiff && (
+                <div className="flex items-center rounded-md bg-black/[0.045] p-0.5 dark:bg-white/[0.06]">
+                  <button
+                    type="button"
+                    data-testid="file-diff-source-turn"
+                    onClick={() => setDiffSource("turn")}
+                    className={`rounded px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
+                      diffSource === "turn"
+                        ? "bg-white text-neutral-900 shadow-sm dark:bg-neutral-700 dark:text-neutral-50"
+                        : "text-neutral-500 hover:text-neutral-800 dark:text-neutral-400 dark:hover:text-neutral-200"
+                    }`}
+                  >
+                    {t("fileViewer.diffSourceTurn", { index: turnIndex ?? 1 })}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="file-diff-source-git"
+                    onClick={() => setDiffSource("git")}
+                    className={`rounded px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
+                      diffSource === "git"
+                        ? "bg-white text-neutral-900 shadow-sm dark:bg-neutral-700 dark:text-neutral-50"
+                        : "text-neutral-500 hover:text-neutral-800 dark:text-neutral-400 dark:hover:text-neutral-200"
+                    }`}
+                  >
+                    {t("fileViewer.diffSourceGit")}
+                  </button>
+                </div>
+              )}
+            </div>
+            <div
+              key={contentHash}
+              ref={anchorContainerRef}
+              data-testid="file-diff-view"
+              onMouseUp={handleMouseUp}
+              className="overflow-x-auto rounded-xl border nf-border bg-white/80 font-mono text-[12px] leading-relaxed dark:bg-neutral-900/60"
+            >
+              {diffLines.length === 0 ? (
+                <div className="p-4 text-center text-xs text-neutral-500">
+                  {t("fileViewer.noDiff")}
+                </div>
+              ) : (
+                diffLines.map((line, idx) => {
+                  const isAdded = line.startsWith("+") && !line.startsWith("+++");
+                  const isRemoved = line.startsWith("-") && !line.startsWith("---");
+                  const isHunk = line.startsWith("@@");
+                  const cls = isAdded
+                    ? "bg-emerald-500/12 text-emerald-900 dark:text-emerald-200"
+                    : isRemoved
+                      ? "bg-red-500/12 text-red-900 dark:text-red-200"
+                      : isHunk
+                        ? "bg-blue-500/10 font-semibold text-blue-700 dark:text-blue-300"
+                        : "text-neutral-700 dark:text-neutral-300";
+                  return (
+                    <div key={idx} className={`whitespace-pre px-3 py-0.5 ${cls}`}>
+                      {line || " "}
+                      {"\n"}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
         ) : error ? (
           <div
             role="alert"
@@ -842,31 +968,7 @@ export const FileViewer = memo(function FileViewer({
           >
             {error}
           </div>
-        ) : !file ? null : viewMode === "diff" ? (
-          <div className="mx-auto max-w-4xl overflow-x-auto rounded-xl border nf-border bg-white/75 font-mono text-[12px] leading-relaxed dark:bg-neutral-900/60">
-            {diffLines.length === 0 ? (
-              <div className="p-4 text-center text-xs text-neutral-500">
-                {t("fileViewer.noDiff")}
-              </div>
-            ) : (
-              diffLines.map((line, idx) => {
-                const cls =
-                  line.startsWith("+") && !line.startsWith("+++")
-                    ? "bg-emerald-500/12 text-emerald-900 dark:text-emerald-200"
-                    : line.startsWith("-") && !line.startsWith("---")
-                      ? "bg-red-500/12 text-red-900 dark:text-red-200"
-                      : line.startsWith("@@")
-                        ? "bg-blue-500/10 text-blue-700 dark:text-blue-300"
-                        : "text-neutral-700 dark:text-neutral-300";
-                return (
-                  <div key={idx} className={`whitespace-pre px-3 py-0.5 ${cls}`}>
-                    {line || " "}
-                  </div>
-                );
-              })
-            )}
-          </div>
-        ) : viewMode === "preview" && file.is_markdown ? (
+        ) : !file ? null : viewMode === "preview" && file.is_markdown ? (
           <div
             key={contentHash}
             ref={anchorContainerRef}
@@ -898,7 +1000,7 @@ export const FileViewer = memo(function FileViewer({
             ref={anchorContainerRef}
             data-testid="file-source-code"
             onMouseUp={handleMouseUp}
-            className="mx-auto max-w-4xl overflow-x-auto rounded-xl border nf-border bg-white/80 py-2 font-mono text-[12px] leading-[1.6] dark:bg-neutral-900/60"
+            className="mx-auto max-w-6xl overflow-x-auto rounded-xl border nf-border bg-white/80 py-2 font-mono text-[12px] leading-[1.6] dark:bg-neutral-900/60"
           >
             {highlightedSourceLines.map((htmlLine, idx) => {
               const lineNo = idx + 1;

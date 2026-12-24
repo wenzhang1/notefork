@@ -297,6 +297,142 @@ pub(crate) struct FileChangeTracker {
     index_by_path: HashMap<String, usize>,
 }
 
+const MAX_DIFF_PREVIEW_CHARS: usize = 32_000;
+
+fn append_diff_preview(slot: &mut Option<String>, chunk: Option<String>) {
+    let Some(chunk) = chunk else {
+        return;
+    };
+    let trimmed = chunk.trim_end_matches('\n');
+    if trimmed.is_empty() {
+        return;
+    }
+    match slot {
+        Some(existing) => {
+            if existing.len() >= MAX_DIFF_PREVIEW_CHARS {
+                return;
+            }
+            existing.push('\n');
+            let remaining = MAX_DIFF_PREVIEW_CHARS.saturating_sub(existing.len());
+            if trimmed.len() <= remaining {
+                existing.push_str(trimmed);
+            } else {
+                existing.push_str(&truncate_utf8_prefix(trimmed, remaining));
+                existing.push_str("\n... (diff truncated)");
+            }
+        }
+        None => {
+            if trimmed.len() <= MAX_DIFF_PREVIEW_CHARS {
+                *slot = Some(trimmed.to_string());
+            } else {
+                let mut s = truncate_utf8_prefix(trimmed, MAX_DIFF_PREVIEW_CHARS).to_string();
+                s.push_str("\n... (diff truncated)");
+                *slot = Some(s);
+            }
+        }
+    }
+}
+
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn build_edit_diff_hunk(old_s: &str, new_s: &str) -> Option<String> {
+    if old_s == new_s {
+        return None;
+    }
+    let old_lines: Vec<&str> = if old_s.is_empty() {
+        Vec::new()
+    } else {
+        old_s.lines().collect()
+    };
+    let new_lines: Vec<&str> = if new_s.is_empty() {
+        Vec::new()
+    } else {
+        new_s.lines().collect()
+    };
+
+    let mut prefix = 0usize;
+    let min_len = old_lines.len().min(new_lines.len());
+    while prefix < min_len && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1;
+    }
+
+    let mut suffix = 0usize;
+    while prefix + suffix < min_len
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let old_mid = &old_lines[prefix..old_lines.len() - suffix];
+    let new_mid = &new_lines[prefix..new_lines.len() - suffix];
+    if old_mid.is_empty() && new_mid.is_empty() {
+        return None;
+    }
+
+    let ctx_before = prefix.min(3);
+    let ctx_after = suffix.min(3);
+    let old_count = ctx_before + old_mid.len() + ctx_after;
+    let new_count = ctx_before + new_mid.len() + ctx_after;
+
+    let mut out = String::new();
+    out.push_str(&format!("@@ -{old_count} +{new_count} @@\n"));
+    for line in &old_lines[prefix - ctx_before..prefix] {
+        out.push(' ');
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in old_mid {
+        out.push('-');
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in new_mid {
+        out.push('+');
+        out.push_str(line);
+        out.push('\n');
+    }
+    let suffix_start = old_lines.len() - suffix;
+    for line in &old_lines[suffix_start..suffix_start + ctx_after] {
+        out.push(' ');
+        out.push_str(line);
+        out.push('\n');
+    }
+    Some(out)
+}
+
+fn build_added_file_diff(content: &str, kind: FileChangeKind) -> Option<String> {
+    if content.is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = content.lines().collect();
+    let header = if kind == FileChangeKind::Created {
+        format!("@@ -0,0 +1,{} @@ (new file)\n", lines.len())
+    } else {
+        format!("@@ +{} lines @@ (written)\n", lines.len())
+    };
+    let mut out = String::with_capacity(header.len() + content.len().min(MAX_DIFF_PREVIEW_CHARS));
+    out.push_str(&header);
+    for line in lines {
+        if out.len() >= MAX_DIFF_PREVIEW_CHARS {
+            out.push_str("... (diff truncated)\n");
+            break;
+        }
+        out.push('+');
+        out.push_str(line);
+        out.push('\n');
+    }
+    Some(out)
+}
+
 impl FileChangeTracker {
     pub fn record_entry(
         &mut self,
@@ -305,6 +441,7 @@ impl FileChangeTracker {
         added: usize,
         removed: usize,
         kind: FileChangeKind,
+        diff_chunk: Option<String>,
     ) {
         let unwrapped = unwrap_json_string(raw_path);
         let trimmed = unwrapped
@@ -331,17 +468,21 @@ impl FileChangeTracker {
             if kind == FileChangeKind::Deleted {
                 entry.kind = FileChangeKind::Deleted;
             }
+            append_diff_preview(&mut entry.diff_preview, diff_chunk);
             return;
         }
 
         let idx = self.entries.len();
         self.index_by_path.insert(resolved.clone(), idx);
+        let mut diff_preview = None;
+        append_diff_preview(&mut diff_preview, diff_chunk);
         self.entries.push(ModifiedFileSummary {
             path: resolved,
             display_path: display,
             added_lines: added,
             removed_lines: removed,
             kind,
+            diff_preview,
         });
     }
 
@@ -388,6 +529,7 @@ impl FileChangeTracker {
                 if let Some(edits) = first_array_value(args, &["Edits", "edits"]) {
                     let mut total_add = 0usize;
                     let mut total_rem = 0usize;
+                    let mut combined_diff: Option<String> = None;
                     for edit in &edits {
                         let old_s = first_string_value(
                             edit,
@@ -402,8 +544,16 @@ impl FileChangeTracker {
                         let (a, r) = count_line_diff(&old_s, &new_s);
                         total_add += a;
                         total_rem += r;
+                        append_diff_preview(&mut combined_diff, build_edit_diff_hunk(&old_s, &new_s));
                     }
-                    self.record_entry(&path, cwd, total_add, total_rem, FileChangeKind::Modified);
+                    self.record_entry(
+                        &path,
+                        cwd,
+                        total_add,
+                        total_rem,
+                        FileChangeKind::Modified,
+                        combined_diff,
+                    );
                 } else {
                     let old_s = first_string_value(
                         args,
@@ -416,7 +566,8 @@ impl FileChangeTracker {
                     )
                     .unwrap_or_default();
                     let (a, r) = count_line_diff(&old_s, &new_s);
-                    self.record_entry(&path, cwd, a, r, FileChangeKind::Modified);
+                    let diff = build_edit_diff_hunk(&old_s, &new_s);
+                    self.record_entry(&path, cwd, a, r, FileChangeKind::Modified, diff);
                 }
             }
             "multiedit" | "multi_edit" | "multi_replace_file_content" => {
@@ -429,6 +580,7 @@ impl FileChangeTracker {
                 let chunks = first_array_value(args, &["edits", "Edits", "ReplacementChunks"]);
                 let mut total_add = 0usize;
                 let mut total_rem = 0usize;
+                let mut combined_diff: Option<String> = None;
                 if let Some(items) = chunks {
                     for item in &items {
                         let old_s = first_string_value(
@@ -444,9 +596,17 @@ impl FileChangeTracker {
                         let (a, r) = count_line_diff(&old_s, &new_s);
                         total_add += a;
                         total_rem += r;
+                        append_diff_preview(&mut combined_diff, build_edit_diff_hunk(&old_s, &new_s));
                     }
                 }
-                self.record_entry(&path, cwd, total_add, total_rem, FileChangeKind::Modified);
+                self.record_entry(
+                    &path,
+                    cwd,
+                    total_add,
+                    total_rem,
+                    FileChangeKind::Modified,
+                    combined_diff,
+                );
             }
             "write" | "write_file" | "writefile" | "write_to_file" | "create_file" => {
                 let Some(path) = first_string_value(
@@ -472,18 +632,27 @@ impl FileChangeTracker {
                 } else {
                     FileChangeKind::Created
                 };
-                self.record_entry(&path, cwd, added, 0, kind);
+                let diff = build_added_file_diff(&content, kind);
+                self.record_entry(&path, cwd, added, 0, kind, diff);
             }
             "notebookedit" | "notebook_edit" => {
                 if let Some(path) = first_string_value(args, &["notebook_path", "path"]) {
                     let new_s = first_string_value(args, &["new_source"]).unwrap_or_default();
                     let added = if new_s.is_empty() { 0 } else { new_s.lines().count() };
-                    self.record_entry(&path, cwd, added, 0, FileChangeKind::Modified);
+                    let diff = build_added_file_diff(&new_s, FileChangeKind::Modified);
+                    self.record_entry(&path, cwd, added, 0, FileChangeKind::Modified, diff);
                 }
             }
             "delete" | "delete_file" | "deletefile" | "remove_file" => {
                 if let Some(path) = first_string_value(args, &["path", "file_path", "Path"]) {
-                    self.record_entry(&path, cwd, 0, 0, FileChangeKind::Deleted);
+                    self.record_entry(
+                        &path,
+                        cwd,
+                        0,
+                        0,
+                        FileChangeKind::Deleted,
+                        Some("@@ Deleted file @@".to_string()),
+                    );
                 }
             }
             _ => {}
@@ -491,34 +660,68 @@ impl FileChangeTracker {
     }
 
     pub fn record_apply_patch(&mut self, patch_text: &str, cwd: &str) {
-        let mut current_file: Option<(String, FileChangeKind, usize, usize)> = None;
-        let flush = |tracker: &mut Self, state: &mut Option<(String, FileChangeKind, usize, usize)>| {
-            if let Some((path, kind, added, removed)) = state.take() {
-                tracker.record_entry(&path, cwd, added, removed, kind);
+        let mut current_file: Option<(String, FileChangeKind, usize, usize, String)> = None;
+        let flush = |tracker: &mut Self,
+                     state: &mut Option<(String, FileChangeKind, usize, usize, String)>| {
+            if let Some((path, kind, added, removed, diff_buf)) = state.take() {
+                let diff_opt = if diff_buf.trim().is_empty() {
+                    if kind == FileChangeKind::Deleted {
+                        Some("@@ Deleted file @@".to_string())
+                    } else {
+                        None
+                    }
+                } else {
+                    Some(diff_buf)
+                };
+                tracker.record_entry(&path, cwd, added, removed, kind, diff_opt);
             }
         };
 
         for line in patch_text.lines() {
             if let Some(p) = line.strip_prefix("*** Add File: ") {
                 flush(self, &mut current_file);
-                current_file = Some((p.trim().to_string(), FileChangeKind::Created, 0, 0));
+                current_file = Some((
+                    p.trim().to_string(),
+                    FileChangeKind::Created,
+                    0,
+                    0,
+                    String::new(),
+                ));
             } else if let Some(p) = line.strip_prefix("*** Update File: ") {
                 flush(self, &mut current_file);
-                current_file = Some((p.trim().to_string(), FileChangeKind::Modified, 0, 0));
+                current_file = Some((
+                    p.trim().to_string(),
+                    FileChangeKind::Modified,
+                    0,
+                    0,
+                    String::new(),
+                ));
             } else if let Some(p) = line.strip_prefix("*** Delete File: ") {
                 flush(self, &mut current_file);
-                current_file = Some((p.trim().to_string(), FileChangeKind::Deleted, 0, 0));
+                current_file = Some((
+                    p.trim().to_string(),
+                    FileChangeKind::Deleted,
+                    0,
+                    0,
+                    String::new(),
+                ));
             } else if let Some(p) = line.strip_prefix("*** Move to: ") {
-                if let Some((ref mut path, _, _, _)) = current_file {
+                if let Some((ref mut path, _, _, _, _)) = current_file {
                     *path = p.trim().to_string();
                 }
             } else if line.starts_with("*** End Patch") || line.starts_with("*** End of File") {
                 continue;
-            } else if let Some((_, _, ref mut added, ref mut removed)) = current_file {
+            } else if let Some((_, _, ref mut added, ref mut removed, ref mut diff_buf)) =
+                current_file
+            {
                 if line.starts_with('+') && !line.starts_with("+++") {
                     *added += 1;
                 } else if line.starts_with('-') && !line.starts_with("---") {
                     *removed += 1;
+                }
+                if diff_buf.len() < MAX_DIFF_PREVIEW_CHARS {
+                    diff_buf.push_str(line);
+                    diff_buf.push('\n');
                 }
             }
         }
@@ -640,11 +843,29 @@ mod file_change_tests {
         assert_eq!(files[0].display_path, "src/app.ts");
         assert_eq!(files[0].added_lines, 4); // 2 from Edit + 2 from edit_file
         assert_eq!(files[0].removed_lines, 2); // 1 from Edit + 1 from edit_file
+        let app_diff = files[0]
+            .diff_preview
+            .as_deref()
+            .expect("edit diff_preview should be captured");
+        assert!(app_diff.contains("-const b = 2;"));
+        assert!(app_diff.contains("+const b = 20;"));
+        assert!(app_diff.contains("-old"));
+        assert!(app_diff.contains("+new1"));
         assert_eq!(files[1].display_path, "src/lib.rs");
         assert_eq!(files[1].added_lines, 2);
         assert_eq!(files[1].removed_lines, 1);
+        let lib_diff = files[1]
+            .diff_preview
+            .as_deref()
+            .expect("apply_patch diff_preview should be captured");
+        assert!(lib_diff.contains("-let x = 1;"));
+        assert!(lib_diff.contains("+let x = 2;"));
         assert_eq!(files[2].display_path, "docs/plan.md");
         assert_eq!(files[2].kind, FileChangeKind::Created);
         assert_eq!(files[2].added_lines, 2);
+        assert!(files[2]
+            .diff_preview
+            .as_deref()
+            .is_some_and(|d| d.contains("+# Plan")));
     }
 }

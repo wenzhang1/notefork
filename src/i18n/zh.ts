@@ -23,6 +23,10 @@ export const zh = {
   "topBar.worktrees": "工作树",
   "topBar.settings": "设置",
   "topBar.hideOverlay": "隐藏 ({key})",
+  "topBar.hideLeftSidebar": "折叠左侧栏 (⌘[)",
+  "topBar.showLeftSidebar": "展开左侧栏 (⌘[)",
+  "topBar.hideRightSidebar": "折叠右侧栏 (⌘])",
+  "topBar.showRightSidebar": "展开右侧栏 (⌘])",
   "update.pillAvailable": "更新 v{version} →",
   "update.pillDownloading": "下载更新中...",
   "update.pillReady": "重启并更新 →",
@@ -116,6 +120,10 @@ export const zh = {
   "fileViewer.backToChat": "返回对话",
   "fileViewer.selectToComment": "划选任意文档段落或代码即可添加内联批注或书签。",
   "fileViewer.noDiff": "该文件当前没有未提交的 Git 差异。",
+  "fileViewer.turnDiffBadge": "第 {index} 轮修改差异",
+  "fileViewer.gitDiffBadge": "工作区 Git 差异",
+  "fileViewer.diffSourceTurn": "本轮修改 (#{index})",
+  "fileViewer.diffSourceGit": "Git 差异",
   "fileViewer.previewFallback": "Markdown 预览渲染失败，请切换到「源码」视图查看文件内容。",
 
   // Comment Popover

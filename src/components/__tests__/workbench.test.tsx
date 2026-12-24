@@ -334,6 +334,7 @@ function renderWorkbench() {
 describe("Workbench UI", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    window.localStorage.clear();
     eventHandlers = {};
     mockIsTauri.mockReturnValue(true);
     mockListen.mockImplementation(async (eventName: string, handler: ListenerHandler) => {
@@ -2306,6 +2307,8 @@ describe("Workbench UI", () => {
               added_lines: 12,
               removed_lines: 4,
               kind: "modified",
+              diff_preview:
+                "@@ -1 +2 @@\n-return false;\n+return token.length > 0;\n+export const AUTH_V2 = true;",
             },
             {
               path: "/Users/dev/project/docs/design.md",
@@ -2371,7 +2374,7 @@ describe("Workbench UI", () => {
     expect(within(modCard).getByText("+32")).toBeInTheDocument();
     expect(within(modCard).getByText("-4")).toBeInTheDocument();
 
-    // Expand modified files list and click src/auth.ts -> opens in center FileViewer with syntax highlighting
+    // Expand modified files list and click src/auth.ts -> defaults directly to Turn Diff view
     await user.click(screen.getByTestId("turn-modified-files-toggle-turn-1"));
     await user.click(await screen.findByTestId("modified-file-item-src/auth.ts"));
 
@@ -2379,7 +2382,20 @@ describe("Workbench UI", () => {
     expect(within(fileViewer).getByText("src/auth.ts")).toBeInTheDocument();
     expect(screen.getByTestId("center-tab-file-auth.ts")).toBeInTheDocument();
 
-    // Code viewer renders highlight.js syntax tokens (.hljs-keyword)
+    const diffView = await screen.findByTestId("file-diff-view");
+    expect(screen.getByTestId("file-diff-source-label")).toHaveTextContent("Turn #1 changes");
+    expect(diffView.textContent).toContain("-return false;");
+    expect(diffView.textContent).toContain("+export const AUTH_V2 = true;");
+
+    // Switching to Working tree git diff shows git_diff
+    await user.click(screen.getByTestId("file-diff-source-git"));
+    expect(screen.getByTestId("file-diff-source-label")).toHaveTextContent("Working tree git diff");
+    expect(screen.getByTestId("file-diff-view").textContent).toContain(
+      "+export function verifyToken(token: string) {}",
+    );
+
+    // Switch to Source mode -> renders highlight.js syntax tokens (.hljs-keyword)
+    await user.click(screen.getByTestId("file-mode-source"));
     const codeRoot = await screen.findByTestId("file-source-code");
     expect(codeRoot.querySelector(".hljs-keyword")).toBeInTheDocument();
 
@@ -2502,5 +2518,38 @@ describe("Workbench UI", () => {
     } finally {
       consoleErrorSpy.mockRestore();
     }
+  });
+
+  it("collapses_and_expands_left_and_right_sidebars_via_topbar_and_shortcuts", async () => {
+    const user = userEvent.setup();
+    setupMockBackend({
+      annotationsBySession: { "sess-main": [draftAnnotation] },
+    });
+
+    renderWorkbench();
+
+    await screen.findByTestId("left-sidebar");
+    await screen.findByText(/Draft Comments \(1\)/);
+
+    // Collapse left sidebar via TopBar button
+    const leftBtn = screen.getByTestId("toggle-left-sidebar");
+    await user.click(leftBtn);
+    expect(screen.queryByTestId("left-sidebar")).not.toBeInTheDocument();
+    expect(leftBtn).toHaveAttribute("aria-pressed", "false");
+
+    // Collapse right sidebar via TopBar button -> shows draft count badge on toggle button
+    const rightBtn = screen.getByTestId("toggle-right-sidebar");
+    await user.click(rightBtn);
+    expect(screen.queryByText(/Draft Comments \(1\)/)).not.toBeInTheDocument();
+    expect(screen.getByTestId("right-sidebar-collapsed-draft-badge")).toHaveTextContent("1");
+    expect(rightBtn).toHaveAttribute("aria-pressed", "false");
+
+    // Expand both sidebars via Cmd+[ and Cmd+] keyboard shortcuts
+    fireEvent.keyDown(window, { key: "[", metaKey: true });
+    expect(await screen.findByTestId("left-sidebar")).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "]", metaKey: true });
+    expect(await screen.findByText(/Draft Comments \(1\)/)).toBeInTheDocument();
+    expect(screen.queryByTestId("right-sidebar-collapsed-draft-badge")).not.toBeInTheDocument();
   });
 });

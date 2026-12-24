@@ -35,6 +35,7 @@ import type {
   Annotation,
   Bookmark,
   ModifiedFileSummary,
+  OpenLocalFileOptions,
   SessionSummary,
   ToolCallSummary,
   Turn,
@@ -68,7 +69,12 @@ export interface MarkdownReaderProps {
   onJumpToLatest?: () => void;
   onLoadTurnSteps?: (turnId: string) => Promise<void>;
   onOpenExternalUrl?: (url: string) => void;
-  onOpenLocalFile?: (path: string, lineStart?: number, lineEnd?: number) => void;
+  onOpenLocalFile?: (
+    path: string,
+    lineStart?: number,
+    lineEnd?: number,
+    options?: OpenLocalFileOptions,
+  ) => void;
   onPopoverOpenChange?: (open: boolean) => void;
   scrollContainerRef?: RefObject<HTMLDivElement | null>;
 }
@@ -210,7 +216,12 @@ const MarkdownContent = memo(function MarkdownContent({
 }: {
   text: string;
   onOpenExternalUrl?: (url: string) => void;
-  onOpenLocalFile?: (path: string, lineStart?: number, lineEnd?: number) => void;
+  onOpenLocalFile?: (
+    path: string,
+    lineStart?: number,
+    lineEnd?: number,
+    options?: OpenLocalFileOptions,
+  ) => void;
 }) {
   const { t } = useI18n();
   return (
@@ -477,7 +488,12 @@ interface HighlightableProseBlockProps {
   onSelectBookmark?: (bookmarkId: string) => void;
   onSelectionCapture: (container: HTMLElement, turnId: string) => void;
   onOpenExternalUrl?: (url: string) => void;
-  onOpenLocalFile?: (path: string, lineStart?: number, lineEnd?: number) => void;
+  onOpenLocalFile?: (
+    path: string,
+    lineStart?: number,
+    lineEnd?: number,
+    options?: OpenLocalFileOptions,
+  ) => void;
 }
 
 const HighlightableProseBlock = memo(function HighlightableProseBlock({
@@ -898,12 +914,19 @@ const TurnUserImages = memo(function TurnUserImages({
 
 const TurnModifiedFilesCard = memo(function TurnModifiedFilesCard({
   turnId,
+  turnIndex,
   files,
   onOpenLocalFile,
 }: {
   turnId: string;
+  turnIndex: number;
   files: ModifiedFileSummary[];
-  onOpenLocalFile?: (path: string) => void;
+  onOpenLocalFile?: (
+    path: string,
+    lineStart?: number,
+    lineEnd?: number,
+    options?: OpenLocalFileOptions,
+  ) => void;
 }) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
@@ -959,7 +982,12 @@ const TurnModifiedFilesCard = memo(function TurnModifiedFilesCard({
             data-testid={`turn-modified-files-review-${turnId}`}
             onClick={() => {
               setExpanded(true);
-              onOpenLocalFile(files[0].path);
+              const first = files[0];
+              onOpenLocalFile(first.path, undefined, undefined, {
+                turnDiff: first.diff_preview ?? null,
+                turnIndex,
+                preferredMode: "diff",
+              });
             }}
             className="shrink-0 rounded-lg border nf-border bg-white/80 px-2.5 py-1 text-[11px] font-medium text-neutral-700 transition-colors hover:bg-white hover:text-neutral-950 dark:bg-neutral-800/80 dark:text-neutral-200 dark:hover:bg-neutral-800"
           >
@@ -982,7 +1010,13 @@ const TurnModifiedFilesCard = memo(function TurnModifiedFilesCard({
                 key={file.path}
                 type="button"
                 data-testid={`modified-file-item-${file.display_path}`}
-                onClick={() => onOpenLocalFile?.(file.path)}
+                onClick={() =>
+                  onOpenLocalFile?.(file.path, undefined, undefined, {
+                    turnDiff: file.diff_preview ?? null,
+                    turnIndex,
+                    preferredMode: "diff",
+                  })
+                }
                 className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs transition-colors hover:bg-black/[0.035] dark:hover:bg-white/[0.05]"
               >
                 <span
@@ -1032,7 +1066,12 @@ interface TurnArticleProps {
   onLoadTurnSteps?: (turnId: string) => Promise<void>;
   onOpenImagePreview: (src: string, name: string) => void;
   onOpenExternalUrl?: (url: string) => void;
-  onOpenLocalFile?: (path: string, lineStart?: number, lineEnd?: number) => void;
+  onOpenLocalFile?: (
+    path: string,
+    lineStart?: number,
+    lineEnd?: number,
+    options?: OpenLocalFileOptions,
+  ) => void;
 }
 
 const TurnArticle = memo(function TurnArticle({
@@ -1252,6 +1291,7 @@ const TurnArticle = memo(function TurnArticle({
           {turn.modified_files && turn.modified_files.length > 0 && (
             <TurnModifiedFilesCard
               turnId={turn.id}
+              turnIndex={turn.index}
               files={turn.modified_files}
               onOpenLocalFile={onOpenLocalFile}
             />

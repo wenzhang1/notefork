@@ -38,6 +38,7 @@ import type {
   BranchEdge,
   BranchLaunchResult,
   LocalFileContent,
+  OpenLocalFileOptions,
   OverlayContext,
   PendingLink,
   SessionDetail,
@@ -76,6 +77,9 @@ interface OpenedFileTab {
   displayPath: string;
   lineStart?: number;
   lineEnd?: number;
+  turnDiff?: string | null;
+  turnIndex?: number;
+  preferredMode?: "preview" | "source" | "diff";
 }
 
 export interface AppProps {
@@ -202,6 +206,46 @@ export function App({
   const [updateStatus, setUpdateStatus] = useState<AppUpdateStatus>("idle");
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
+
+  // Collapsible sidebars (persisted locally for wide code/diff review)
+  const [leftSidebarCollapsed, setLeftSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("notefork:leftSidebarCollapsed") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [rightSidebarCollapsed, setRightSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("notefork:rightSidebarCollapsed") === "1";
+    } catch {
+      return false;
+    }
+  });
+
+  const handleToggleLeftSidebar = useCallback(() => {
+    setLeftSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem("notefork:leftSidebarCollapsed", next ? "1" : "0");
+      } catch {
+        // Ignore storage errors in restricted environments.
+      }
+      return next;
+    });
+  }, []);
+
+  const handleToggleRightSidebar = useCallback(() => {
+    setRightSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem("notefork:rightSidebarCollapsed", next ? "1" : "0");
+      } catch {
+        // Ignore storage errors in restricted environments.
+      }
+      return next;
+    });
+  }, []);
 
   // In-session file viewer tabs
   const [openFiles, setOpenFiles] = useState<OpenedFileTab[]>([]);
@@ -1097,11 +1141,29 @@ export function App({
     };
   }, [loadSessionDetail, refreshPendingLinks, syncSelectedSession]);
 
-  // Global Esc handling: close active popover/modal first, else hide overlay
+  // Global Esc & sidebar toggle shortcuts (Cmd+[ / Cmd+])
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) {
         return;
+      }
+      if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey) {
+        const activeTag = (document.activeElement as HTMLElement | null)?.tagName;
+        const isEditable =
+          activeTag === "INPUT" ||
+          activeTag === "TEXTAREA" ||
+          activeTag === "SELECT" ||
+          Boolean((document.activeElement as HTMLElement | null)?.isContentEditable);
+        if (!isEditable && event.key === "[") {
+          event.preventDefault();
+          handleToggleLeftSidebar();
+          return;
+        }
+        if (!isEditable && event.key === "]") {
+          event.preventDefault();
+          handleToggleRightSidebar();
+          return;
+        }
       }
       if (event.key !== "Escape" || event.defaultPrevented) {
         return;
@@ -1146,6 +1208,8 @@ export function App({
     aboutOpen,
     mismatchPending,
     commentPopoverOpen,
+    handleToggleLeftSidebar,
+    handleToggleRightSidebar,
   ]);
 
   const filteredSessions = useMemo(() => {
@@ -1445,7 +1509,13 @@ export function App({
   );
 
   const handleOpenLocalFile = useCallback(
-    async (rawPath: string, lineStart?: number, lineEnd?: number, forceReload = false) => {
+    async (
+      rawPath: string,
+      lineStart?: number,
+      lineEnd?: number,
+      forceReload = false,
+      options?: OpenLocalFileOptions,
+    ) => {
       const current = selectedSessionRef.current;
       const workspaceRoot = current?.worktree_path ?? current?.cwd ?? null;
       const fallbackName =
@@ -1478,6 +1548,9 @@ export function App({
             displayPath: content.display_path,
             lineStart,
             lineEnd,
+            turnDiff: options?.turnDiff,
+            turnIndex: options?.turnIndex,
+            preferredMode: options?.preferredMode,
           };
           if (existingIdx >= 0) {
             const copy = [...prev];
@@ -1486,6 +1559,24 @@ export function App({
               ...tab,
               lineStart: lineStart ?? (forceReload ? copy[existingIdx].lineStart : undefined),
               lineEnd: lineEnd ?? (forceReload ? copy[existingIdx].lineEnd : undefined),
+              turnDiff:
+                options?.turnDiff !== undefined
+                  ? options.turnDiff
+                  : forceReload
+                    ? copy[existingIdx].turnDiff
+                    : undefined,
+              turnIndex:
+                options?.turnIndex !== undefined
+                  ? options.turnIndex
+                  : forceReload
+                    ? copy[existingIdx].turnIndex
+                    : undefined,
+              preferredMode:
+                options?.preferredMode !== undefined
+                  ? options.preferredMode
+                  : forceReload
+                    ? copy[existingIdx].preferredMode
+                    : undefined,
             };
             return copy;
           }
@@ -1496,22 +1587,27 @@ export function App({
       } catch (err) {
         const msg = String(err);
         setOpenFiles((prev) => {
-          if (prev.some((f) => f.path === rawPath)) {
-            return prev;
+          const existingIdx = prev.findIndex((f) => f.path === rawPath);
+          const nextTab: OpenedFileTab = {
+            path: rawPath,
+            fileName: fallbackName,
+            displayPath: rawPath,
+            lineStart,
+            lineEnd,
+            turnDiff: options?.turnDiff,
+            turnIndex: options?.turnIndex,
+            preferredMode: options?.preferredMode,
+          };
+          if (existingIdx >= 0) {
+            const copy = [...prev];
+            copy[existingIdx] = { ...copy[existingIdx], ...nextTab };
+            return copy;
           }
-          return [
-            ...prev,
-            {
-              path: rawPath,
-              fileName: fallbackName,
-              displayPath: rawPath,
-              lineStart,
-              lineEnd,
-            },
-          ];
+          return [...prev, nextTab];
         });
         setFileErrorByPath((prev) => ({ ...prev, [rawPath]: msg }));
         setActiveCenterTab(rawPath);
+        setScrollRequestNonce((n) => n + 1);
       } finally {
         setLoadingFilePath((prev) => (prev === rawPath ? null : prev));
       }
@@ -2500,6 +2596,11 @@ export function App({
         onRunUpdateInTerminal={() => void handleRunUpdateInTerminal()}
         onOpenReleaseUrl={() => void handleOpenReleaseUrl()}
         overlayContext={overlayContext}
+        leftSidebarCollapsed={leftSidebarCollapsed}
+        rightSidebarCollapsed={rightSidebarCollapsed}
+        rightSidebarDraftCount={draftAnnotations.length}
+        onToggleLeftSidebar={handleToggleLeftSidebar}
+        onToggleRightSidebar={handleToggleRightSidebar}
         onToggleLang={handleToggleLangStable}
         onOpenWorktrees={handleOpenWorktrees}
         onOpenSettings={handleOpenSettings}
@@ -2528,27 +2629,32 @@ export function App({
       {/* Three-column workbench */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* Left column: Branch Tree + Turn Outline */}
-        <aside className="nf-sidebar flex w-[256px] shrink-0 flex-col overflow-hidden border-r nf-border">
-          <BranchTree
-            sessions={sessions}
-            branchEdges={branchEdges}
-            selectedSession={selectedSession}
-            onSelectSession={handleSelectSession}
-            onReturnToBranch={handleReturnToBranchStable}
-            onCopySessionId={handleCopySessionIdStable}
-            lockedSessionId={lockedSessionId}
-            onToggleLockSession={handleToggleLockBranch}
-            onDeleteBranch={handleDeleteBranchStable}
-            returningSessionId={returningSessionId}
-            deletingBranchId={deletingBranchId}
-          />
-          <TurnOutline
-            turns={outlineItems}
-            activeTurnId={activeTurnId}
-            commentCountsByTurn={commentCountsByTurn}
-            onSelectTurn={handleSelectTurn}
-          />
-        </aside>
+        {!leftSidebarCollapsed && (
+          <aside
+            data-testid="left-sidebar"
+            className="nf-sidebar flex w-[256px] shrink-0 flex-col overflow-hidden border-r nf-border"
+          >
+            <BranchTree
+              sessions={sessions}
+              branchEdges={branchEdges}
+              selectedSession={selectedSession}
+              onSelectSession={handleSelectSession}
+              onReturnToBranch={handleReturnToBranchStable}
+              onCopySessionId={handleCopySessionIdStable}
+              lockedSessionId={lockedSessionId}
+              onToggleLockSession={handleToggleLockBranch}
+              onDeleteBranch={handleDeleteBranchStable}
+              returningSessionId={returningSessionId}
+              deletingBranchId={deletingBranchId}
+            />
+            <TurnOutline
+              turns={outlineItems}
+              activeTurnId={activeTurnId}
+              commentCountsByTurn={commentCountsByTurn}
+              onSelectTurn={handleSelectTurn}
+            />
+          </aside>
+        )}
 
         {/* Center column: Conversation & Opened Files */}
         <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
@@ -2656,8 +2762,8 @@ export function App({
               onJumpToLatest={handleJumpToLatest}
               onLoadTurnSteps={handleLoadTurnSteps}
               onOpenExternalUrl={(url) => void handleOpenExternalUrl(url)}
-              onOpenLocalFile={(path, lineStart, lineEnd) =>
-                void handleOpenLocalFile(path, lineStart, lineEnd)
+              onOpenLocalFile={(path, lineStart, lineEnd, options) =>
+                void handleOpenLocalFile(path, lineStart, lineEnd, false, options)
               }
               onPopoverOpenChange={setCommentPopoverOpen}
               scrollContainerRef={scrollContainerRef}
@@ -2667,6 +2773,8 @@ export function App({
           {activeFileTab && (
             <FileViewer
               file={fileContentsByPath[activeFileTab.path] ?? null}
+              fallbackPath={activeFileTab.path}
+              fallbackDisplayPath={activeFileTab.displayPath}
               isLoading={
                 loadingFilePath === activeFileTab.path &&
                 !fileContentsByPath[activeFileTab.path]
@@ -2674,6 +2782,9 @@ export function App({
               error={fileErrorByPath[activeFileTab.path] ?? null}
               targetLineStart={activeFileTab.lineStart}
               targetLineEnd={activeFileTab.lineEnd}
+              turnDiff={activeFileTab.turnDiff}
+              turnIndex={activeFileTab.turnIndex}
+              preferredMode={activeFileTab.preferredMode}
               scrollRequestNonce={scrollRequestNonce}
               annotations={activeFileAnnotations}
               bookmarks={activeFileBookmarks}
@@ -2703,46 +2814,48 @@ export function App({
         </div>
 
         {/* Right column: Draft Comments Sidebar */}
-        <DraftCommentsSidebar
-          annotations={scopedDraftAnnotations}
-          sentAnnotations={scopedSentAnnotations}
-          bookmarks={bookmarks}
-          sentCount={sentCount}
-          commentScope={commentScope}
-          onCommentScopeChange={setCommentScope}
-          uncheckedDraftIds={uncheckedDraftIds}
-          onToggleDraftSelected={handleToggleDraftSelected}
-          onToggleAllDraftsSelected={handleToggleAllDraftsSelected}
-          activeTurnIndex={activeTurnIndex}
-          activeFileName={activeFileTab?.fileName ?? null}
-          totalDraftCount={draftAnnotations.length}
-          totalSentCount={sentCount}
-          turnIndexById={turnIndexById}
-          activeAnnotationId={activeAnnotationId}
-          activeBookmarkId={activeBookmarkId}
-          clearNoteNonce={clearNoteNonce}
-          autoEnter={autoEnter}
-          onAutoEnterChange={setAutoEnter}
-          overlayContext={overlayContext}
-          selectedSession={selectedSession}
-          defaultTerminal={preferences.default_terminal}
-          mismatchPending={mismatchPending}
-          accessibilityMissing={accessibilityMissing}
-          isSending={isSending}
-          onLocate={handleLocateAnnotation}
-          onLocateBookmark={handleLocateBookmark}
-          onUpdateAnnotation={handleUpdateAnnotationStable}
-          onUpdateBookmark={handleUpdateBookmark}
-          onDeleteAnnotation={handleDeleteAnnotationStable}
-          onDeleteBookmark={handleDeleteBookmark}
-          onRequeueAnnotation={handleRequeueAnnotationStable}
-          onSend={handleSendStable}
-          onCopyOnly={handleCopyOnlyStable}
-          onPasteAnyway={handlePasteAnywayStable}
-          onCancelMismatch={handleCancelMismatchStable}
-          onOpenAccessibilitySettings={handleOpenAccessibilityStable}
-          onDismissAccessibility={handleDismissAccessibilityStable}
-        />
+        {!rightSidebarCollapsed && (
+          <DraftCommentsSidebar
+            annotations={scopedDraftAnnotations}
+            sentAnnotations={scopedSentAnnotations}
+            bookmarks={bookmarks}
+            sentCount={sentCount}
+            commentScope={commentScope}
+            onCommentScopeChange={setCommentScope}
+            uncheckedDraftIds={uncheckedDraftIds}
+            onToggleDraftSelected={handleToggleDraftSelected}
+            onToggleAllDraftsSelected={handleToggleAllDraftsSelected}
+            activeTurnIndex={activeTurnIndex}
+            activeFileName={activeFileTab?.fileName ?? null}
+            totalDraftCount={draftAnnotations.length}
+            totalSentCount={sentCount}
+            turnIndexById={turnIndexById}
+            activeAnnotationId={activeAnnotationId}
+            activeBookmarkId={activeBookmarkId}
+            clearNoteNonce={clearNoteNonce}
+            autoEnter={autoEnter}
+            onAutoEnterChange={setAutoEnter}
+            overlayContext={overlayContext}
+            selectedSession={selectedSession}
+            defaultTerminal={preferences.default_terminal}
+            mismatchPending={mismatchPending}
+            accessibilityMissing={accessibilityMissing}
+            isSending={isSending}
+            onLocate={handleLocateAnnotation}
+            onLocateBookmark={handleLocateBookmark}
+            onUpdateAnnotation={handleUpdateAnnotationStable}
+            onUpdateBookmark={handleUpdateBookmark}
+            onDeleteAnnotation={handleDeleteAnnotationStable}
+            onDeleteBookmark={handleDeleteBookmark}
+            onRequeueAnnotation={handleRequeueAnnotationStable}
+            onSend={handleSendStable}
+            onCopyOnly={handleCopyOnlyStable}
+            onPasteAnyway={handlePasteAnywayStable}
+            onCancelMismatch={handleCancelMismatchStable}
+            onOpenAccessibilitySettings={handleOpenAccessibilityStable}
+            onDismissAccessibility={handleDismissAccessibilityStable}
+          />
+        )}
       </div>
 
       {/* Toast notification */}

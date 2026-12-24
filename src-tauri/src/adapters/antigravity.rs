@@ -253,7 +253,9 @@ pub fn parse_antigravity_session(transcript_path: &Path) -> Result<(SessionSumma
     }
 
     let needs_hydration = records.iter().any(|rec| {
-        is_field_truncated(rec, "content") || is_field_truncated(rec, "thinking")
+        is_field_truncated(rec, "content")
+            || is_field_truncated(rec, "thinking")
+            || is_field_truncated(rec, "tool_calls")
     });
     let full_index = if needs_hydration {
         load_full_transcript_index(&transcript_path.with_file_name("transcript_full.jsonl"))
@@ -345,7 +347,14 @@ pub fn parse_antigravity_session(transcript_path: &Path) -> Result<(SessionSumma
                         is_intermediate: false,
                     });
                 }
-                if let Some(calls) = rec.get("tool_calls").and_then(Value::as_array) {
+                let hydrated_calls = if is_field_truncated(rec, "tool_calls") {
+                    lookup_full_record(&full_index, line_idx, step_index)
+                        .and_then(|full| full.get("tool_calls"))
+                        .and_then(Value::as_array)
+                } else {
+                    None
+                };
+                if let Some(calls) = hydrated_calls.or_else(|| rec.get("tool_calls").and_then(Value::as_array)) {
                     let step_label = step_index
                         .map(|si| si.to_string())
                         .unwrap_or_else(|| line_idx.to_string());
@@ -1229,5 +1238,77 @@ You can embed these images in an artifact if you need the USER to review them.
             cleaned,
             "Comments on artifact URI: file:///Users/dev/design-spec.md\n\nThe user has approved this document."
         );
+    }
+
+    #[test]
+    fn hydrates_truncated_tool_calls_from_transcript_full_for_modified_files_diff() {
+        let dir = tempdir().unwrap();
+        let logs = dir.path().join(".system_generated").join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let compact = logs.join("transcript.jsonl");
+        let full = logs.join("transcript_full.jsonl");
+
+        write_jsonl(
+            &compact,
+            &[
+                json!({
+                    "type": "USER_INPUT",
+                    "step_index": 1,
+                    "created_at": "2026-12-23T10:00:00Z",
+                    "content": "Update FileViewer"
+                }),
+                json!({
+                    "type": "PLANNER_RESPONSE",
+                    "step_index": 2,
+                    "created_at": "2026-12-23T10:00:05Z",
+                    "content": "Updated FileViewer.",
+                    "truncated_fields": ["tool_calls"],
+                    "tool_calls": [{
+                        "name": "edit_file",
+                        "args": {
+                            "Path": "\"/repo/src/FileViewer.tsx\"",
+                            "Edits": "[{\"Target\":\"old\", ... [truncated]"
+                        }
+                    }]
+                }),
+            ],
+        );
+
+        write_jsonl(
+            &full,
+            &[
+                json!({
+                    "type": "USER_INPUT",
+                    "step_index": 1,
+                    "created_at": "2026-12-23T10:00:00Z",
+                    "content": "Update FileViewer"
+                }),
+                json!({
+                    "type": "PLANNER_RESPONSE",
+                    "step_index": 2,
+                    "created_at": "2026-12-23T10:00:05Z",
+                    "content": "Updated FileViewer.",
+                    "tool_calls": [{
+                        "name": "edit_file",
+                        "args": {
+                            "Path": "\"/repo/src/FileViewer.tsx\"",
+                            "Edits": "[{\"Target\":\"const a = 1;\\nconst b = 2;\",\"Replacement\":\"const a = 1;\\nconst b = 20;\\nconst c = 30;\"}]"
+                        }
+                    }]
+                }),
+            ],
+        );
+
+        let (_summary, turns) = parse_antigravity_session(&compact).unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].modified_files.len(), 1);
+        let mf = &turns[0].modified_files[0];
+        assert_eq!(mf.path, "/repo/src/FileViewer.tsx");
+        assert_eq!(mf.added_lines, 2);
+        assert_eq!(mf.removed_lines, 1);
+        let diff = mf.diff_preview.as_deref().expect("hydrated diff_preview");
+        assert!(diff.contains("-const b = 2;"));
+        assert!(diff.contains("+const b = 20;"));
+        assert!(diff.contains("+const c = 30;"));
     }
 }
