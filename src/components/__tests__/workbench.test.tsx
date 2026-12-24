@@ -2623,4 +2623,101 @@ describe("Workbench UI", () => {
     const gutter = screen.getByTestId("codeblock-line-numbers");
     expect(gutter.textContent).toBe("123");
   });
+
+  it("adds_multiple_multiline_annotations_across_lists_links_and_codeblocks_in_strict_mode_without_crash", async () => {
+    // Regression: inline arrow callbacks (`onOpenExternalUrl`/`onOpenLocalFile`) caused
+    // `MarkdownContent` to re-render with fresh `components` functions while `<mark>` elements
+    // wrapped React-owned text nodes inside `<a>` and `<CodeBlock>`, throwing `NotFoundError`
+    // and white-screening the app when saving a multi-line annotation.
+    const user = userEvent.setup();
+    const richMarkdown = [
+      "- First item with [Docs](https://github.com/wenzhang1/notefork) and `Cmd+[`.",
+      "- Second item with more details.",
+      "",
+      "```ts",
+      "const alpha = 1;",
+      "const beta = 2;",
+      "```",
+    ].join("\n");
+
+    const richDetail: SessionDetail = {
+      ...mainDetail,
+      turns: [
+        {
+          ...mainDetail.turns[0],
+          assistant_blocks: [
+            { kind: "text", text: richMarkdown, is_intermediate: false },
+          ],
+          assistant_markdown: richMarkdown,
+        },
+      ],
+    };
+
+    setupMockBackend({
+      annotationsBySession: { "sess-main": [] },
+      handlers: {
+        get_session_detail: () => richDetail,
+      },
+    });
+
+    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { container } = render(
+        <StrictMode>
+          <I18nProvider initialLang="en">
+            <App />
+          </I18nProvider>
+        </StrictMode>,
+      );
+
+      await screen.findByText(/First item with/);
+      const proseBlock = container.querySelector('[data-turn-prose="turn-1"]') as HTMLElement;
+      expect(proseBlock).toBeTruthy();
+
+      // 1. Select across the first list item (including <a> link & <code>) into the second list item
+      const listItems = proseBlock.querySelectorAll("li");
+      const range1 = document.createRange();
+      range1.setStart(listItems[0].firstChild!, 0);
+      range1.setEnd(listItems[1].firstChild!, listItems[1].firstChild!.textContent!.length);
+      const sel = window.getSelection()!;
+      sel.removeAllRanges();
+      sel.addRange(range1);
+      fireEvent.mouseUp(proseBlock);
+
+      const dialog1 = await screen.findByRole("dialog", { name: "Add Comment" });
+      await user.type(within(dialog1).getByRole("textbox"), "Comment across list + link");
+      await user.click(within(dialog1).getByRole("button", { name: /Save/ }));
+
+      await waitFor(() => {
+        expect(screen.getByText(/Draft Comments \(1\)/)).toBeInTheDocument();
+        expect(container.querySelectorAll("mark[data-nf-mark]").length).toBeGreaterThan(0);
+      });
+
+      // 2. While Annotation #1's <mark> wraps <a> & <li> text, add Annotation #2 across the fenced code block
+      const preEl = proseBlock.querySelector("pre") as HTMLElement;
+      const range2 = document.createRange();
+      range2.selectNodeContents(preEl);
+      sel.removeAllRanges();
+      sel.addRange(range2);
+      fireEvent.mouseUp(proseBlock);
+
+      const dialog2 = await screen.findByRole("dialog", { name: "Add Comment" });
+      await user.type(within(dialog2).getByRole("textbox"), "Comment on multiline code block");
+      await user.click(within(dialog2).getByRole("button", { name: /Save/ }));
+
+      await waitFor(() => {
+        expect(screen.getByText(/Draft Comments \(2\)/)).toBeInTheDocument();
+      });
+
+      // 3. Toggle language and sidebars while both multi-line annotations are mounted
+      await user.click(screen.getByRole("button", { name: /EN \/ 中文/ }));
+      await user.click(screen.getByTestId("toggle-left-sidebar"));
+      await user.click(screen.getByTestId("toggle-left-sidebar"));
+
+      expect(screen.getByTestId("nf-app-shell")).toBeInTheDocument();
+      expect(consoleErrorSpy).not.toHaveBeenCalled();
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
+  });
 });

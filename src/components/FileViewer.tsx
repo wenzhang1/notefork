@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
   type ErrorInfo,
+  type MutableRefObject,
   type ReactNode,
 } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
@@ -743,6 +744,229 @@ function findLineNumber(node: Node | null): number | undefined {
   return undefined;
 }
 
+const FileMarkdownPreview = memo(function FileMarkdownPreview({
+  content,
+  filePath,
+  onOpenExternalUrl,
+  onOpenLocalFile,
+}: {
+  content: string;
+  filePath: string;
+  onOpenExternalUrl?: (url: string) => void;
+  onOpenLocalFile?: (path: string, lineStart?: number, lineEnd?: number) => void;
+}) {
+  const filePathRef = useRef(filePath);
+  const onOpenExternalUrlRef = useRef(onOpenExternalUrl);
+  const onOpenLocalFileRef = useRef(onOpenLocalFile);
+  filePathRef.current = filePath;
+  onOpenExternalUrlRef.current = onOpenExternalUrl;
+  onOpenLocalFileRef.current = onOpenLocalFile;
+
+  const components = useMemo<Components>(
+    () => ({
+      pre: ({ children }) => <PreviewCodeBlock>{children}</PreviewCodeBlock>,
+      img: ({ src, alt, width, height }) => (
+        <LocalMarkdownImage
+          src={src}
+          alt={alt}
+          width={width}
+          height={height}
+          baseFilePath={filePathRef.current}
+        />
+      ),
+      a: ({ href, children, node: _node, ...rest }) => {
+        const parsed = parseMarkdownLink(href);
+        return (
+          <a
+            {...rest}
+            href={href}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              if (!parsed) {
+                return;
+              }
+              if (parsed.kind === "external") {
+                onOpenExternalUrlRef.current?.(parsed.url);
+              } else if (parsed.kind === "file") {
+                onOpenLocalFileRef.current?.(
+                  parsed.path,
+                  parsed.lineStart,
+                  parsed.lineEnd,
+                );
+              }
+            }}
+            className="cursor-pointer underline decoration-blue-500/50 underline-offset-2 hover:text-blue-600 dark:hover:text-blue-400"
+          >
+            {children}
+          </a>
+        );
+      },
+    }),
+    [],
+  );
+
+  return (
+    <ReactMarkdown
+      remarkPlugins={[remarkGfm]}
+      rehypePlugins={[
+        rehypeRaw,
+        [rehypeSanitize, MARKDOWN_SANITIZE_SCHEMA],
+        rehypeHighlight,
+      ]}
+      urlTransform={safeUrlTransform}
+      components={components}
+    >
+      {content}
+    </ReactMarkdown>
+  );
+});
+
+const FileSourceLines = memo(function FileSourceLines({
+  lines,
+  targetLineStart,
+  targetLineEnd,
+  lineRefs,
+}: {
+  lines: Array<{ __html: string }>;
+  targetLineStart?: number;
+  targetLineEnd?: number;
+  lineRefs: MutableRefObject<Record<number, HTMLDivElement | null>>;
+}) {
+  return (
+    <>
+      {lines.map((htmlObj, idx) => {
+        const lineNo = idx + 1;
+        const isHighlightedLine =
+          targetLineStart !== undefined &&
+          lineNo >= targetLineStart &&
+          lineNo <= (targetLineEnd ?? targetLineStart);
+        return (
+          <div
+            key={lineNo}
+            ref={(el) => {
+              lineRefs.current[lineNo] = el;
+            }}
+            data-line-number={lineNo}
+            className={`flex ${isHighlightedLine ? "bg-blue-500/15" : ""}`}
+          >
+            <span
+              data-nf-ignore-anchor="true"
+              className="nf-code-gutter mr-3 w-12 shrink-0 select-none px-2 text-right text-[11px]"
+            >
+              {lineNo}
+            </span>
+            <span className="hljs min-w-0 flex-1 whitespace-pre pr-4">
+              <span dangerouslySetInnerHTML={htmlObj} />
+              {"\n"}
+            </span>
+          </div>
+        );
+      })}
+    </>
+  );
+});
+
+const FileDiffLines = memo(function FileDiffLines({
+  rows,
+  emptyLabel,
+}: {
+  rows: Array<ParsedDiffRow & { htmlObj: { __html: string } }>;
+  emptyLabel: string;
+}) {
+  if (rows.length === 0) {
+    return <div className="p-4 text-center text-xs opacity-60">{emptyLabel}</div>;
+  }
+  return (
+    <>
+      {rows.map((row, idx) => {
+        if (row.kind === "hunk" || row.kind === "meta") {
+          return (
+            <div
+              key={idx}
+              data-nf-ignore-anchor="true"
+              className="flex select-none px-3 py-0.5 text-[11px] font-semibold"
+              style={{
+                background:
+                  row.kind === "hunk"
+                    ? "var(--nf-diff-hunk-bg)"
+                    : "var(--nf-code-header)",
+                color:
+                  row.kind === "hunk"
+                    ? "var(--nf-diff-hunk-fg)"
+                    : "var(--nf-code-gutter-fg)",
+              }}
+            >
+              {row.text}
+            </div>
+          );
+        }
+        const rowBg =
+          row.kind === "add"
+            ? "var(--nf-diff-add-bg)"
+            : row.kind === "del"
+              ? "var(--nf-diff-del-bg)"
+              : "transparent";
+        const gutterBg =
+          row.kind === "add"
+            ? "var(--nf-diff-add-gutter)"
+            : row.kind === "del"
+              ? "var(--nf-diff-del-gutter)"
+              : "var(--nf-code-gutter-bg)";
+        const signColor =
+          row.kind === "add"
+            ? "var(--nf-diff-add-fg)"
+            : row.kind === "del"
+              ? "var(--nf-diff-del-fg)"
+              : "var(--nf-code-gutter-fg)";
+        return (
+          <div
+            key={idx}
+            data-line-number={row.newLine ?? row.oldLine ?? undefined}
+            className="flex"
+            style={{ background: rowBg }}
+          >
+            <span
+              data-nf-ignore-anchor="true"
+              data-testid="diff-line-number-old"
+              className="w-10 shrink-0 select-none px-1.5 text-right text-[11px]"
+              style={{
+                background: gutterBg,
+                color: "var(--nf-code-gutter-fg)",
+              }}
+            >
+              {row.oldLine ?? ""}
+            </span>
+            <span
+              data-nf-ignore-anchor="true"
+              data-testid="diff-line-number-new"
+              className="w-10 shrink-0 select-none border-r px-1.5 text-right text-[11px]"
+              style={{
+                background: gutterBg,
+                color: "var(--nf-code-gutter-fg)",
+                borderColor: "var(--nf-code-border)",
+              }}
+            >
+              {row.newLine ?? ""}
+            </span>
+            <span
+              data-nf-ignore-anchor="true"
+              className="w-5 shrink-0 select-none text-center font-semibold"
+              style={{ color: signColor }}
+            >
+              {row.sign}
+            </span>
+            <span className="hljs min-w-0 flex-1 whitespace-pre pr-3">
+              <span dangerouslySetInnerHTML={row.htmlObj} />
+              {"\n"}
+            </span>
+          </div>
+        );
+      })}
+    </>
+  );
+});
+
 export const FileViewer = memo(function FileViewer({
   file,
   fallbackPath,
@@ -1030,54 +1254,16 @@ export const FileViewer = memo(function FileViewer({
     if (!file) {
       return [];
     }
-    return highlightCodeLines(file.content, file.language);
+    return highlightCodeLines(file.content, file.language).map((__html) => ({ __html }));
   }, [file]);
-
-  const markdownComponents = useMemo<Components>(() => {
-    const filePath = file?.path ?? "";
-    return {
-      pre: ({ children }) => <PreviewCodeBlock>{children}</PreviewCodeBlock>,
-      img: ({ src, alt, width, height }) => (
-        <LocalMarkdownImage
-          src={src}
-          alt={alt}
-          width={width}
-          height={height}
-          baseFilePath={filePath}
-        />
-      ),
-      a: ({ href, children, node: _node, ...rest }) => {
-        const parsed = parseMarkdownLink(href);
-        return (
-          <a
-            {...rest}
-            href={href}
-            onClick={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              if (!parsed) {
-                return;
-              }
-              if (parsed.kind === "external") {
-                onOpenExternalUrl?.(parsed.url);
-              } else if (parsed.kind === "file") {
-                onOpenLocalFile?.(parsed.path, parsed.lineStart, parsed.lineEnd);
-              }
-            }}
-            className="cursor-pointer underline decoration-blue-500/50 underline-offset-2 hover:text-blue-600 dark:hover:text-blue-400"
-          >
-            {children}
-          </a>
-        );
-      },
-    };
-  }, [file?.path, onOpenExternalUrl, onOpenLocalFile]);
 
   const diffRows = useMemo(() => {
     if (!activeDiffText) {
       return [];
     }
-    return parseDiffRows(activeDiffText, file?.content ?? null, file?.language ?? "");
+    return parseDiffRows(activeDiffText, file?.content ?? null, file?.language ?? "").map(
+      (row) => ({ ...row, htmlObj: { __html: row.html } }),
+    );
   }, [activeDiffText, file?.content, file?.language]);
 
   return (
@@ -1242,96 +1428,7 @@ export const FileViewer = memo(function FileViewer({
               onMouseUp={handleMouseUp}
               className="nf-code-surface overflow-x-auto rounded-xl border py-1 font-mono text-[12px] leading-[1.6]"
             >
-              {diffRows.length === 0 ? (
-                <div className="p-4 text-center text-xs opacity-60">
-                  {t("fileViewer.noDiff")}
-                </div>
-              ) : (
-                diffRows.map((row, idx) => {
-                  if (row.kind === "hunk" || row.kind === "meta") {
-                    return (
-                      <div
-                        key={idx}
-                        data-nf-ignore-anchor="true"
-                        className="flex select-none px-3 py-0.5 text-[11px] font-semibold"
-                        style={{
-                          background:
-                            row.kind === "hunk"
-                              ? "var(--nf-diff-hunk-bg)"
-                              : "var(--nf-code-header)",
-                          color:
-                            row.kind === "hunk"
-                              ? "var(--nf-diff-hunk-fg)"
-                              : "var(--nf-code-gutter-fg)",
-                        }}
-                      >
-                        {row.text}
-                      </div>
-                    );
-                  }
-                  const rowBg =
-                    row.kind === "add"
-                      ? "var(--nf-diff-add-bg)"
-                      : row.kind === "del"
-                        ? "var(--nf-diff-del-bg)"
-                        : "transparent";
-                  const gutterBg =
-                    row.kind === "add"
-                      ? "var(--nf-diff-add-gutter)"
-                      : row.kind === "del"
-                        ? "var(--nf-diff-del-gutter)"
-                        : "var(--nf-code-gutter-bg)";
-                  const signColor =
-                    row.kind === "add"
-                      ? "var(--nf-diff-add-fg)"
-                      : row.kind === "del"
-                        ? "var(--nf-diff-del-fg)"
-                        : "var(--nf-code-gutter-fg)";
-                  return (
-                    <div
-                      key={idx}
-                      data-line-number={row.newLine ?? row.oldLine ?? undefined}
-                      className="flex"
-                      style={{ background: rowBg }}
-                    >
-                      <span
-                        data-nf-ignore-anchor="true"
-                        data-testid="diff-line-number-old"
-                        className="w-10 shrink-0 select-none px-1.5 text-right text-[11px]"
-                        style={{
-                          background: gutterBg,
-                          color: "var(--nf-code-gutter-fg)",
-                        }}
-                      >
-                        {row.oldLine ?? ""}
-                      </span>
-                      <span
-                        data-nf-ignore-anchor="true"
-                        data-testid="diff-line-number-new"
-                        className="w-10 shrink-0 select-none border-r px-1.5 text-right text-[11px]"
-                        style={{
-                          background: gutterBg,
-                          color: "var(--nf-code-gutter-fg)",
-                          borderColor: "var(--nf-code-border)",
-                        }}
-                      >
-                        {row.newLine ?? ""}
-                      </span>
-                      <span
-                        data-nf-ignore-anchor="true"
-                        className="w-5 shrink-0 select-none text-center font-semibold"
-                        style={{ color: signColor }}
-                      >
-                        {row.sign}
-                      </span>
-                      <span className="hljs min-w-0 flex-1 whitespace-pre pr-3">
-                        <span dangerouslySetInnerHTML={{ __html: row.html }} />
-                        {"\n"}
-                      </span>
-                    </div>
-                  );
-                })
-              )}
+              <FileDiffLines rows={diffRows} emptyLabel={t("fileViewer.noDiff")} />
             </div>
           </div>
         ) : error ? (
@@ -1353,18 +1450,12 @@ export const FileViewer = memo(function FileViewer({
               resetKey={contentHash}
               fallbackMessage={t("fileViewer.previewFallback")}
             >
-              <ReactMarkdown
-                remarkPlugins={[remarkGfm]}
-                rehypePlugins={[
-                  rehypeRaw,
-                  [rehypeSanitize, MARKDOWN_SANITIZE_SCHEMA],
-                  rehypeHighlight,
-                ]}
-                urlTransform={safeUrlTransform}
-                components={markdownComponents}
-              >
-                {file.content}
-              </ReactMarkdown>
+              <FileMarkdownPreview
+                content={file.content}
+                filePath={file.path}
+                onOpenExternalUrl={onOpenExternalUrl}
+                onOpenLocalFile={onOpenLocalFile}
+              />
             </MarkdownPreviewBoundary>
           </div>
         ) : (
@@ -1375,36 +1466,12 @@ export const FileViewer = memo(function FileViewer({
             onMouseUp={handleMouseUp}
             className="nf-code-surface mx-auto max-w-6xl overflow-x-auto rounded-xl border py-1.5 font-mono text-[12px] leading-[1.6]"
           >
-            {highlightedSourceLines.map((htmlLine, idx) => {
-              const lineNo = idx + 1;
-              const isHighlightedLine =
-                targetLineStart !== undefined &&
-                lineNo >= targetLineStart &&
-                lineNo <= (targetLineEnd ?? targetLineStart);
-              return (
-                <div
-                  key={lineNo}
-                  ref={(el) => {
-                    lineRefs.current[lineNo] = el;
-                  }}
-                  data-line-number={lineNo}
-                  className={`flex ${
-                    isHighlightedLine ? "bg-blue-500/15" : ""
-                  }`}
-                >
-                  <span
-                    data-nf-ignore-anchor="true"
-                    className="nf-code-gutter mr-3 w-12 shrink-0 select-none px-2 text-right text-[11px]"
-                  >
-                    {lineNo}
-                  </span>
-                  <span className="hljs min-w-0 flex-1 whitespace-pre pr-4">
-                    <span dangerouslySetInnerHTML={{ __html: htmlLine }} />
-                    {"\n"}
-                  </span>
-                </div>
-              );
-            })}
+            <FileSourceLines
+              lines={highlightedSourceLines}
+              targetLineStart={targetLineStart}
+              targetLineEnd={targetLineEnd}
+              lineRefs={lineRefs}
+            />
           </div>
         )}
       </div>

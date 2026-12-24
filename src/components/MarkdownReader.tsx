@@ -9,7 +9,7 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeHighlight from "rehype-highlight";
 import { useI18n } from "../i18n";
@@ -281,57 +281,70 @@ const MarkdownContent = memo(function MarkdownContent({
     options?: OpenLocalFileOptions,
   ) => void;
 }) {
-  const { t } = useI18n();
+  const onOpenExternalUrlRef = useRef(onOpenExternalUrl);
+  const onOpenLocalFileRef = useRef(onOpenLocalFile);
+  onOpenExternalUrlRef.current = onOpenExternalUrl;
+  onOpenLocalFileRef.current = onOpenLocalFile;
+
+  const components = useMemo<Components>(
+    () => ({
+      pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
+      a: ({ href, children, node: _node, ...rest }) => {
+        const parsed = parseMarkdownLink(href);
+        const isExternal = parsed?.kind === "external";
+        const isFile = parsed?.kind === "file";
+        const title = isExternal
+          ? parsed.url
+          : isFile
+            ? parsed.path
+            : rest.title;
+        return (
+          <a
+            {...rest}
+            href={href}
+            title={title}
+            data-link-kind={parsed?.kind ?? "unknown"}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              if (!parsed) {
+                return;
+              }
+              if (parsed.kind === "external") {
+                onOpenExternalUrlRef.current?.(parsed.url);
+              } else if (parsed.kind === "file") {
+                onOpenLocalFileRef.current?.(
+                  parsed.path,
+                  parsed.lineStart,
+                  parsed.lineEnd,
+                );
+              }
+            }}
+            className="cursor-pointer underline decoration-blue-500/50 underline-offset-2 hover:text-blue-600 hover:decoration-blue-500 dark:hover:text-blue-400"
+          >
+            {children}
+            {isExternal && (
+              <span
+                aria-hidden="true"
+                data-nf-ignore-anchor="true"
+                className="ml-0.5 inline-block text-[10px] opacity-65"
+              >
+                ↗
+              </span>
+            )}
+          </a>
+        );
+      },
+    }),
+    [],
+  );
+
   return (
     <ReactMarkdown
       remarkPlugins={[remarkGfm]}
       rehypePlugins={[rehypeHighlight]}
       urlTransform={safeMarkdownUrlTransform}
-      components={{
-        pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
-        a: ({ href, children, node: _node, ...rest }) => {
-          const parsed = parseMarkdownLink(href);
-          const isExternal = parsed?.kind === "external";
-          const isFile = parsed?.kind === "file";
-          const title = isExternal
-            ? `${t("reader.openExternalLink")}: ${parsed.url}`
-            : isFile
-              ? `${t("reader.openFileInReader")}: ${parsed.path}`
-              : rest.title;
-          return (
-            <a
-              {...rest}
-              href={href}
-              title={title}
-              data-link-kind={parsed?.kind ?? "unknown"}
-              onClick={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                if (!parsed) {
-                  return;
-                }
-                if (parsed.kind === "external") {
-                  onOpenExternalUrl?.(parsed.url);
-                } else if (parsed.kind === "file") {
-                  onOpenLocalFile?.(parsed.path, parsed.lineStart, parsed.lineEnd);
-                }
-              }}
-              className="cursor-pointer underline decoration-blue-500/50 underline-offset-2 hover:text-blue-600 hover:decoration-blue-500 dark:hover:text-blue-400"
-            >
-              {children}
-              {isExternal && (
-                <span
-                  aria-hidden="true"
-                  data-nf-ignore-anchor="true"
-                  className="ml-0.5 inline-block text-[10px] opacity-65"
-                >
-                  ↗
-                </span>
-              )}
-            </a>
-          );
-        },
-      }}
+      components={components}
     >
       {text}
     </ReactMarkdown>

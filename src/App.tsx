@@ -1,9 +1,11 @@
 import {
+  Component,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
+  type ErrorInfo,
   type ReactNode,
 } from "react";
 import { useI18n, normalizeLang } from "./i18n";
@@ -139,7 +141,55 @@ function pickInitialSession(
   return sessions[0];
 }
 
-export function App({
+class AppErrorBoundary extends Component<
+  { children: ReactNode },
+  { hasError: boolean; message: string }
+> {
+  state = { hasError: false, message: "" };
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, message: error.message || String(error) };
+  }
+
+  componentDidCatch(_error: Error, _info: ErrorInfo) {
+    // Prevent unhandled React tree crash from leaving a blank white window.
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="nf-shell flex h-full w-full flex-col items-center justify-center gap-3 rounded-xl border nf-border p-8 text-center">
+          <div className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">
+            Something went wrong while rendering NoteFork
+          </div>
+          {this.state.message && (
+            <pre className="max-w-lg overflow-auto rounded-lg border nf-border bg-black/[0.04] px-3 py-2 text-left font-mono text-[11px] text-red-700 dark:bg-white/[0.06] dark:text-red-300">
+              {this.state.message}
+            </pre>
+          )}
+          <button
+            type="button"
+            onClick={() => this.setState({ hasError: false, message: "" })}
+            className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
+          >
+            Recover View
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+export function App(props: AppProps) {
+  return (
+    <AppErrorBoundary>
+      <AppWorkbench {...props} />
+    </AppErrorBoundary>
+  );
+}
+
+function AppWorkbench({
   onOpenBranchModal,
   onOpenWorktrees,
   onOpenSettings,
@@ -1514,10 +1564,10 @@ export function App({
       try {
         await tauriApi.openExternalUrl(url);
       } catch (err) {
-        showToast(t("toast.error", { error: String(err) }), "error");
+        showToast(tRef.current("toast.error", { error: String(err) }), "error");
       }
     },
-    [showToast, t],
+    [showToast],
   );
 
   const handleOpenLocalFile = useCallback(
@@ -2577,6 +2627,25 @@ export function App({
     void handleOpenAccessibilitySettings();
   }, [handleOpenAccessibilitySettings]);
 
+  const handleOpenExternalUrlStable = useCallback(
+    (url: string) => {
+      void handleOpenExternalUrl(url);
+    },
+    [handleOpenExternalUrl],
+  );
+
+  const handleOpenLocalFileStable = useCallback(
+    (
+      path: string,
+      lineStart?: number,
+      lineEnd?: number,
+      options?: OpenLocalFileOptions,
+    ) => {
+      void handleOpenLocalFile(path, lineStart, lineEnd, false, options);
+    },
+    [handleOpenLocalFile],
+  );
+
   const handleDismissAccessibilityStable = useCallback(() => {
     setAccessibilityMissing(false);
   }, []);
@@ -2777,10 +2846,8 @@ export function App({
               onLoadNewerTurns={handleLoadNewerTurns}
               onJumpToLatest={handleJumpToLatest}
               onLoadTurnSteps={handleLoadTurnSteps}
-              onOpenExternalUrl={(url) => void handleOpenExternalUrl(url)}
-              onOpenLocalFile={(path, lineStart, lineEnd, options) =>
-                void handleOpenLocalFile(path, lineStart, lineEnd, false, options)
-              }
+              onOpenExternalUrl={handleOpenExternalUrlStable}
+              onOpenLocalFile={handleOpenLocalFileStable}
               onPopoverOpenChange={setCommentPopoverOpen}
               scrollContainerRef={scrollContainerRef}
             />
@@ -2813,10 +2880,8 @@ export function App({
               onCreateBookmark={handleCreateBookmark}
               onSelectAnnotation={handleSelectAnnotation}
               onSelectBookmark={handleSelectBookmark}
-              onOpenExternalUrl={(url) => void handleOpenExternalUrl(url)}
-              onOpenLocalFile={(path, lineStart, lineEnd) =>
-                void handleOpenLocalFile(path, lineStart, lineEnd)
-              }
+              onOpenExternalUrl={handleOpenExternalUrlStable}
+              onOpenLocalFile={handleOpenLocalFileStable}
               onReload={() =>
                 void handleOpenLocalFile(
                   activeFileTab.path,
