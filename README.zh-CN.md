@@ -79,7 +79,7 @@
 
 - **零替代、零 API 密钥**：完全复用 Claude Code、Codex、Antigravity 与 Cursor 原生客户端和 Prompt Caching。
 - **百兆级大日志依然流畅**：Rust SIMD 预过滤流式解析、LRU 详情缓存、增量尾部追加、按窗口分页加载与步骤/图片懒加载，实测 270MB+ Codex 日志热切换毫秒级响应。
-- **上下文感知唤起与会话锁定**：在 Ghostty、iTerm2、Terminal.app、Warp、WezTerm、Kitty、Alacritty、VS Code、Antigravity、Cursor 或 Claude/Codex Desktop 中按下 `Option+Space`，自动定位到当前会话；也可以一键锁定指定会话或分支，跨工具切窗不跑偏。每次唤起都会从磁盘重新加载当前会话的最新内容（锁定会话同样刷新），阅读区还提供手动 **刷新** 按钮。
+- **上下文感知唤起与会话锁定**：在 Ghostty、iTerm2、Terminal.app、Warp、WezTerm、Kitty、Alacritty、VS Code、Antigravity、Cursor 或 Claude/Codex Desktop 中按下 `Option+Space`，自动定位到当前会话；也可以一键锁定指定会话或分支，跨工具切窗不跑偏。每次唤起都会从磁盘重新加载当前会话的最新内容（锁定会话同样刷新），阅读区还提供手动 **刷新** 按钮。终端检测还能跟随 TUI 内的 `/resume` 会话切换；当 Codex 与 Claude 同时运行在同一终端窗口时，会选中最近活跃的那个会话。
 - **精细批注、文件/Diff 审阅与书签导航**：右侧栏支持「当前轮 / 全部轮次 / 书签」三标签切换，待发送批注支持勾选发送与已发送历史转回；每轮自动汇总「修改的文件」卡片，支持在会话内直接打开 Markdown 与代码文件（预览 / 源码 / 本轮 Diff / Git Diff）并划词添加批注或书签。
 - **清爽可定制的悬浮体验**：支持日间 / 夜间 / 跟随系统 / 按时间段自动切换主题、9 套分模式代码高亮主题、整体浮层透明度调节（`55%–100%`）、左右侧边栏折叠（`⌘[` / `⌘]`）、浮层与批注框自由拖动、`⌘F` 页内搜索、外链外部浏览器打开以及 Antigravity/Cursor 失焦自动重新聚焦输入框。
 - **中英双语界面**：默认英文，支持一键切换简体中文。
@@ -183,7 +183,7 @@ curl -fsSL https://raw.githubusercontent.com/wenzhang1/notefork/main/scripts/ins
 - 拖动顶部栏空白区域即可自由移动浮层（会自动记住位置，可在设置中开关），支持调节整体浮层透明度（`55%–100%`）、切换「日间 / 夜间 / 跟随系统 / 按时间段」主题、折叠左右侧边栏（`⌘[` / `⌘]`）以及配置「点击浮层外部自动关闭」。
 - 随时按 **`⌘F` / `Ctrl+F`** 在会话内容（自动展开命中的折叠轮次）或已打开的 Markdown / 源码 / Diff 文件标签页中进行页内搜索。
 - 点击外部 `http(s)` 链接会直接在系统默认浏览器中打开；点击对话中的本地 Markdown/代码路径或每轮「修改的文件」卡片，即可在会话内以预览、源码或本轮/Git Diff 模式审阅并划词批注。
-- 在支持的终端（**Ghostty**、**iTerm2**、**Terminal.app**、**Warp**、**WezTerm**、**Kitty**、**Alacritty**、**VS Code**）或桌面客户端（**Antigravity**、**Cursor**、**Claude Desktop**、**Codex Desktop**）中唤出时，NoteFork 会自动识别并切换到当前会话。
+- 在支持的终端（**Ghostty**、**iTerm2**、**Terminal.app**、**Warp**、**WezTerm**、**Kitty**、**Alacritty**、**VS Code**）或桌面客户端（**Antigravity**、**Cursor**、**Claude Desktop**、**Codex Desktop**）中唤出时，NoteFork 会自动识别并切换到当前会话。终端检测会跟随 TUI 内的 `/resume` 会话切换；当同一终端里同时运行 Codex 与 Claude 时，会选择最近活跃的会话。
 - 每次唤起都会从磁盘重新加载当前会话的内容并跳转到最新轮次——即使你仍在同一个会话里继续工作，或该会话已被锁定。
 - 点击顶部栏、会话列表或分支树上的 **锁定** 按钮，即可固定停留在当前会话/分支，切换其他工具再呼出也不会跳转。锁定只阻止切换会话，锁定会话的最新内容仍会自动刷新。
 - 顶部会话下拉框支持按工具筛选（`全部 / Claude / Codex / AGY / Cursor`）以及按标题、工作区路径或分支名搜索；点击 **`ID`** 按钮可一键复制会话 ID。
@@ -244,6 +244,7 @@ cd src-tauri && cargo test
 - [x] V0.3：会话内 Markdown 与代码/Diff 预览器、每轮「修改的文件」卡片、语法高亮、行号与文件内联批注
 - [x] V0.3：日间/夜间/跟随系统/按时间段外观主题、9 套分模式代码主题、浮层透明度调节、左右栏折叠（`⌘[` / `⌘]`）、批注框拖动、`⌘F` 页内搜索与 GUI 输入框失焦自动聚焦
 - [x] V0.3.1：实时刷新可靠性修复 —— 呼出时始终重新加载当前/锁定会话详情并跳转到最新轮次，新增阅读区 **刷新** 按钮强制从磁盘重新读取，修复 Claude Code 在 `last-prompt` 快照之后追加记录被截断的问题
+- [x] V0.3.2：终端会话精准识别 —— 跟随 Claude Code / Codex 在 TUI 内 `/resume` 切换后的当前会话，并在同一终端窗口同时运行 Codex 与 Claude 时选中最近活跃的会话
 - [ ] Apple Developer ID 签名与公证的 macOS `.dmg` 发布
 - [ ] Homebrew Cask 分发（`brew install --cask notefork`）
 - [ ] 更多 AI 编程工具适配（如 OpenCode）

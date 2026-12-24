@@ -1,6 +1,6 @@
 [package]
 name = "notefork"
-version = "0.3.1"
+version = "0.3.2"
 description = "NoteFork — macOS companion overlay for inline commenting and non-destructive branching"
 edition = "2021"
 
