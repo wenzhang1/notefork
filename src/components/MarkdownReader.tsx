@@ -27,7 +27,6 @@ import {
   sortDraftAnnotations,
   stableTextHash,
   summarizeTurnPrompt,
-  toSubscriptNumber,
 } from "../lib/formatters";
 import { tauriApi } from "../lib/tauriApi";
 import { CommentPopover } from "./CommentPopover";
@@ -56,6 +55,7 @@ export interface MarkdownReaderProps {
   activeAnnotationId: string | null;
   activeBookmarkId?: string | null;
   autoExpandOnScroll?: boolean;
+  closePopoverOnOutsideClick?: boolean;
   scrollRequestNonce?: number;
   isLoading?: boolean;
   onCreateAnnotation: (anchor: TextAnchor, body: string) => void;
@@ -453,7 +453,7 @@ function collectTextSegments(container: HTMLElement): TextSegment[] {
   return segments;
 }
 
-type HighlightVariant = "draft" | "sent" | "bookmark";
+type HighlightVariant = "draft" | "sent" | "bookmark" | "pending";
 
 const READER_STRUCTURAL_CONTAINERS = new Set([
   "UL",
@@ -524,16 +524,20 @@ function applyHighlightRange(
       mark.setAttribute("data-nf-status", variant);
     }
     const baseClass =
-      variant === "sent"
-        ? "nf-highlight nf-highlight-sent"
-        : variant === "bookmark"
-          ? "nf-highlight nf-highlight-bookmark"
-          : "nf-highlight";
+      variant === "pending"
+        ? "nf-highlight nf-highlight-pending"
+        : variant === "sent"
+          ? "nf-highlight nf-highlight-sent"
+          : variant === "bookmark"
+            ? "nf-highlight nf-highlight-bookmark"
+            : "nf-highlight";
     mark.className = isActive ? `${baseClass} nf-highlight-active` : baseClass;
-    mark.addEventListener("click", (e) => {
-      e.stopPropagation();
-      onSelect(itemId);
-    });
+    if (variant !== "pending") {
+      mark.addEventListener("click", (e) => {
+        e.stopPropagation();
+        onSelect(itemId);
+      });
+    }
 
     targetNode.parentNode?.insertBefore(mark, targetNode);
     mark.appendChild(targetNode);
@@ -544,7 +548,7 @@ function applyHighlightRange(
     firstMark = mark;
   }
 
-  if (lastMark) {
+  if (lastMark && variant !== "pending") {
     const badge = container.ownerDocument.createElement("sup");
     badge.setAttribute("data-nf-badge", itemId);
     badge.className =
@@ -558,7 +562,7 @@ function applyHighlightRange(
         ? "✓"
         : variant === "bookmark"
           ? "★"
-          : toSubscriptNumber(displayNumber ?? 1);
+          : String(displayNumber ?? 1);
     badge.addEventListener("click", (e) => {
       e.stopPropagation();
       onSelect(itemId);
@@ -575,6 +579,7 @@ interface HighlightableProseBlockProps {
   isIntermediate: boolean;
   annotations: Annotation[];
   bookmarks: Bookmark[];
+  pendingAnchor: TextAnchor | null;
   annotationNumberById: Record<string, number>;
   activeAnnotationId: string | null;
   activeBookmarkId: string | null;
@@ -597,6 +602,7 @@ const HighlightableProseBlock = memo(function HighlightableProseBlock({
   isIntermediate,
   annotations,
   bookmarks,
+  pendingAnchor,
   annotationNumberById,
   activeAnnotationId,
   activeBookmarkId,
@@ -627,6 +633,18 @@ const HighlightableProseBlock = memo(function HighlightableProseBlock({
     };
 
     const candidates: HighlightCandidate[] = [];
+    if (pendingAnchor) {
+      const match = resolveAnchorRange(turnText, pendingAnchor);
+      if (match && match.start >= blockBase && match.end <= blockEnd) {
+        candidates.push({
+          id: "__pending__",
+          variant: "pending",
+          priority: -1,
+          start: match.start - blockBase,
+          end: match.end - blockBase,
+        });
+      }
+    }
     for (const ann of annotations) {
       const match = resolveAnchorRange(turnText, ann);
       if (!match || match.start < blockBase || match.end > blockEnd) {
@@ -716,6 +734,7 @@ const HighlightableProseBlock = memo(function HighlightableProseBlock({
     turnId,
     annotations,
     bookmarks,
+    pendingAnchor,
     annotationNumberById,
     activeAnnotationId,
     activeBookmarkId,
@@ -1149,6 +1168,7 @@ interface TurnArticleProps {
   onToggleExpand: (turnId: string) => void;
   turnAnnotations: Annotation[];
   turnBookmarks: Bookmark[];
+  pendingAnchor: TextAnchor | null;
   annotationNumberById: Record<string, number>;
   activeAnnotationId: string | null;
   activeBookmarkId: string | null;
@@ -1175,6 +1195,7 @@ const TurnArticle = memo(function TurnArticle({
   onToggleExpand,
   turnAnnotations,
   turnBookmarks,
+  pendingAnchor,
   annotationNumberById,
   activeAnnotationId,
   activeBookmarkId,
@@ -1369,6 +1390,7 @@ const TurnArticle = memo(function TurnArticle({
                 isIntermediate={group.isIntermediate}
                 annotations={turnAnnotations}
                 bookmarks={turnBookmarks}
+                pendingAnchor={pendingAnchor}
                 annotationNumberById={annotationNumberById}
                 activeAnnotationId={activeAnnotationId}
                 activeBookmarkId={activeBookmarkId}
@@ -1414,6 +1436,7 @@ export const MarkdownReader = memo(function MarkdownReader({
   activeAnnotationId,
   activeBookmarkId = null,
   autoExpandOnScroll = false,
+  closePopoverOnOutsideClick = false,
   scrollRequestNonce = 0,
   isLoading = false,
   onCreateAnnotation,
@@ -1803,6 +1826,11 @@ export const MarkdownReader = memo(function MarkdownReader({
                   onToggleExpand={handleToggleTurnExpand}
                   turnAnnotations={turnAnnotations}
                   turnBookmarks={turnBookmarks}
+                  pendingAnchor={
+                    pendingSelection?.anchor.turn_id === turn.id
+                      ? pendingSelection.anchor
+                      : null
+                  }
                   annotationNumberById={annotationNumberById}
                   activeAnnotationId={activeAnnotationId}
                   activeBookmarkId={activeBookmarkId}
@@ -1864,6 +1892,7 @@ export const MarkdownReader = memo(function MarkdownReader({
           mode="add"
           quote={pendingSelection.anchor.quote}
           position={pendingSelection.position}
+          closeOnOutsideClick={closePopoverOnOutsideClick}
           onSave={handleSaveComment}
           onSaveBookmark={onCreateBookmark ? handleSaveBookmark : undefined}
           onCancel={handleCancelComment}

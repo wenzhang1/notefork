@@ -26,6 +26,8 @@
   --nf-code-gutter-fg: #6e7781;
   --nf-code-border: rgba(31, 35, 40, 0.12);
   --nf-code-fg: #1f2328;
+  --nf-inline-code-bg: rgba(15, 23, 42, 0.06);
+  --nf-inline-code-fg: #1f2328;
   --nf-diff-add-bg: rgba(46, 160, 67, 0.15);
   --nf-diff-add-gutter: rgba(46, 160, 67, 0.24);
   --nf-diff-add-fg: #116329;
@@ -62,6 +64,8 @@
     --nf-code-gutter-fg: #6e7681;
     --nf-code-border: rgba(240, 246, 252, 0.12);
     --nf-code-fg: #e6edf3;
+    --nf-inline-code-bg: rgba(255, 255, 255, 0.09);
+    --nf-inline-code-fg: #e6edf3;
     --nf-diff-add-bg: rgba(46, 160, 67, 0.2);
     --nf-diff-add-gutter: rgba(46, 160, 67, 0.32);
     --nf-diff-add-fg: #7ee787;
@@ -230,7 +234,8 @@ body,
   font-size: 0.86em;
   padding: 0.14em 0.36em;
   border-radius: 5px;
-  background: var(--nf-code-bg);
+  color: var(--nf-inline-code-fg);
+  background: var(--nf-inline-code-bg);
   border: 1px solid var(--nf-border);
 }
 
@@ -296,6 +301,12 @@ mark.nf-highlight-bookmark.nf-highlight-active {
   box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.42);
 }
 
+mark.nf-highlight-pending {
+  background-color: rgba(59, 130, 246, 0.22);
+  border-bottom: 1.5px solid rgba(59, 130, 246, 0.55);
+  cursor: text;
+}
+
 sup.nf-highlight-badge {
   display: inline-flex;
   align-items: center;
@@ -303,11 +314,12 @@ sup.nf-highlight-badge {
   margin-left: 2px;
   margin-right: 1px;
   padding: 0 4px;
-  min-width: 15px;
-  height: 15px;
-  font-size: 10.5px;
-  font-weight: 600;
+  min-width: 16px;
+  height: 16px;
+  font-size: 10px;
+  font-weight: 700;
   line-height: 1;
+  font-variant-numeric: tabular-nums;
   border-radius: 999px;
   background: var(--nf-badge-bg);
   color: var(--nf-badge-fg);

@@ -29,7 +29,6 @@ import {
   makeFileTurnId,
   parseMarkdownLink,
   stableTextHash,
-  toSubscriptNumber,
 } from "../lib/formatters";
 import {
   CODE_THEMES,
@@ -53,6 +52,7 @@ export interface FileViewerProps {
   preferredMode?: "preview" | "source" | "diff";
   codeTheme?: CodeThemeId;
   onCodeThemeChange?: (theme: CodeThemeId) => void;
+  closePopoverOnOutsideClick?: boolean;
   scrollRequestNonce: number;
   annotations: Annotation[];
   bookmarks: Bookmark[];
@@ -77,7 +77,7 @@ interface PendingSelection {
   position: { top: number; left: number };
 }
 
-type HighlightVariant = "draft" | "sent" | "bookmark";
+type HighlightVariant = "draft" | "sent" | "bookmark" | "pending";
 
 interface TextSegment {
   node: Text;
@@ -212,16 +212,20 @@ function applyFileHighlightRange(
       mark.setAttribute("data-nf-status", variant);
     }
     const baseClass =
-      variant === "sent"
-        ? "nf-highlight nf-highlight-sent"
-        : variant === "bookmark"
-          ? "nf-highlight nf-highlight-bookmark"
-          : "nf-highlight";
+      variant === "pending"
+        ? "nf-highlight nf-highlight-pending"
+        : variant === "sent"
+          ? "nf-highlight nf-highlight-sent"
+          : variant === "bookmark"
+            ? "nf-highlight nf-highlight-bookmark"
+            : "nf-highlight";
     mark.className = isActive ? `${baseClass} nf-highlight-active` : baseClass;
-    mark.addEventListener("click", (e) => {
-      e.stopPropagation();
-      onSelect(itemId);
-    });
+    if (variant !== "pending") {
+      mark.addEventListener("click", (e) => {
+        e.stopPropagation();
+        onSelect(itemId);
+      });
+    }
 
     targetNode.parentNode?.insertBefore(mark, targetNode);
     mark.appendChild(targetNode);
@@ -232,7 +236,7 @@ function applyFileHighlightRange(
     firstMark = mark;
   }
 
-  if (lastMark) {
+  if (lastMark && variant !== "pending") {
     const badge = container.ownerDocument.createElement("sup");
     badge.setAttribute("data-nf-badge", itemId);
     badge.className =
@@ -246,7 +250,7 @@ function applyFileHighlightRange(
         ? "✓"
         : variant === "bookmark"
           ? "★"
-          : toSubscriptNumber(displayNumber ?? 1);
+          : String(displayNumber ?? 1);
     badge.addEventListener("click", (e) => {
       e.stopPropagation();
       onSelect(itemId);
@@ -980,6 +984,7 @@ export const FileViewer = memo(function FileViewer({
   preferredMode,
   codeTheme = "github",
   onCodeThemeChange,
+  closePopoverOnOutsideClick = false,
   scrollRequestNonce,
   annotations,
   bookmarks,
@@ -1093,6 +1098,18 @@ export const FileViewer = memo(function FileViewer({
     };
 
     const candidates: Candidate[] = [];
+    if (pendingSelection?.anchor) {
+      const match = resolveAnchorRange(containerText, pendingSelection.anchor);
+      if (match) {
+        candidates.push({
+          id: "__pending__",
+          variant: "pending",
+          priority: -1,
+          start: match.start,
+          end: match.end,
+        });
+      }
+    }
     for (const ann of annotations) {
       const match = resolveAnchorRange(containerText, ann);
       if (!match) {
@@ -1179,6 +1196,7 @@ export const FileViewer = memo(function FileViewer({
     viewMode,
     annotations,
     bookmarks,
+    pendingSelection,
     annotationNumberById,
     activeAnnotationId,
     activeBookmarkId,
@@ -1375,14 +1393,18 @@ export const FileViewer = memo(function FileViewer({
       </div>
 
       {/* Scrollable file body */}
-      <div className="nf-scroll min-h-0 flex-1 overflow-y-auto px-7 py-5">
+      <div
+        className={`nf-scroll min-h-0 flex-1 overflow-y-auto ${
+          viewMode === "preview" && file?.is_markdown ? "px-7 py-5" : "p-2"
+        }`}
+      >
         {isLoading ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-sm text-neutral-500">
             <div className="h-4 w-4 animate-spin rounded-full border-2 border-neutral-400 border-t-transparent" />
             <span>{t("fileViewer.loading")}</span>
           </div>
         ) : viewMode === "diff" && hasAnyDiff ? (
-          <div className="mx-auto max-w-6xl pb-16">
+          <div className="w-full pb-12">
             <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-neutral-500 dark:text-neutral-400">
               <span
                 data-testid="file-diff-source-label"
@@ -1464,7 +1486,7 @@ export const FileViewer = memo(function FileViewer({
             ref={anchorContainerRef}
             data-testid="file-source-code"
             onMouseUp={handleMouseUp}
-            className="nf-code-surface mx-auto max-w-6xl overflow-x-auto rounded-xl border py-1.5 font-mono text-[12px] leading-[1.6]"
+            className="nf-code-surface w-full overflow-x-auto rounded-lg border py-1.5 font-mono text-[12px] leading-[1.6]"
           >
             <FileSourceLines
               lines={highlightedSourceLines}
@@ -1481,6 +1503,7 @@ export const FileViewer = memo(function FileViewer({
           mode="add"
           quote={pendingSelection.anchor.quote}
           position={pendingSelection.position}
+          closeOnOutsideClick={closePopoverOnOutsideClick}
           onSave={handleSaveComment}
           onSaveBookmark={onCreateBookmark ? handleSaveBookmark : undefined}
           onCancel={() => setPendingSelection(null)}

@@ -22,6 +22,8 @@ export interface SettingsModalProps {
   preferences: UserPreferences;
   codeTheme?: CodeThemeId;
   onCodeThemeChange?: (theme: CodeThemeId) => void;
+  closePopoverOnOutsideClick?: boolean;
+  onClosePopoverOnOutsideClickChange?: (next: boolean) => void;
   appVersion?: string;
   updateStatus?: AppUpdateStatus;
   updateInfo?: UpdateCheckResult | null;
@@ -34,6 +36,8 @@ export function SettingsModal({
   preferences,
   codeTheme = "github",
   onCodeThemeChange,
+  closePopoverOnOutsideClick = false,
+  onClosePopoverOnOutsideClickChange,
   appVersion = "0.2.0",
   updateStatus = "idle",
   updateInfo = null,
@@ -314,6 +318,23 @@ export function SettingsModal({
                   {t("settings.hideOnBlur")}
                 </span>
               </label>
+
+              {onClosePopoverOnOutsideClickChange && (
+                <label className="flex cursor-pointer items-center gap-2 select-none">
+                  <input
+                    type="checkbox"
+                    data-testid="settings-close-popover-outside"
+                    checked={closePopoverOnOutsideClick}
+                    onChange={(e) =>
+                      onClosePopoverOnOutsideClickChange(e.target.checked)
+                    }
+                    className="rounded border-neutral-300 text-blue-600"
+                  />
+                  <span className="font-medium text-neutral-800 dark:text-neutral-100">
+                    {t("settings.closePopoverOnOutsideClick")}
+                  </span>
+                </label>
+              )}
 
               <label className="flex cursor-pointer items-center gap-2 select-none">
                 <input

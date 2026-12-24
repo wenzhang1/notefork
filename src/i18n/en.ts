@@ -279,6 +279,7 @@ export const en = {
   "settings.hideDockIcon": "Hide Dock icon (menu bar only)",
   "settings.autoExpandOnScroll": "Auto-expand collapsed turns when scrolling",
   "settings.hideOnBlur": "Auto-hide overlay when clicking outside",
+  "settings.closePopoverOnOutsideClick": "Close comment popover when clicking outside",
   "settings.windowDraggable": "Allow dragging the overlay window",
   "settings.updatesSection": "App Updates",
   "settings.currentVersion": "Current version: v{version}",

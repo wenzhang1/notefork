@@ -524,8 +524,11 @@ describe("Workbench UI", () => {
       expect(screen.getByText("Migration Plan", { selector: "h2" })).toBeInTheDocument();
     });
 
-    const badge = await screen.findByText("₁");
-    expect(badge).toBeInTheDocument();
+    await waitFor(() => {
+      const badge = document.querySelector("sup.nf-highlight-badge");
+      expect(badge).not.toBeNull();
+      expect(badge?.textContent).toBe("1");
+    });
 
     const draftSection = screen.getByText(/Draft Comments \(1\)/).closest("aside");
     expect(draftSection).not.toBeNull();
@@ -534,7 +537,7 @@ describe("Workbench UI", () => {
     });
     await user.click(locateBtn);
 
-    const updatedBadge = screen.getByText("₁");
+    const updatedBadge = document.querySelector("sup.nf-highlight-badge") as HTMLElement;
     const mark =
       updatedBadge.previousElementSibling ??
       document.querySelector("mark.nf-highlight");
@@ -543,7 +546,7 @@ describe("Workbench UI", () => {
     // Clicking the superscript badge keeps the highlight active & linked back
     await user.click(updatedBadge);
     expect(
-      screen.getByText("₁").previousElementSibling,
+      document.querySelector("sup.nf-highlight-badge")?.previousElementSibling,
     ).toHaveClass("nf-highlight-active");
   });
 
@@ -2719,5 +2722,60 @@ describe("Workbench UI", () => {
     } finally {
       consoleErrorSpy.mockRestore();
     }
+  });
+
+  it("keeps_pending_selection_highlighted_and_respects_outside_click_close_setting", async () => {
+    const user = userEvent.setup();
+    setupMockBackend({ annotationsBySession: { "sess-main": [] } });
+
+    const { container } = renderWorkbench();
+    const headingEl = await screen.findByText("Migration Plan", { selector: "h2" });
+    const proseBlock = headingEl.closest('[data-turn-prose="turn-1"]') as HTMLElement;
+    expect(proseBlock).not.toBeNull();
+
+    const selectHeading = () => {
+      const heading = within(proseBlock).getByText("Migration Plan", { selector: "h2" });
+      const range = document.createRange();
+      range.selectNodeContents(heading);
+      const sel = window.getSelection()!;
+      sel.removeAllRanges();
+      sel.addRange(range);
+      fireEvent.mouseUp(proseBlock);
+    };
+
+    // 1. Selecting text opens CommentPopover and renders a pending highlight mark
+    selectHeading();
+    await screen.findByRole("dialog", { name: "Add Comment" });
+    await waitFor(() => {
+      const pendingMark = container.querySelector('mark[data-nf-status="pending"]');
+      expect(pendingMark).not.toBeNull();
+      expect(pendingMark?.textContent).toContain("Migration Plan");
+    });
+
+    // 2. By default (closePopoverOnOutsideClick = false), clicking outside keeps popover open
+    fireEvent.mouseDown(screen.getByTestId("topbar-header"));
+    expect(screen.getByRole("dialog", { name: "Add Comment" })).toBeInTheDocument();
+
+    // Close popover with Cancel -> pending highlight disappears cleanly
+    await user.click(screen.getByRole("button", { name: /Cancel/ }));
+    expect(screen.queryByRole("dialog", { name: "Add Comment" })).not.toBeInTheDocument();
+    expect(container.querySelector('mark[data-nf-status="pending"]')).toBeNull();
+
+    // 3. Enable "Close comment popover when clicking outside" in Settings
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    const checkbox = await screen.findByTestId("settings-close-popover-outside");
+    expect(checkbox).not.toBeChecked();
+    await user.click(checkbox);
+    expect(checkbox).toBeChecked();
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+
+    // 4. Now clicking outside closes the CommentPopover automatically
+    selectHeading();
+    await screen.findByRole("dialog", { name: "Add Comment" });
+    fireEvent.mouseDown(screen.getByTestId("topbar-header"));
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: "Add Comment" })).not.toBeInTheDocument();
+      expect(container.querySelector('mark[data-nf-status="pending"]')).toBeNull();
+    });
   });
 });

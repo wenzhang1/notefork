@@ -309,6 +309,30 @@ function AppWorkbench({
     saveCodeTheme(next);
   }, []);
 
+  // Optional auto-close comment popover on outside click (default false)
+  const [closePopoverOnOutsideClick, setClosePopoverOnOutsideClick] = useState<boolean>(
+    () => {
+      try {
+        return (
+          window.localStorage.getItem("notefork:closePopoverOnOutsideClick") === "1"
+        );
+      } catch {
+        return false;
+      }
+    },
+  );
+  const handleClosePopoverOnOutsideClickChange = useCallback((next: boolean) => {
+    setClosePopoverOnOutsideClick(next);
+    try {
+      window.localStorage.setItem(
+        "notefork:closePopoverOnOutsideClick",
+        next ? "1" : "0",
+      );
+    } catch {
+      // Ignore storage errors.
+    }
+  }, []);
+
   // In-session file viewer tabs
   const [openFiles, setOpenFiles] = useState<OpenedFileTab[]>([]);
   const [activeCenterTab, setActiveCenterTab] = useState<string>("conversation");
@@ -2834,6 +2858,7 @@ function AppWorkbench({
               activeAnnotationId={activeAnnotationId}
               activeBookmarkId={activeBookmarkId}
               autoExpandOnScroll={Boolean(preferences.auto_expand_on_scroll)}
+              closePopoverOnOutsideClick={closePopoverOnOutsideClick}
               scrollRequestNonce={scrollRequestNonce}
               isLoading={isLoadingDetail}
               onCreateAnnotation={handleCreateAnnotationStable}
@@ -2870,6 +2895,7 @@ function AppWorkbench({
               preferredMode={activeFileTab.preferredMode}
               codeTheme={codeTheme}
               onCodeThemeChange={handleCodeThemeChange}
+              closePopoverOnOutsideClick={closePopoverOnOutsideClick}
               scrollRequestNonce={scrollRequestNonce}
               annotations={activeFileAnnotations}
               bookmarks={activeFileBookmarks}
@@ -3012,6 +3038,8 @@ function AppWorkbench({
             preferences={preferences}
             codeTheme={codeTheme}
             onCodeThemeChange={handleCodeThemeChange}
+            closePopoverOnOutsideClick={closePopoverOnOutsideClick}
+            onClosePopoverOnOutsideClickChange={handleClosePopoverOnOutsideClickChange}
             appVersion={appVersion}
             updateStatus={updateStatus}
             updateInfo={updateInfo}

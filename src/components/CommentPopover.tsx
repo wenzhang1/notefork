@@ -6,6 +6,7 @@ export interface CommentPopoverProps {
   quote: string;
   initialBody?: string;
   position: { top: number; left: number } | null;
+  closeOnOutsideClick?: boolean;
   onSave: (body: string) => void;
   onSaveBookmark?: (note: string) => void;
   onCancel: () => void;
@@ -16,12 +17,14 @@ export function CommentPopover({
   quote,
   initialBody = "",
   position,
+  closeOnOutsideClick = false,
   onSave,
   onSaveBookmark,
   onCancel,
 }: CommentPopoverProps) {
   const { t } = useI18n();
   const [body, setBody] = useState(initialBody);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const onCancelRef = useRef(onCancel);
   onCancelRef.current = onCancel;
@@ -49,6 +52,22 @@ export function CommentPopover({
     return () => window.removeEventListener("keydown", handleKeyDown, true);
   }, []);
 
+  useEffect(() => {
+    if (!closeOnOutsideClick) {
+      return;
+    }
+    const handlePointerDown = (event: MouseEvent) => {
+      if (
+        popoverRef.current &&
+        !popoverRef.current.contains(event.target as Node)
+      ) {
+        onCancelRef.current();
+      }
+    };
+    window.addEventListener("mousedown", handlePointerDown, true);
+    return () => window.removeEventListener("mousedown", handlePointerDown, true);
+  }, [closeOnOutsideClick]);
+
   const handleSubmit = () => {
     const trimmed = body.trim();
     if (trimmed.length === 0) {
@@ -67,6 +86,7 @@ export function CommentPopover({
 
   return (
     <div
+      ref={popoverRef}
       data-nf-popover="true"
       style={style}
       role="dialog"

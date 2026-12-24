@@ -276,6 +276,7 @@ export const zh = {
   "settings.hideDockIcon": "隐藏程序坞图标（仅保留菜单栏）",
   "settings.autoExpandOnScroll": "滚动经过折叠轮次时自动展开",
   "settings.hideOnBlur": "点击浮层外部时自动关闭浮层",
+  "settings.closePopoverOnOutsideClick": "点击批注框外部时自动关闭",
   "settings.windowDraggable": "允许拖动浮层窗口",
   "settings.updatesSection": "应用更新",
   "settings.currentVersion": "当前版本：v{version}",
