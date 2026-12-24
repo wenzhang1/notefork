@@ -2,7 +2,10 @@ import { useEffect, useState, type FormEvent } from "react";
 import { normalizeLang, useI18n } from "../i18n";
 import {
   CODE_THEMES,
+  DEFAULT_APPEARANCE_SETTINGS,
+  normalizeAppThemeMode,
   normalizeCodeTheme,
+  type AppearanceSettings,
   type CodeThemeId,
 } from "../lib/codeThemes";
 import {
@@ -20,6 +23,8 @@ import type {
 
 export interface SettingsModalProps {
   preferences: UserPreferences;
+  appearance?: AppearanceSettings;
+  onAppearanceChange?: (next: AppearanceSettings) => void;
   codeTheme?: CodeThemeId;
   onCodeThemeChange?: (theme: CodeThemeId) => void;
   closePopoverOnOutsideClick?: boolean;
@@ -34,6 +39,8 @@ export interface SettingsModalProps {
 
 export function SettingsModal({
   preferences,
+  appearance = DEFAULT_APPEARANCE_SETTINGS,
+  onAppearanceChange,
   codeTheme = "github",
   onCodeThemeChange,
   closePopoverOnOutsideClick = false,
@@ -214,60 +221,221 @@ export function SettingsModal({
               </div>
             </div>
 
-            {/* Default Terminal & Code Theme */}
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div>
-                <label
-                  htmlFor="nf-settings-terminal"
-                  className="mb-1 block font-medium text-neutral-700 dark:text-neutral-300"
-                >
-                  {t("settings.defaultTerminal")}
-                </label>
-                <select
-                  id="nf-settings-terminal"
-                  value={defaultTerminal}
-                  onChange={(e) =>
-                    setDefaultTerminal(normalizeDefaultTerminal(e.target.value))
-                  }
-                  className="w-full rounded-lg border nf-border bg-white/80 px-3 py-1.5 text-xs outline-none focus:border-blue-500/60 dark:bg-neutral-800/80"
-                >
-                  <option value="ghostty">{t("settings.terminalGhostty")}</option>
-                  <option value="iterm2">{t("settings.terminalITerm2")}</option>
-                  <option value="terminal">{t("settings.terminalApple")}</option>
-                </select>
-                <p className="mt-1 text-[10.5px] text-neutral-500">
-                  {t("settings.defaultTerminalHint")}
-                </p>
-              </div>
+            {/* Default Terminal */}
+            <div>
+              <label
+                htmlFor="nf-settings-terminal"
+                className="mb-1 block font-medium text-neutral-700 dark:text-neutral-300"
+              >
+                {t("settings.defaultTerminal")}
+              </label>
+              <select
+                id="nf-settings-terminal"
+                value={defaultTerminal}
+                onChange={(e) =>
+                  setDefaultTerminal(normalizeDefaultTerminal(e.target.value))
+                }
+                className="w-full rounded-lg border nf-border bg-white/80 px-3 py-1.5 text-xs outline-none focus:border-blue-500/60 dark:bg-neutral-800/80"
+              >
+                <option value="ghostty">{t("settings.terminalGhostty")}</option>
+                <option value="iterm2">{t("settings.terminalITerm2")}</option>
+                <option value="terminal">{t("settings.terminalApple")}</option>
+              </select>
+              <p className="mt-1 text-[10.5px] text-neutral-500">
+                {t("settings.defaultTerminalHint")}
+              </p>
+            </div>
 
-              {onCodeThemeChange && (
-                <div>
+            {/* Appearance & Code Highlight Themes */}
+            {onAppearanceChange && (
+              <div className="space-y-3 rounded-xl border nf-border bg-white/50 p-3 dark:bg-neutral-900/40">
+                <div className="text-[11px] font-semibold text-neutral-700 dark:text-neutral-200">
+                  {t("settings.appearanceSection")}
+                </div>
+
+                <label className="flex cursor-pointer items-center gap-2 select-none">
+                  <input
+                    type="checkbox"
+                    data-testid="settings-follow-system-theme"
+                    checked={appearance.followSystemTheme}
+                    onChange={(e) =>
+                      onAppearanceChange({
+                        ...appearance,
+                        followSystemTheme: e.target.checked,
+                      })
+                    }
+                    className="rounded border-neutral-300 text-blue-600"
+                  />
+                  <span className="font-medium text-neutral-800 dark:text-neutral-100">
+                    {t("settings.followSystemTheme")}
+                  </span>
+                </label>
+
+                <div className={appearance.followSystemTheme ? "opacity-55" : ""}>
                   <label
-                    htmlFor="nf-settings-code-theme"
+                    htmlFor="nf-settings-theme-mode"
                     className="mb-1 block font-medium text-neutral-700 dark:text-neutral-300"
                   >
-                    {t("settings.codeTheme")}
+                    {t("settings.themeMode")}
                   </label>
                   <select
-                    id="nf-settings-code-theme"
-                    value={codeTheme}
+                    id="nf-settings-theme-mode"
+                    data-testid="settings-theme-mode"
+                    disabled={appearance.followSystemTheme}
+                    value={appearance.manualThemeMode}
                     onChange={(e) =>
-                      onCodeThemeChange(normalizeCodeTheme(e.target.value))
+                      onAppearanceChange({
+                        ...appearance,
+                        manualThemeMode: normalizeAppThemeMode(e.target.value),
+                      })
                     }
-                    className="w-full rounded-lg border nf-border bg-white/80 px-3 py-1.5 text-xs outline-none focus:border-blue-500/60 dark:bg-neutral-800/80"
+                    className="w-full rounded-lg border nf-border bg-white/80 px-3 py-1.5 text-xs outline-none focus:border-blue-500/60 disabled:cursor-not-allowed dark:bg-neutral-800/80"
                   >
-                    {CODE_THEMES.map((theme) => (
-                      <option key={theme.id} value={theme.id}>
-                        {theme.label}
-                      </option>
-                    ))}
+                    <option value="light">{t("settings.themeLight")}</option>
+                    <option value="dark">{t("settings.themeDark")}</option>
+                    <option value="schedule">{t("settings.themeSchedule")}</option>
                   </select>
-                  <p className="mt-1 text-[10.5px] text-neutral-500">
+                </div>
+
+                <div className="border-t nf-border pt-2.5 space-y-2.5">
+                  <label className="flex cursor-pointer items-center gap-2 select-none">
+                    <input
+                      type="checkbox"
+                      data-testid="settings-sync-code-theme"
+                      checked={appearance.syncCodeThemeWithAppearance}
+                      onChange={(e) =>
+                        onAppearanceChange({
+                          ...appearance,
+                          syncCodeThemeWithAppearance: e.target.checked,
+                        })
+                      }
+                      className="rounded border-neutral-300 text-blue-600"
+                    />
+                    <span className="font-medium text-neutral-800 dark:text-neutral-100">
+                      {t("settings.syncCodeTheme")}
+                    </span>
+                  </label>
+
+                  {appearance.syncCodeThemeWithAppearance ? (
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      <div>
+                        <label
+                          htmlFor="nf-settings-code-theme-light"
+                          className="mb-1 block font-medium text-neutral-700 dark:text-neutral-300"
+                        >
+                          {t("settings.codeThemeLight")}
+                        </label>
+                        <select
+                          id="nf-settings-code-theme-light"
+                          data-testid="settings-code-theme-light"
+                          value={appearance.codeThemeLight}
+                          onChange={(e) =>
+                            onAppearanceChange({
+                              ...appearance,
+                              codeThemeLight: normalizeCodeTheme(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border nf-border bg-white/80 px-2.5 py-1.5 text-xs outline-none focus:border-blue-500/60 dark:bg-neutral-800/80"
+                        >
+                          {CODE_THEMES.map((theme) => (
+                            <option key={theme.id} value={theme.id}>
+                              {theme.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="nf-settings-code-theme-dark"
+                          className="mb-1 block font-medium text-neutral-700 dark:text-neutral-300"
+                        >
+                          {t("settings.codeThemeDark")}
+                        </label>
+                        <select
+                          id="nf-settings-code-theme-dark"
+                          data-testid="settings-code-theme-dark"
+                          value={appearance.codeThemeDark}
+                          onChange={(e) =>
+                            onAppearanceChange({
+                              ...appearance,
+                              codeThemeDark: normalizeCodeTheme(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border nf-border bg-white/80 px-2.5 py-1.5 text-xs outline-none focus:border-blue-500/60 dark:bg-neutral-800/80"
+                        >
+                          {CODE_THEMES.map((theme) => (
+                            <option key={theme.id} value={theme.id}>
+                              {theme.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                  ) : (
+                    <div>
+                      <label
+                        htmlFor="nf-settings-code-theme"
+                        className="mb-1 block font-medium text-neutral-700 dark:text-neutral-300"
+                      >
+                        {t("settings.codeTheme")}
+                      </label>
+                      <select
+                        id="nf-settings-code-theme"
+                        data-testid="settings-code-theme-unified"
+                        value={appearance.codeThemeUnified}
+                        onChange={(e) => {
+                          const nextTheme = normalizeCodeTheme(e.target.value);
+                          onAppearanceChange({
+                            ...appearance,
+                            codeThemeUnified: nextTheme,
+                          });
+                          onCodeThemeChange?.(nextTheme);
+                        }}
+                        className="w-full rounded-lg border nf-border bg-white/80 px-2.5 py-1.5 text-xs outline-none focus:border-blue-500/60 dark:bg-neutral-800/80"
+                      >
+                        {CODE_THEMES.map((theme) => (
+                          <option key={theme.id} value={theme.id}>
+                            {theme.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                  <p className="text-[10.5px] text-neutral-500">
                     {t("settings.codeThemeHint")}
                   </p>
                 </div>
-              )}
-            </div>
+              </div>
+            )}
+
+            {!onAppearanceChange && onCodeThemeChange && (
+              <div>
+                <label
+                  htmlFor="nf-settings-code-theme"
+                  className="mb-1 block font-medium text-neutral-700 dark:text-neutral-300"
+                >
+                  {t("settings.codeTheme")}
+                </label>
+                <select
+                  id="nf-settings-code-theme"
+                  value={codeTheme}
+                  onChange={(e) =>
+                    onCodeThemeChange(normalizeCodeTheme(e.target.value))
+                  }
+                  className="w-full rounded-lg border nf-border bg-white/80 px-3 py-1.5 text-xs outline-none focus:border-blue-500/60 dark:bg-neutral-800/80"
+                >
+                  {CODE_THEMES.map((theme) => (
+                    <option key={theme.id} value={theme.id}>
+                      {theme.label}
+                    </option>
+                  ))}
+                </select>
+                <p className="mt-1 text-[10.5px] text-neutral-500">
+                  {t("settings.codeThemeHint")}
+                </p>
+              </div>
+            )}
 
             {/* Behavior toggles */}
             <div className="space-y-2 rounded-xl border nf-border bg-white/50 p-3 dark:bg-neutral-900/40">

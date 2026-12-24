@@ -33,8 +33,11 @@ import {
   sortDraftAnnotations,
 } from "./lib/formatters";
 import {
-  loadSavedCodeTheme,
-  saveCodeTheme,
+  loadSavedAppearanceSettings,
+  resolveActiveCodeTheme,
+  resolveAppTheme,
+  saveAppearanceSettings,
+  type AppearanceSettings,
   type CodeThemeId,
 } from "./lib/codeThemes";
 import { tauriApi } from "./lib/tauriApi";
@@ -302,12 +305,84 @@ function AppWorkbench({
     });
   }, []);
 
-  // Code highlight theme (persisted locally; applies to Source/Diff & Markdown code blocks)
-  const [codeTheme, setCodeTheme] = useState<CodeThemeId>(() => loadSavedCodeTheme());
-  const handleCodeThemeChange = useCallback((next: CodeThemeId) => {
-    setCodeTheme(next);
-    saveCodeTheme(next);
+  // Appearance (Light / Dark / System / Time schedule) & per-mode code highlight themes
+  const [appearance, setAppearance] = useState<AppearanceSettings>(() =>
+    loadSavedAppearanceSettings(),
+  );
+  const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(() => {
+    try {
+      return Boolean(window.matchMedia?.("(prefers-color-scheme: dark)").matches);
+    } catch {
+      return false;
+    }
+  });
+  const [scheduleClockTick, setScheduleClockTick] = useState<number>(0);
+
+  useEffect(() => {
+    if (typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mql = window.matchMedia("(prefers-color-scheme: dark)");
+    setSystemPrefersDark(mql.matches);
+    const onChange = (event: MediaQueryListEvent) => {
+      setSystemPrefersDark(event.matches);
+    };
+    if (typeof mql.addEventListener === "function") {
+      mql.addEventListener("change", onChange);
+      return () => mql.removeEventListener("change", onChange);
+    }
+    return undefined;
   }, []);
+
+  useEffect(() => {
+    if (appearance.followSystemTheme || appearance.manualThemeMode !== "schedule") {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setScheduleClockTick((tick) => tick + 1);
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [appearance.followSystemTheme, appearance.manualThemeMode]);
+
+  const resolvedAppTheme = useMemo(() => {
+    void scheduleClockTick;
+    return resolveAppTheme(appearance, systemPrefersDark);
+  }, [appearance, systemPrefersDark, scheduleClockTick]);
+
+  const codeTheme = useMemo(
+    () => resolveActiveCodeTheme(appearance, resolvedAppTheme),
+    [appearance, resolvedAppTheme],
+  );
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", resolvedAppTheme);
+    document.documentElement.setAttribute("data-code-theme", codeTheme);
+  }, [resolvedAppTheme, codeTheme]);
+
+  const handleAppearanceChange = useCallback(
+    (next: AppearanceSettings) => {
+      setAppearance(next);
+      const nextResolved = resolveAppTheme(next, systemPrefersDark);
+      const nextCode = resolveActiveCodeTheme(next, nextResolved);
+      saveAppearanceSettings(next, nextCode);
+    },
+    [systemPrefersDark],
+  );
+
+  const handleCodeThemeChange = useCallback(
+    (nextTheme: CodeThemeId) => {
+      setAppearance((prev) => {
+        const next: AppearanceSettings = prev.syncCodeThemeWithAppearance
+          ? resolvedAppTheme === "dark"
+            ? { ...prev, codeThemeDark: nextTheme }
+            : { ...prev, codeThemeLight: nextTheme }
+          : { ...prev, codeThemeUnified: nextTheme };
+        saveAppearanceSettings(next, nextTheme);
+        return next;
+      });
+    },
+    [resolvedAppTheme],
+  );
 
   // Optional auto-close comment popover on outside click (default false)
   const [closePopoverOnOutsideClick, setClosePopoverOnOutsideClick] = useState<boolean>(
@@ -2677,6 +2752,7 @@ function AppWorkbench({
   return (
     <div
       data-testid="nf-app-shell"
+      data-theme={resolvedAppTheme}
       data-code-theme={codeTheme}
       className="nf-shell flex h-full w-full flex-col overflow-hidden rounded-xl border nf-border shadow-2xl"
     >
@@ -3036,6 +3112,8 @@ function AppWorkbench({
         ) : (
           <SettingsModal
             preferences={preferences}
+            appearance={appearance}
+            onAppearanceChange={handleAppearanceChange}
             codeTheme={codeTheme}
             onCodeThemeChange={handleCodeThemeChange}
             closePopoverOnOutsideClick={closePopoverOnOutsideClick}

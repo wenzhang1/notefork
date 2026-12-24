@@ -2778,4 +2778,79 @@ describe("Workbench UI", () => {
       expect(container.querySelector('mark[data-nf-status="pending"]')).toBeNull();
     });
   });
+
+  it("switches_between_light_dark_system_and_scheduled_themes_with_separate_code_themes", async () => {
+    const user = userEvent.setup();
+    const { resolveAppTheme, resolveActiveCodeTheme } = await import(
+      "../../lib/codeThemes"
+    );
+
+    // Pure helper checks: system, manual, and time-based schedule (19:00-07:00 dark)
+    expect(
+      resolveAppTheme(
+        { followSystemTheme: true, manualThemeMode: "light" },
+        true,
+      ),
+    ).toBe("dark");
+    expect(
+      resolveAppTheme(
+        { followSystemTheme: false, manualThemeMode: "schedule" },
+        false,
+        new Date(2026, 11, 23, 14, 0, 0),
+      ),
+    ).toBe("light");
+    expect(
+      resolveAppTheme(
+        { followSystemTheme: false, manualThemeMode: "schedule" },
+        false,
+        new Date(2026, 11, 23, 22, 0, 0),
+      ),
+    ).toBe("dark");
+    expect(
+      resolveActiveCodeTheme(
+        {
+          syncCodeThemeWithAppearance: true,
+          codeThemeLight: "catppuccin-latte",
+          codeThemeDark: "tokyo-night",
+          codeThemeUnified: "github",
+        },
+        "dark",
+      ),
+    ).toBe("tokyo-night");
+
+    // End-to-end Settings UI check
+    renderWorkbench();
+    const shell = await screen.findByTestId("nf-app-shell");
+    expect(shell).toHaveAttribute("data-theme", "light");
+    expect(shell).toHaveAttribute("data-code-theme", "github-light");
+
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    const followSystem = await screen.findByTestId("settings-follow-system-theme");
+    expect(followSystem).toBeChecked();
+    await user.click(followSystem);
+    expect(followSystem).not.toBeChecked();
+
+    // Switch to Dark mode -> app theme becomes dark & code theme auto-switches to dark palette ("one-dark")
+    const modeSelect = screen.getByTestId("settings-theme-mode");
+    await user.selectOptions(modeSelect, "dark");
+    expect(shell).toHaveAttribute("data-theme", "dark");
+    expect(document.documentElement).toHaveAttribute("data-theme", "dark");
+    expect(shell).toHaveAttribute("data-code-theme", "one-dark");
+
+    // Customize Dark mode code theme to "tokyo-night" & Light mode code theme to "catppuccin-latte"
+    await user.selectOptions(screen.getByTestId("settings-code-theme-dark"), "tokyo-night");
+    expect(shell).toHaveAttribute("data-code-theme", "tokyo-night");
+
+    await user.selectOptions(
+      screen.getByTestId("settings-code-theme-light"),
+      "catppuccin-latte",
+    );
+    // Still in dark mode, so active code theme stays "tokyo-night"
+    expect(shell).toHaveAttribute("data-code-theme", "tokyo-night");
+
+    // Switch back to Light mode -> active code theme switches automatically to "catppuccin-latte"
+    await user.selectOptions(modeSelect, "light");
+    expect(shell).toHaveAttribute("data-theme", "light");
+    expect(shell).toHaveAttribute("data-code-theme", "catppuccin-latte");
+  });
 });

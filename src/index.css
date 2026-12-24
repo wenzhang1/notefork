@@ -1,7 +1,8 @@
 @import "tailwindcss";
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
 
 :root {
-  color-scheme: light dark;
+  color-scheme: light;
   --nf-surface: rgba(255, 255, 255, 0.94);
   --nf-surface-muted: rgba(246, 246, 248, 0.9);
   --nf-border: rgba(15, 23, 42, 0.1);
@@ -38,43 +39,42 @@
   --nf-diff-hunk-fg: #0969da;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --nf-surface: rgba(24, 24, 27, 0.94);
-    --nf-surface-muted: rgba(18, 18, 20, 0.92);
-    --nf-border: rgba(255, 255, 255, 0.1);
-    --nf-text: #f4f4f5;
-    --nf-text-muted: #a1a1aa;
-    --nf-accent: #60a5fa;
-    --nf-highlight-bg: rgba(245, 158, 11, 0.24);
-    --nf-highlight-bg-hover: rgba(245, 158, 11, 0.36);
-    --nf-highlight-border: rgba(251, 191, 36, 0.55);
-    --nf-highlight-active-bg: rgba(245, 158, 11, 0.46);
-    --nf-badge-bg: #f59e0b;
-    --nf-badge-fg: #18181b;
-    --nf-highlight-sent-bg: rgba(16, 185, 129, 0.16);
-    --nf-highlight-sent-bg-hover: rgba(16, 185, 129, 0.28);
-    --nf-highlight-sent-border: rgba(52, 211, 153, 0.48);
-    --nf-highlight-sent-active-bg: rgba(16, 185, 129, 0.36);
-    --nf-badge-sent-bg: #10b981;
-    --nf-badge-sent-fg: #052e16;
-    --nf-code-bg: #0d1117;
-    --nf-code-header: #161b22;
-    --nf-code-gutter-bg: #0d1117;
-    --nf-code-gutter-fg: #6e7681;
-    --nf-code-border: rgba(240, 246, 252, 0.12);
-    --nf-code-fg: #e6edf3;
-    --nf-inline-code-bg: rgba(255, 255, 255, 0.09);
-    --nf-inline-code-fg: #e6edf3;
-    --nf-diff-add-bg: rgba(46, 160, 67, 0.2);
-    --nf-diff-add-gutter: rgba(46, 160, 67, 0.32);
-    --nf-diff-add-fg: #7ee787;
-    --nf-diff-del-bg: rgba(248, 81, 73, 0.2);
-    --nf-diff-del-gutter: rgba(248, 81, 73, 0.32);
-    --nf-diff-del-fg: #ffa198;
-    --nf-diff-hunk-bg: rgba(56, 139, 253, 0.15);
-    --nf-diff-hunk-fg: #79c0ff;
-  }
+[data-theme="dark"] {
+  color-scheme: dark;
+  --nf-surface: rgba(24, 24, 27, 0.96);
+  --nf-surface-muted: rgba(18, 18, 20, 0.94);
+  --nf-border: rgba(255, 255, 255, 0.1);
+  --nf-text: #f4f4f5;
+  --nf-text-muted: #a1a1aa;
+  --nf-accent: #60a5fa;
+  --nf-highlight-bg: rgba(245, 158, 11, 0.24);
+  --nf-highlight-bg-hover: rgba(245, 158, 11, 0.36);
+  --nf-highlight-border: rgba(251, 191, 36, 0.55);
+  --nf-highlight-active-bg: rgba(245, 158, 11, 0.46);
+  --nf-badge-bg: #f59e0b;
+  --nf-badge-fg: #18181b;
+  --nf-highlight-sent-bg: rgba(16, 185, 129, 0.16);
+  --nf-highlight-sent-bg-hover: rgba(16, 185, 129, 0.28);
+  --nf-highlight-sent-border: rgba(52, 211, 153, 0.48);
+  --nf-highlight-sent-active-bg: rgba(16, 185, 129, 0.36);
+  --nf-badge-sent-bg: #10b981;
+  --nf-badge-sent-fg: #052e16;
+  --nf-code-bg: #0d1117;
+  --nf-code-header: #161b22;
+  --nf-code-gutter-bg: #0d1117;
+  --nf-code-gutter-fg: #6e7681;
+  --nf-code-border: rgba(240, 246, 252, 0.12);
+  --nf-code-fg: #e6edf3;
+  --nf-inline-code-bg: rgba(255, 255, 255, 0.09);
+  --nf-inline-code-fg: #e6edf3;
+  --nf-diff-add-bg: rgba(46, 160, 67, 0.2);
+  --nf-diff-add-gutter: rgba(46, 160, 67, 0.32);
+  --nf-diff-add-fg: #7ee787;
+  --nf-diff-del-bg: rgba(248, 81, 73, 0.2);
+  --nf-diff-del-gutter: rgba(248, 81, 73, 0.32);
+  --nf-diff-del-fg: #ffa198;
+  --nf-diff-hunk-bg: rgba(56, 139, 253, 0.15);
+  --nf-diff-hunk-fg: #79c0ff;
 }
 
 html,
@@ -368,9 +368,24 @@ sup.nf-highlight-badge-bookmark {
   }
 }
 
-/* Curated highlight.js code themes (GitHub Auto, One Dark Pro, Tokyo Night,
+/* Curated highlight.js code themes (GitHub Auto/Light/Dark, One Dark Pro, Tokyo Night,
    Catppuccin Mocha/Latte, Dracula, Solarized Light) */
-:root {
+:root,
+[data-code-theme="github-light"] {
+  --nf-code-bg: #f6f8fa;
+  --nf-code-header: #eef1f5;
+  --nf-code-gutter-bg: #f0f3f6;
+  --nf-code-gutter-fg: #6e7781;
+  --nf-code-border: rgba(31, 35, 40, 0.12);
+  --nf-code-fg: #1f2328;
+  --nf-diff-add-bg: rgba(46, 160, 67, 0.15);
+  --nf-diff-add-gutter: rgba(46, 160, 67, 0.24);
+  --nf-diff-add-fg: #116329;
+  --nf-diff-del-bg: rgba(248, 81, 73, 0.14);
+  --nf-diff-del-gutter: rgba(248, 81, 73, 0.24);
+  --nf-diff-del-fg: #82071e;
+  --nf-diff-hunk-bg: rgba(9, 105, 218, 0.09);
+  --nf-diff-hunk-fg: #0969da;
   --nf-hljs-keyword: #cf222e;
   --nf-hljs-string: #0a3069;
   --nf-hljs-number: #0550ae;
@@ -383,19 +398,60 @@ sup.nf-highlight-badge-bookmark {
   --nf-hljs-subst: #1f2328;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --nf-hljs-keyword: #ff7b72;
-    --nf-hljs-string: #a5d6ff;
-    --nf-hljs-number: #79c0ff;
-    --nf-hljs-title: #d2a8ff;
-    --nf-hljs-comment: #8b949e;
-    --nf-hljs-type: #ffa657;
-    --nf-hljs-deletion: #ffa198;
-    --nf-hljs-variable: #ffa657;
-    --nf-hljs-operator: #c9d1d9;
-    --nf-hljs-subst: #e6edf3;
-  }
+[data-theme="dark"],
+[data-code-theme="github-dark"] {
+  --nf-code-bg: #0d1117;
+  --nf-code-header: #161b22;
+  --nf-code-gutter-bg: #0d1117;
+  --nf-code-gutter-fg: #6e7681;
+  --nf-code-border: rgba(240, 246, 252, 0.12);
+  --nf-code-fg: #e6edf3;
+  --nf-diff-add-bg: rgba(46, 160, 67, 0.2);
+  --nf-diff-add-gutter: rgba(46, 160, 67, 0.32);
+  --nf-diff-add-fg: #7ee787;
+  --nf-diff-del-bg: rgba(248, 81, 73, 0.2);
+  --nf-diff-del-gutter: rgba(248, 81, 73, 0.32);
+  --nf-diff-del-fg: #ffa198;
+  --nf-diff-hunk-bg: rgba(56, 139, 253, 0.15);
+  --nf-diff-hunk-fg: #79c0ff;
+  --nf-hljs-keyword: #ff7b72;
+  --nf-hljs-string: #a5d6ff;
+  --nf-hljs-number: #79c0ff;
+  --nf-hljs-title: #d2a8ff;
+  --nf-hljs-comment: #8b949e;
+  --nf-hljs-type: #ffa657;
+  --nf-hljs-deletion: #ffa198;
+  --nf-hljs-variable: #ffa657;
+  --nf-hljs-operator: #c9d1d9;
+  --nf-hljs-subst: #e6edf3;
+}
+
+/* Re-assert GitHub Light explicitly when selected inside dark app mode */
+[data-theme="dark"] [data-code-theme="github-light"] {
+  --nf-code-bg: #f6f8fa;
+  --nf-code-header: #eef1f5;
+  --nf-code-gutter-bg: #f0f3f6;
+  --nf-code-gutter-fg: #6e7781;
+  --nf-code-border: rgba(31, 35, 40, 0.12);
+  --nf-code-fg: #1f2328;
+  --nf-diff-add-bg: rgba(46, 160, 67, 0.15);
+  --nf-diff-add-gutter: rgba(46, 160, 67, 0.24);
+  --nf-diff-add-fg: #116329;
+  --nf-diff-del-bg: rgba(248, 81, 73, 0.14);
+  --nf-diff-del-gutter: rgba(248, 81, 73, 0.24);
+  --nf-diff-del-fg: #82071e;
+  --nf-diff-hunk-bg: rgba(9, 105, 218, 0.09);
+  --nf-diff-hunk-fg: #0969da;
+  --nf-hljs-keyword: #cf222e;
+  --nf-hljs-string: #0a3069;
+  --nf-hljs-number: #0550ae;
+  --nf-hljs-title: #8250df;
+  --nf-hljs-comment: #6e7781;
+  --nf-hljs-type: #953800;
+  --nf-hljs-deletion: #82071e;
+  --nf-hljs-variable: #953800;
+  --nf-hljs-operator: #24292f;
+  --nf-hljs-subst: #1f2328;
 }
 
 /* One Dark Pro */
