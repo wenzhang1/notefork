@@ -46,7 +46,7 @@ export function SettingsModal({
   onCodeThemeChange,
   closePopoverOnOutsideClick = false,
   onClosePopoverOnOutsideClickChange,
-  appVersion = "0.2.0",
+  appVersion = "0.3.0",
   updateStatus = "idle",
   updateInfo = null,
   onCheckForUpdate,

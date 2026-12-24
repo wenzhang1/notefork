@@ -80,8 +80,8 @@
 - **Preserves native harnesses & prompt caching**: Zero LLM API keys or SDK wrappers—your conversations stay inside Claude Code, Codex, Antigravity, and Cursor.
 - **Built for huge real-world logs**: SIMD-prefiltered Rust streaming parser, LRU detail cache, incremental tail parsing, windowed turn loading, and lazy step/image rendering handle 270 MB+ Codex rollouts smoothly.
 - **Smart context-aware summon & lock**: Press `Option+Space` inside Ghostty, iTerm2, Terminal.app, Warp, WezTerm, Kitty, Alacritty, VS Code, Antigravity, Cursor, or Claude/Codex Desktop and NoteFork automatically focuses the active session—or lock a session/branch to keep it pinned across switches.
-- **Focused review & bookmarking**: Scope comments to the current turn or all turns, check/uncheck individual drafts before sending, keep sent history with one-click re-queue, and save `★` bookmarks on key passages.
-- **Clean, customizable overlay**: Draggable overlay window (remembers position), optional click-outside auto-hide, configurable default terminal, scroll-to-bottom button, user image lightbox, and earlier turns collapsed by default.
+- **Focused review, file/diff inspection & bookmarking**: Scope comments to the current turn or all turns, check/uncheck individual drafts before sending, keep sent history with one-click re-queue, save `★` bookmarks on key passages, inspect per-turn **Modified Files** cards, and open local Markdown or code files right inside NoteFork (Preview / Source / Turn Diff / Git Diff) with full syntax highlighting, line numbers, and inline commenting.
+- **Clean, customizable overlay**: Light / Dark / Follow System / Time-scheduled appearance modes, 9 per-mode code highlight themes, adjustable overlay opacity (`55%–100%`), collapsible sidebars (`⌘[` / `⌘]`), draggable overlay & comment popover, `Cmd/Ctrl+F` in-page search, external browser link handling, auto-refocusing Antigravity/Cursor chat inputs on send, and earlier turns collapsed by default.
 - **Bilingual UI**: Switch between English (default) and 中文 anytime.
 
 ### Supported Harnesses
@@ -182,7 +182,9 @@ To let NoteFork automatically paste compiled feedback into your active terminal 
 ### Summon & Navigate
 
 - Press **`Option+Space`** (configurable in **Settings**) from anywhere on macOS to toggle the floating overlay.
-- Drag the top bar to reposition the overlay (your position is remembered across summons; toggleable in **Settings**), and optionally auto-hide when clicking outside.
+- Drag the top bar to reposition the overlay (your position is remembered across summons; toggleable in **Settings**), adjust overall overlay opacity (`55%–100%`), switch between **Light / Dark / System / Scheduled** themes, collapse the left/right sidebars (`⌘[` / `⌘]`), and optionally auto-hide when clicking outside.
+- Press **`⌘F` / `Ctrl+F`** anytime to search across conversation turns (auto-expanding matching collapsed turns) or inside open Markdown / Source / Diff file tabs.
+- Click any external `http(s)` link to open it in your default browser, or click local Markdown/code paths and per-turn **Modified Files** entries to review them in-session with Preview, Source, and Turn/Git Diff modes.
 - When summoned from a supported terminal (**Ghostty**, **iTerm2**, **Terminal.app**, **Warp**, **WezTerm**, **Kitty**, **Alacritty**, **VS Code**) or desktop app (**Antigravity**, **Cursor**, **Claude Desktop**, **Codex Desktop**), NoteFork detects the active session and focuses it automatically.
 - Use the **Lock** button in the top bar, session picker, or branch tree to pin NoteFork to a specific session/branch even when switching between harnesses.
 - Use the **session dropdown** to filter by harness (`All / Claude / Codex / AGY / Cursor`) or search by session title, workspace path, or branch label; click the **ID** button anytime to copy a session ID.
@@ -240,6 +242,8 @@ cd src-tauri && cargo test
 - [x] V1 Core: Highlight bookmarks (`★`), session/branch locking, draggable overlay, blur auto-hide, and scroll-to-bottom navigation
 - [x] V1 Core: GitHub Actions CI + automated macOS `.dmg` releases, one-line install script, and in-app auto-updater (`Restart to Update →` + terminal/command fallback)
 - [x] V1 Core: English & 中文 interface toggle
+- [x] V0.3: In-session Markdown & code/diff viewer with per-turn Modified Files cards, syntax highlighting, line numbers, and inline file annotations
+- [x] V0.3: Light / Dark / System / Time-scheduled themes, 9 per-mode code themes, overlay opacity control, collapsible sidebars (`⌘[` / `⌘]`), draggable comment popover, `Cmd/Ctrl+F` search, and auto-focusing GUI chat inputs on send
 - [ ] Apple Developer ID code signing & notarization for macOS `.dmg` releases
 - [ ] Homebrew Cask distribution (`brew install --cask notefork`)
 - [ ] Additional harness adapters (e.g. OpenCode)
