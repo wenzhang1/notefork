@@ -41,6 +41,11 @@ export interface TopBarProps {
   onRunUpdateInTerminal?: () => void;
   onOpenReleaseUrl?: () => void;
   overlayContext: OverlayContext | null;
+  leftSidebarCollapsed?: boolean;
+  rightSidebarCollapsed?: boolean;
+  rightSidebarDraftCount?: number;
+  onToggleLeftSidebar?: () => void;
+  onToggleRightSidebar?: () => void;
   onToggleLang: () => void;
   onOpenWorktrees: () => void;
   onOpenSettings: () => void;
@@ -80,6 +85,11 @@ export const TopBar = memo(function TopBar({
   onRunUpdateInTerminal,
   onOpenReleaseUrl,
   overlayContext,
+  leftSidebarCollapsed = false,
+  rightSidebarCollapsed = false,
+  rightSidebarDraftCount = 0,
+  onToggleLeftSidebar,
+  onToggleRightSidebar,
   onToggleLang,
   onOpenWorktrees,
   onOpenSettings,
@@ -217,6 +227,67 @@ export const TopBar = memo(function TopBar({
         windowDraggable ? "cursor-grab active:cursor-grabbing" : ""
       }`}
     >
+      {onToggleLeftSidebar && (
+        <button
+          type="button"
+          data-testid="toggle-left-sidebar"
+          aria-pressed={!leftSidebarCollapsed}
+          aria-label={
+            leftSidebarCollapsed
+              ? t("topBar.showLeftSidebar")
+              : t("topBar.hideLeftSidebar")
+          }
+          title={
+            leftSidebarCollapsed
+              ? t("topBar.showLeftSidebar")
+              : t("topBar.hideLeftSidebar")
+          }
+          onClick={onToggleLeftSidebar}
+          className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition-colors ${
+            leftSidebarCollapsed
+              ? "nf-border text-neutral-400 hover:bg-black/[0.04] hover:text-neutral-700 dark:text-neutral-500 dark:hover:bg-white/[0.06] dark:hover:text-neutral-200"
+              : "nf-border bg-black/[0.04] text-neutral-700 hover:bg-black/[0.07] dark:bg-white/[0.08] dark:text-neutral-200 dark:hover:bg-white/[0.12]"
+          }`}
+        >
+          <svg
+            width="14"
+            height="14"
+            viewBox="0 0 16 16"
+            fill="none"
+            aria-hidden="true"
+          >
+            <rect
+              x="1.5"
+              y="2.5"
+              width="13"
+              height="11"
+              rx="1.75"
+              stroke="currentColor"
+              strokeWidth="1.35"
+            />
+            <line
+              x1="5.75"
+              y1="2.75"
+              x2="5.75"
+              y2="13.25"
+              stroke="currentColor"
+              strokeWidth="1.35"
+            />
+            {!leftSidebarCollapsed && (
+              <rect
+                x="2.5"
+                y="3.5"
+                width="2.5"
+                height="9"
+                rx="0.6"
+                fill="currentColor"
+                opacity="0.35"
+              />
+            )}
+          </svg>
+        </button>
+      )}
+
       {/* Session picker / search (with harness filter switch inside dropdown) */}
       <div ref={pickerRef} className="relative flex min-w-0 flex-1 max-w-lg items-center gap-1.5">
         <button
@@ -667,6 +738,75 @@ export const TopBar = memo(function TopBar({
         >
           {t("topBar.settings")}
         </button>
+
+        {onToggleRightSidebar && (
+          <button
+            type="button"
+            data-testid="toggle-right-sidebar"
+            aria-pressed={!rightSidebarCollapsed}
+            aria-label={
+              rightSidebarCollapsed
+                ? t("topBar.showRightSidebar")
+                : t("topBar.hideRightSidebar")
+            }
+            title={
+              rightSidebarCollapsed
+                ? t("topBar.showRightSidebar")
+                : t("topBar.hideRightSidebar")
+            }
+            onClick={onToggleRightSidebar}
+            className={`relative inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-md border px-1.5 transition-colors ${
+              rightSidebarCollapsed
+                ? "nf-border text-neutral-400 hover:bg-black/[0.04] hover:text-neutral-700 dark:text-neutral-500 dark:hover:bg-white/[0.06] dark:hover:text-neutral-200"
+                : "nf-border bg-black/[0.04] text-neutral-700 hover:bg-black/[0.07] dark:bg-white/[0.08] dark:text-neutral-200 dark:hover:bg-white/[0.12]"
+            }`}
+          >
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <rect
+                x="1.5"
+                y="2.5"
+                width="13"
+                height="11"
+                rx="1.75"
+                stroke="currentColor"
+                strokeWidth="1.35"
+              />
+              <line
+                x1="10.25"
+                y1="2.75"
+                x2="10.25"
+                y2="13.25"
+                stroke="currentColor"
+                strokeWidth="1.35"
+              />
+              {!rightSidebarCollapsed && (
+                <rect
+                  x="11"
+                  y="3.5"
+                  width="2.5"
+                  height="9"
+                  rx="0.6"
+                  fill="currentColor"
+                  opacity="0.35"
+                />
+              )}
+            </svg>
+            {rightSidebarCollapsed && rightSidebarDraftCount > 0 && (
+              <span
+                data-testid="right-sidebar-collapsed-draft-badge"
+                className="rounded-full bg-amber-500/20 px-1 text-[9.5px] font-semibold text-amber-800 dark:text-amber-300"
+              >
+                {rightSidebarDraftCount}
+              </span>
+            )}
+          </button>
+        )}
 
         <button
           type="button"

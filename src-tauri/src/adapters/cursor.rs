@@ -11,7 +11,7 @@ use serde_json::Value;
 use crate::adapters::antigravity::HandoffPayload;
 use crate::adapters::{
     extract_headings, file_mtime_rfc3339, parse_complete_lines, read_bounded_head_tail,
-    truncate_chars, AdapterError, Result,
+    truncate_chars, AdapterError, FileChangeTracker, Result,
 };
 use crate::models::{AssistantBlock, HarnessKind, SessionSummary, ToolCallSummary, Turn};
 
@@ -193,6 +193,7 @@ fn parse_molten_session(db_path: &Path, session_id: &str) -> Result<(SessionSumm
             headings,
             thinking: None,
             tool_calls: Vec::new(),
+            modified_files: Vec::new(),
             timestamp: updated_at.clone(),
             last_context_tokens: None,
             last_cache_read_tokens: None,
@@ -887,6 +888,7 @@ struct WorkingTurn {
     assistant_blocks: Vec<AssistantBlock>,
     thinking_parts: Vec<String>,
     tool_calls: Vec<ToolCallSummary>,
+    file_changes: FileChangeTracker,
     timestamp: String,
     native_anchor_id: String,
 }
@@ -961,6 +963,7 @@ impl WorkingTurn {
             headings,
             thinking,
             tool_calls: self.tool_calls,
+            modified_files: self.file_changes.into_vec(),
             timestamp: self.timestamp,
             last_context_tokens: None,
             last_cache_read_tokens: None,
@@ -1009,6 +1012,7 @@ pub fn parse_cursor_session(path: &Path) -> Result<(SessionSummary, Vec<Turn>)> 
                     assistant_blocks: Vec::new(),
                     thinking_parts: Vec::new(),
                     tool_calls: Vec::new(),
+                    file_changes: FileChangeTracker::default(),
                     timestamp: cleaned.timestamp,
                     native_anchor_id: format!("line-{line_idx}"),
                 });
@@ -1075,6 +1079,11 @@ pub fn parse_cursor_session(path: &Path) -> Result<(SessionSummary, Vec<Turn>)> 
                                         .to_string();
                                     let input_summary =
                                         summarize_tool_input(item.get("input"));
+                                    current.file_changes.record_tool_call(
+                                        &name,
+                                        item.get("input"),
+                                        "",
+                                    );
                                     let tool_call = ToolCallSummary {
                                         id,
                                         name,

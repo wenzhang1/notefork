@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import {
   computeCachePercent,
@@ -22,6 +22,17 @@ export const TurnOutline = memo(function TurnOutline({
 }: TurnOutlineProps) {
   const { t } = useI18n();
   const [filter, setFilter] = useState("");
+  const itemRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+
+  useEffect(() => {
+    if (!activeTurnId || filter.trim().length > 0) {
+      return;
+    }
+    const el = itemRefs.current[activeTurnId];
+    if (el && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }, [activeTurnId, filter, turns.length]);
 
   const filteredTurns = useMemo(() => {
     // Show newest turns first so the latest turn is immediately visible at the top.
@@ -92,6 +103,11 @@ export const TurnOutline = memo(function TurnOutline({
             return (
               <button
                 key={turn.id}
+                ref={(el) => {
+                  itemRefs.current[turn.id] = el;
+                }}
+                data-testid={`outline-turn-${turn.id}`}
+                data-active={active ? "true" : "false"}
                 type="button"
                 onClick={() => onSelectTurn(turn)}
                 title={tooltip}

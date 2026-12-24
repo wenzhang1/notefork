@@ -1,6 +1,10 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
-import { resolveDispatchTarget } from "../lib/formatters";
+import {
+  formatFileAnnotationLabel,
+  parseFileTurnId,
+  resolveDispatchTarget,
+} from "../lib/formatters";
 import type {
   Annotation,
   Bookmark,
@@ -21,6 +25,7 @@ export interface DraftCommentsSidebarProps {
   onToggleDraftSelected?: (annotationId: string) => void;
   onToggleAllDraftsSelected?: (annotationIds: string[], selected: boolean) => void;
   activeTurnIndex?: number | null;
+  activeFileName?: string | null;
   totalDraftCount?: number;
   totalSentCount?: number;
   turnIndexById: Record<string, number>;
@@ -61,6 +66,7 @@ export const DraftCommentsSidebar = memo(function DraftCommentsSidebar({
   onToggleDraftSelected,
   onToggleAllDraftsSelected,
   activeTurnIndex = null,
+  activeFileName = null,
   totalDraftCount,
   totalSentCount,
   turnIndexById,
@@ -89,7 +95,7 @@ export const DraftCommentsSidebar = memo(function DraftCommentsSidebar({
   onOpenAccessibilitySettings,
   onDismissAccessibility,
 }: DraftCommentsSidebarProps) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const [extraNote, setExtraNote] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingBody, setEditingBody] = useState("");
@@ -160,6 +166,15 @@ export const DraftCommentsSidebar = memo(function DraftCommentsSidebar({
     Boolean(selectedSession) &&
     !isSending &&
     (selectedDraftCount > 0 || extraNote.trim().length > 0);
+
+  const formatTargetTag = (turnId: string): string => {
+    const fileRef = parseFileTurnId(turnId);
+    if (fileRef) {
+      return formatFileAnnotationLabel(fileRef, lang);
+    }
+    const turnNum = turnIndexById[turnId];
+    return turnNum !== undefined ? t("draft.turnTag", { index: turnNum }) : turnId;
+  };
 
   const commitEdit = (ann: Annotation) => {
     const trimmed = editingBody.trim();
@@ -249,9 +264,11 @@ export const DraftCommentsSidebar = memo(function DraftCommentsSidebar({
                   : "text-neutral-600 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100"
               }`}
             >
-              {activeTurnIndex !== null
-                ? t("draft.scopeTurn", { index: activeTurnIndex })
-                : t("draft.scopeTurnEmpty")}
+              {activeFileName
+                ? activeFileName
+                : activeTurnIndex !== null
+                  ? t("draft.scopeTurn", { index: activeTurnIndex })
+                  : t("draft.scopeTurnEmpty")}
             </button>
             <button
               type="button"
@@ -344,7 +361,6 @@ export const DraftCommentsSidebar = memo(function DraftCommentsSidebar({
               {bookmarks.map((bm) => {
                 const isActive = activeBookmarkId === bm.id;
                 const isEditingBm = editingBookmarkId === bm.id;
-                const turnNum = turnIndexById[bm.turn_id];
                 return (
                   <div
                     key={bm.id}
@@ -362,10 +378,8 @@ export const DraftCommentsSidebar = memo(function DraftCommentsSidebar({
                       <span className="inline-flex h-4 min-w-[18px] items-center justify-center rounded-full bg-blue-500/20 px-1 text-[10px] font-semibold text-blue-700 dark:text-blue-300">
                         ★
                       </span>
-                      <span className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400">
-                        {turnNum !== undefined
-                          ? t("draft.turnTag", { index: turnNum })
-                          : bm.turn_id}
+                      <span className="truncate text-[11px] font-medium text-neutral-500 dark:text-neutral-400">
+                        {formatTargetTag(bm.turn_id)}
                       </span>
                     </div>
 
@@ -496,16 +510,17 @@ export const DraftCommentsSidebar = memo(function DraftCommentsSidebar({
 
             {annotations.length === 0 ? (
               <div className="rounded-lg border border-dashed nf-border px-3 py-5 text-center text-xs leading-relaxed text-neutral-500">
-                {commentScope === "turn" && activeTurnIndex !== null
-                  ? t("draft.emptyThisTurn", { index: activeTurnIndex })
-                  : t("draft.empty")}
+                {commentScope === "turn" && activeFileName
+                  ? t("draft.emptyThisFile", { file: activeFileName })
+                  : commentScope === "turn" && activeTurnIndex !== null
+                    ? t("draft.emptyThisTurn", { index: activeTurnIndex })
+                    : t("draft.empty")}
               </div>
             ) : (
               annotations.map((ann, idx) => {
                 const isActive = activeAnnotationId === ann.id;
                 const isEditing = editingId === ann.id;
                 const isSelected = !uncheckedDraftIds?.has(ann.id);
-                const turnNum = turnIndexById[ann.turn_id];
                 const indexNum = idx + 1;
 
                 return (
@@ -540,10 +555,8 @@ export const DraftCommentsSidebar = memo(function DraftCommentsSidebar({
                       <span className="inline-flex h-4 min-w-[18px] items-center justify-center rounded-full bg-amber-500/20 px-1 text-[10px] font-semibold text-amber-800 dark:text-amber-300">
                         {indexNum}
                       </span>
-                      <span className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400">
-                        {turnNum !== undefined
-                          ? t("draft.turnTag", { index: turnNum })
-                          : ann.turn_id}
+                      <span className="truncate text-[11px] font-medium text-neutral-500 dark:text-neutral-400">
+                        {formatTargetTag(ann.turn_id)}
                       </span>
                     </div>
 
@@ -655,7 +668,6 @@ export const DraftCommentsSidebar = memo(function DraftCommentsSidebar({
                   <div className="space-y-2">
                     {sentAnnotations.map((ann) => {
                       const isActive = activeAnnotationId === ann.id;
-                      const turnNum = turnIndexById[ann.turn_id];
 
                       return (
                         <div
@@ -674,10 +686,8 @@ export const DraftCommentsSidebar = memo(function DraftCommentsSidebar({
                             <span className="inline-flex h-4 min-w-[18px] items-center justify-center rounded-full bg-emerald-500/20 px-1 text-[10px] font-semibold text-emerald-800 dark:text-emerald-300">
                               ✓
                             </span>
-                            <span className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400">
-                              {turnNum !== undefined
-                                ? t("draft.turnTag", { index: turnNum })
-                                : ann.turn_id}
+                            <span className="truncate text-[11px] font-medium text-neutral-500 dark:text-neutral-400">
+                              {formatTargetTag(ann.turn_id)}
                             </span>
                             <span className="ml-auto rounded-full bg-emerald-500/12 px-1.5 py-0.5 text-[9.5px] font-medium text-emerald-700 dark:text-emerald-300">
                               {t("draft.sentBadge")}

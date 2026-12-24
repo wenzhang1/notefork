@@ -1,4 +1,5 @@
 import type { Annotation } from "../types/domain";
+import { formatFileAnnotationLabel, parseFileTurnId } from "./formatters";
 
 export const DEFAULT_FEEDBACK_TEMPLATE_EN =
   "Please address the following inline review comments:\n\n{{items}}\n\n{{note}}";
@@ -44,9 +45,11 @@ function formatSingleAnnotation(
   turnIndexById: Record<string, number>,
   lang: "en" | "zh",
 ): string {
+  const fileRef = parseFileTurnId(ann.turn_id);
   const turnNum = turnIndexById[ann.turn_id];
-  const turnLabel =
-    turnNum !== undefined
+  const turnLabel = fileRef
+    ? formatFileAnnotationLabel(fileRef, lang)
+    : turnNum !== undefined
       ? lang === "zh"
         ? `第 ${turnNum} 轮`
         : `Turn #${turnNum}`

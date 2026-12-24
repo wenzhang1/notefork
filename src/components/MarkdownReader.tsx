@@ -9,7 +9,7 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeHighlight from "rehype-highlight";
 import { useI18n } from "../i18n";
@@ -23,16 +23,18 @@ import {
 import {
   computeCachePercent,
   formatTokens,
+  parseMarkdownLink,
   sortDraftAnnotations,
   stableTextHash,
   summarizeTurnPrompt,
-  toSubscriptNumber,
 } from "../lib/formatters";
 import { tauriApi } from "../lib/tauriApi";
 import { CommentPopover } from "./CommentPopover";
 import type {
   Annotation,
   Bookmark,
+  ModifiedFileSummary,
+  OpenLocalFileOptions,
   SessionSummary,
   ToolCallSummary,
   Turn,
@@ -53,6 +55,8 @@ export interface MarkdownReaderProps {
   activeAnnotationId: string | null;
   activeBookmarkId?: string | null;
   autoExpandOnScroll?: boolean;
+  closePopoverOnOutsideClick?: boolean;
+  findQuery?: string;
   scrollRequestNonce?: number;
   isLoading?: boolean;
   onCreateAnnotation: (anchor: TextAnchor, body: string) => void;
@@ -65,6 +69,13 @@ export interface MarkdownReaderProps {
   onLoadNewerTurns?: () => void;
   onJumpToLatest?: () => void;
   onLoadTurnSteps?: (turnId: string) => Promise<void>;
+  onOpenExternalUrl?: (url: string) => void;
+  onOpenLocalFile?: (
+    path: string,
+    lineStart?: number,
+    lineEnd?: number,
+    options?: OpenLocalFileOptions,
+  ) => void;
   onPopoverOpenChange?: (open: boolean) => void;
   scrollContainerRef?: RefObject<HTMLDivElement | null>;
 }
@@ -142,11 +153,46 @@ function buildRenderGroups(turn: Turn): RenderGroup[] {
   return groups;
 }
 
+function extractCodeBlockMeta(children: ReactNode): { language: string; lineCount: number } {
+  let language = "";
+  let text = "";
+
+  const walk = (node: ReactNode): void => {
+    if (typeof node === "string" || typeof node === "number") {
+      text += String(node);
+      return;
+    }
+    if (Array.isArray(node)) {
+      node.forEach(walk);
+      return;
+    }
+    if (node && typeof node === "object" && "props" in node) {
+      const props = (node as { props?: { className?: string; children?: ReactNode } }).props;
+      if (!language && typeof props?.className === "string") {
+        const match = /language-([\w+-]+)/i.exec(props.className);
+        if (match) {
+          language = match[1].toLowerCase();
+        }
+      }
+      if (props?.children !== undefined) {
+        walk(props.children);
+      }
+    }
+  };
+
+  walk(children);
+  const normalized = text.replace(/\r\n/g, "\n").replace(/\n$/, "");
+  const lineCount = normalized.length === 0 ? 1 : normalized.split("\n").length;
+  return { language, lineCount };
+}
+
 function CodeBlock({ children }: { children?: ReactNode }) {
   const { t } = useI18n();
   const [copied, setCopied] = useState(false);
   const preRef = useRef<HTMLPreElement | null>(null);
   const timerRef = useRef<number | null>(null);
+
+  const { language, lineCount } = useMemo(() => extractCodeBlockMeta(children), [children]);
 
   useEffect(() => {
     return () => {
@@ -171,57 +217,180 @@ function CodeBlock({ children }: { children?: ReactNode }) {
   };
 
   return (
-    <div className="my-3 overflow-hidden rounded-lg border nf-border">
+    <div
+      className="nf-code-surface my-3 overflow-hidden rounded-lg border"
+      style={{ borderColor: "var(--nf-code-border)" }}
+    >
       <div
         data-nf-ignore-anchor="true"
-        className="flex items-center justify-end border-b nf-border px-2.5 py-1"
-        style={{ background: "var(--nf-code-header)" }}
+        className="flex items-center justify-between border-b px-2.5 py-1"
+        style={{
+          background: "var(--nf-code-header)",
+          borderColor: "var(--nf-code-border)",
+        }}
       >
+        <span className="font-mono text-[10px] font-medium uppercase tracking-wide opacity-60">
+          {language || "code"}
+        </span>
         <button
           type="button"
           data-nf-ignore-anchor="true"
           onClick={handleCopy}
-          className="rounded px-1.5 py-0.5 text-[10.5px] font-medium text-neutral-600 transition-colors hover:bg-black/[0.06] dark:text-neutral-300 dark:hover:bg-white/[0.1]"
+          className="rounded px-1.5 py-0.5 text-[10.5px] font-medium opacity-75 transition-opacity hover:opacity-100"
         >
           {copied ? t("reader.copied") : t("reader.copyCode")}
         </button>
       </div>
-      <pre ref={preRef}>{children}</pre>
+      <div className="flex overflow-x-auto" style={{ background: "var(--nf-code-bg)" }}>
+        <div
+          aria-hidden="true"
+          data-nf-ignore-anchor="true"
+          data-testid="codeblock-line-numbers"
+          className="nf-code-gutter shrink-0 select-none px-2.5 py-[0.85rem] text-right font-mono text-[12.5px] leading-[1.55]"
+        >
+          {Array.from({ length: lineCount }, (_, idx) => (
+            <div key={idx}>{idx + 1}</div>
+          ))}
+        </div>
+        <pre ref={preRef} className="min-w-0 flex-1 !bg-transparent">
+          {children}
+        </pre>
+      </div>
     </div>
   );
 }
 
-const MarkdownContent = memo(function MarkdownContent({ text }: { text: string }) {
+function safeMarkdownUrlTransform(url: string): string {
+  const trimmed = url.trim();
+  if (/^(javascript|vbscript|data):/i.test(trimmed)) {
+    return "";
+  }
+  return trimmed;
+}
+
+const MarkdownContent = memo(function MarkdownContent({
+  text,
+  onOpenExternalUrl,
+  onOpenLocalFile,
+}: {
+  text: string;
+  onOpenExternalUrl?: (url: string) => void;
+  onOpenLocalFile?: (
+    path: string,
+    lineStart?: number,
+    lineEnd?: number,
+    options?: OpenLocalFileOptions,
+  ) => void;
+}) {
+  const onOpenExternalUrlRef = useRef(onOpenExternalUrl);
+  const onOpenLocalFileRef = useRef(onOpenLocalFile);
+  onOpenExternalUrlRef.current = onOpenExternalUrl;
+  onOpenLocalFileRef.current = onOpenLocalFile;
+
+  const components = useMemo<Components>(
+    () => ({
+      pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
+      a: ({ href, children, node: _node, ...rest }) => {
+        const parsed = parseMarkdownLink(href);
+        const isExternal = parsed?.kind === "external";
+        const isFile = parsed?.kind === "file";
+        const title = isExternal
+          ? parsed.url
+          : isFile
+            ? parsed.path
+            : rest.title;
+        return (
+          <a
+            {...rest}
+            href={href}
+            title={title}
+            data-link-kind={parsed?.kind ?? "unknown"}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              if (!parsed) {
+                return;
+              }
+              if (parsed.kind === "external") {
+                onOpenExternalUrlRef.current?.(parsed.url);
+              } else if (parsed.kind === "file") {
+                onOpenLocalFileRef.current?.(
+                  parsed.path,
+                  parsed.lineStart,
+                  parsed.lineEnd,
+                );
+              }
+            }}
+            className="cursor-pointer underline decoration-blue-500/50 underline-offset-2 hover:text-blue-600 hover:decoration-blue-500 dark:hover:text-blue-400"
+          >
+            {children}
+            {isExternal && (
+              <span
+                aria-hidden="true"
+                data-nf-ignore-anchor="true"
+                className="ml-0.5 inline-block text-[10px] opacity-65"
+              >
+                ↗
+              </span>
+            )}
+          </a>
+        );
+      },
+    }),
+    [],
+  );
+
   return (
     <ReactMarkdown
       remarkPlugins={[remarkGfm]}
       rehypePlugins={[rehypeHighlight]}
-      components={{
-        pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
-      }}
+      urlTransform={safeMarkdownUrlTransform}
+      components={components}
     >
       {text}
     </ReactMarkdown>
   );
 });
 
+const READER_SPLIT_TEXT_NODES = new WeakSet<Text>();
+
 function clearHighlights(container: HTMLElement) {
   const badges = container.querySelectorAll("sup[data-nf-badge]");
   badges.forEach((badge) => badge.remove());
 
   const marks = container.querySelectorAll("mark[data-nf-mark]");
+  if (marks.length === 0) {
+    return;
+  }
+  const touchedParents = new Set<Node>();
   marks.forEach((mark) => {
     const parent = mark.parentNode;
     if (!parent) {
       return;
     }
+    touchedParents.add(parent);
     while (mark.firstChild) {
       parent.insertBefore(mark.firstChild, mark);
     }
     parent.removeChild(mark);
   });
 
-  container.normalize();
+  touchedParents.forEach((parent) => {
+    let child = parent.firstChild;
+    while (child) {
+      const next = child.nextSibling;
+      if (
+        child.nodeType === Node.TEXT_NODE &&
+        READER_SPLIT_TEXT_NODES.has(child as Text) &&
+        child.previousSibling?.nodeType === Node.TEXT_NODE
+      ) {
+        (child.previousSibling as Text).appendData((child as Text).data);
+        READER_SPLIT_TEXT_NODES.delete(child as Text);
+        parent.removeChild(child);
+      }
+      child = next;
+    }
+  });
 }
 
 interface TextSegment {
@@ -285,7 +454,22 @@ function collectTextSegments(container: HTMLElement): TextSegment[] {
   return segments;
 }
 
-type HighlightVariant = "draft" | "sent" | "bookmark";
+type HighlightVariant = "draft" | "sent" | "bookmark" | "pending";
+
+const READER_STRUCTURAL_CONTAINERS = new Set([
+  "UL",
+  "OL",
+  "TABLE",
+  "THEAD",
+  "TBODY",
+  "TFOOT",
+  "TR",
+  "DL",
+  "DIV",
+  "SECTION",
+  "ARTICLE",
+  "BLOCKQUOTE",
+]);
 
 function applyHighlightRange(
   container: HTMLElement,
@@ -317,12 +501,22 @@ function applyHighlightRange(
       continue;
     }
 
+    const sliceText = seg.node.data.slice(localStart, localEnd);
+    const parentTag = seg.node.parentElement?.tagName ?? "";
+    if (
+      sliceText.trim().length === 0 &&
+      (sliceText.includes("\n") || READER_STRUCTURAL_CONTAINERS.has(parentTag))
+    ) {
+      continue;
+    }
+
     let targetNode = seg.node;
     if (localEnd < targetNode.data.length) {
-      targetNode.splitText(localEnd);
+      READER_SPLIT_TEXT_NODES.add(targetNode.splitText(localEnd));
     }
     if (localStart > 0) {
       targetNode = targetNode.splitText(localStart);
+      READER_SPLIT_TEXT_NODES.add(targetNode);
     }
 
     const mark = container.ownerDocument.createElement("mark");
@@ -331,16 +525,20 @@ function applyHighlightRange(
       mark.setAttribute("data-nf-status", variant);
     }
     const baseClass =
-      variant === "sent"
-        ? "nf-highlight nf-highlight-sent"
-        : variant === "bookmark"
-          ? "nf-highlight nf-highlight-bookmark"
-          : "nf-highlight";
+      variant === "pending"
+        ? "nf-highlight nf-highlight-pending"
+        : variant === "sent"
+          ? "nf-highlight nf-highlight-sent"
+          : variant === "bookmark"
+            ? "nf-highlight nf-highlight-bookmark"
+            : "nf-highlight";
     mark.className = isActive ? `${baseClass} nf-highlight-active` : baseClass;
-    mark.addEventListener("click", (e) => {
-      e.stopPropagation();
-      onSelect(itemId);
-    });
+    if (variant !== "pending") {
+      mark.addEventListener("click", (e) => {
+        e.stopPropagation();
+        onSelect(itemId);
+      });
+    }
 
     targetNode.parentNode?.insertBefore(mark, targetNode);
     mark.appendChild(targetNode);
@@ -351,7 +549,7 @@ function applyHighlightRange(
     firstMark = mark;
   }
 
-  if (lastMark) {
+  if (lastMark && variant !== "pending") {
     const badge = container.ownerDocument.createElement("sup");
     badge.setAttribute("data-nf-badge", itemId);
     badge.className =
@@ -365,7 +563,7 @@ function applyHighlightRange(
         ? "✓"
         : variant === "bookmark"
           ? "★"
-          : toSubscriptNumber(displayNumber ?? 1);
+          : String(displayNumber ?? 1);
     badge.addEventListener("click", (e) => {
       e.stopPropagation();
       onSelect(itemId);
@@ -382,6 +580,7 @@ interface HighlightableProseBlockProps {
   isIntermediate: boolean;
   annotations: Annotation[];
   bookmarks: Bookmark[];
+  pendingAnchor: TextAnchor | null;
   annotationNumberById: Record<string, number>;
   activeAnnotationId: string | null;
   activeBookmarkId: string | null;
@@ -389,6 +588,13 @@ interface HighlightableProseBlockProps {
   onSelectAnnotation: (annotationId: string) => void;
   onSelectBookmark?: (bookmarkId: string) => void;
   onSelectionCapture: (container: HTMLElement, turnId: string) => void;
+  onOpenExternalUrl?: (url: string) => void;
+  onOpenLocalFile?: (
+    path: string,
+    lineStart?: number,
+    lineEnd?: number,
+    options?: OpenLocalFileOptions,
+  ) => void;
 }
 
 const HighlightableProseBlock = memo(function HighlightableProseBlock({
@@ -397,6 +603,7 @@ const HighlightableProseBlock = memo(function HighlightableProseBlock({
   isIntermediate,
   annotations,
   bookmarks,
+  pendingAnchor,
   annotationNumberById,
   activeAnnotationId,
   activeBookmarkId,
@@ -404,6 +611,8 @@ const HighlightableProseBlock = memo(function HighlightableProseBlock({
   onSelectAnnotation,
   onSelectBookmark,
   onSelectionCapture,
+  onOpenExternalUrl,
+  onOpenLocalFile,
 }: HighlightableProseBlockProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const contentHash = useMemo(() => stableTextHash(text), [text]);
@@ -425,6 +634,18 @@ const HighlightableProseBlock = memo(function HighlightableProseBlock({
     };
 
     const candidates: HighlightCandidate[] = [];
+    if (pendingAnchor) {
+      const match = resolveAnchorRange(turnText, pendingAnchor);
+      if (match && match.start >= blockBase && match.end <= blockEnd) {
+        candidates.push({
+          id: "__pending__",
+          variant: "pending",
+          priority: -1,
+          start: match.start - blockBase,
+          end: match.end - blockBase,
+        });
+      }
+    }
     for (const ann of annotations) {
       const match = resolveAnchorRange(turnText, ann);
       if (!match || match.start < blockBase || match.end > blockEnd) {
@@ -514,6 +735,7 @@ const HighlightableProseBlock = memo(function HighlightableProseBlock({
     turnId,
     annotations,
     bookmarks,
+    pendingAnchor,
     annotationNumberById,
     activeAnnotationId,
     activeBookmarkId,
@@ -539,7 +761,11 @@ const HighlightableProseBlock = memo(function HighlightableProseBlock({
           : "nf-prose"
       }
     >
-      <MarkdownContent text={text} />
+      <MarkdownContent
+        text={text}
+        onOpenExternalUrl={onOpenExternalUrl}
+        onOpenLocalFile={onOpenLocalFile}
+      />
     </div>
   );
 });
@@ -801,12 +1027,149 @@ const TurnUserImages = memo(function TurnUserImages({
   );
 });
 
+const TurnModifiedFilesCard = memo(function TurnModifiedFilesCard({
+  turnId,
+  turnIndex,
+  files,
+  onOpenLocalFile,
+}: {
+  turnId: string;
+  turnIndex: number;
+  files: ModifiedFileSummary[];
+  onOpenLocalFile?: (
+    path: string,
+    lineStart?: number,
+    lineEnd?: number,
+    options?: OpenLocalFileOptions,
+  ) => void;
+}) {
+  const { t } = useI18n();
+  const [expanded, setExpanded] = useState(false);
+
+  const totalAdded = files.reduce((sum, f) => sum + f.added_lines, 0);
+  const totalRemoved = files.reduce((sum, f) => sum + f.removed_lines, 0);
+  const label =
+    files.length === 1
+      ? t("reader.filesChangedSingle")
+      : t("reader.filesChangedPlural", { count: files.length });
+
+  return (
+    <div
+      data-testid={`turn-modified-files-${turnId}`}
+      className="mt-4 overflow-hidden rounded-xl border nf-border bg-black/[0.025] dark:bg-white/[0.035]"
+    >
+      <div className="flex items-center justify-between gap-2 px-3 py-2">
+        <button
+          type="button"
+          aria-expanded={expanded}
+          data-testid={`turn-modified-files-toggle-${turnId}`}
+          onClick={() => setExpanded((prev) => !prev)}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left text-xs"
+        >
+          <span className="font-medium text-neutral-700 dark:text-neutral-200">
+            {label}
+          </span>
+          {(totalAdded > 0 || totalRemoved > 0) && (
+            <span className="flex items-center gap-1 font-mono text-[11px] font-semibold">
+              {totalAdded > 0 && (
+                <span className="text-emerald-600 dark:text-emerald-400">
+                  +{totalAdded}
+                </span>
+              )}
+              {totalRemoved > 0 && (
+                <span className="text-red-600 dark:text-red-400">
+                  -{totalRemoved}
+                </span>
+              )}
+            </span>
+          )}
+          <span
+            aria-hidden="true"
+            className="text-[11px] text-neutral-400 transition-transform"
+          >
+            {expanded ? "▾" : "▸"}
+          </span>
+        </button>
+
+        {onOpenLocalFile && files.length > 0 && (
+          <button
+            type="button"
+            data-testid={`turn-modified-files-review-${turnId}`}
+            onClick={() => {
+              setExpanded(true);
+              const first = files[0];
+              onOpenLocalFile(first.path, undefined, undefined, {
+                turnDiff: first.diff_preview ?? null,
+                turnIndex,
+                preferredMode: "diff",
+              });
+            }}
+            className="shrink-0 rounded-lg border nf-border bg-white/80 px-2.5 py-1 text-[11px] font-medium text-neutral-700 transition-colors hover:bg-white hover:text-neutral-950 dark:bg-neutral-800/80 dark:text-neutral-200 dark:hover:bg-neutral-800"
+          >
+            {t("reader.reviewFiles")}
+          </button>
+        )}
+      </div>
+
+      {expanded && (
+        <div className="divide-y divide-black/[0.05] border-t nf-border dark:divide-white/[0.06]">
+          {files.map((file) => {
+            const badge =
+              file.kind === "created"
+                ? { text: "A", cls: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300" }
+                : file.kind === "deleted"
+                  ? { text: "D", cls: "bg-red-500/15 text-red-700 dark:text-red-300" }
+                  : { text: "M", cls: "bg-blue-500/15 text-blue-700 dark:text-blue-300" };
+            return (
+              <button
+                key={file.path}
+                type="button"
+                data-testid={`modified-file-item-${file.display_path}`}
+                onClick={() =>
+                  onOpenLocalFile?.(file.path, undefined, undefined, {
+                    turnDiff: file.diff_preview ?? null,
+                    turnIndex,
+                    preferredMode: "diff",
+                  })
+                }
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs transition-colors hover:bg-black/[0.035] dark:hover:bg-white/[0.05]"
+              >
+                <span
+                  className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded font-mono text-[9.5px] font-bold ${badge.cls}`}
+                >
+                  {badge.text}
+                </span>
+                <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-neutral-700 dark:text-neutral-200">
+                  {file.display_path}
+                </span>
+                <span className="flex shrink-0 items-center gap-1 font-mono text-[10.5px] font-medium">
+                  {file.added_lines > 0 && (
+                    <span className="text-emerald-600 dark:text-emerald-400">
+                      +{file.added_lines}
+                    </span>
+                  )}
+                  {file.removed_lines > 0 && (
+                    <span className="text-red-600 dark:text-red-400">
+                      -{file.removed_lines}
+                    </span>
+                  )}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+});
+
 interface TurnArticleProps {
   turn: Turn;
   isExpanded: boolean;
   onToggleExpand: (turnId: string) => void;
   turnAnnotations: Annotation[];
   turnBookmarks: Bookmark[];
+  pendingAnchor: TextAnchor | null;
   annotationNumberById: Record<string, number>;
   activeAnnotationId: string | null;
   activeBookmarkId: string | null;
@@ -818,6 +1181,13 @@ interface TurnArticleProps {
   onOpenBranchModal: (turn: Turn) => void;
   onLoadTurnSteps?: (turnId: string) => Promise<void>;
   onOpenImagePreview: (src: string, name: string) => void;
+  onOpenExternalUrl?: (url: string) => void;
+  onOpenLocalFile?: (
+    path: string,
+    lineStart?: number,
+    lineEnd?: number,
+    options?: OpenLocalFileOptions,
+  ) => void;
 }
 
 const TurnArticle = memo(function TurnArticle({
@@ -826,6 +1196,7 @@ const TurnArticle = memo(function TurnArticle({
   onToggleExpand,
   turnAnnotations,
   turnBookmarks,
+  pendingAnchor,
   annotationNumberById,
   activeAnnotationId,
   activeBookmarkId,
@@ -837,6 +1208,8 @@ const TurnArticle = memo(function TurnArticle({
   onOpenBranchModal,
   onLoadTurnSteps,
   onOpenImagePreview,
+  onOpenExternalUrl,
+  onOpenLocalFile,
 }: TurnArticleProps) {
   const { t } = useI18n();
   const groups = useMemo(
@@ -1018,6 +1391,7 @@ const TurnArticle = memo(function TurnArticle({
                 isIntermediate={group.isIntermediate}
                 annotations={turnAnnotations}
                 bookmarks={turnBookmarks}
+                pendingAnchor={pendingAnchor}
                 annotationNumberById={annotationNumberById}
                 activeAnnotationId={activeAnnotationId}
                 activeBookmarkId={activeBookmarkId}
@@ -1025,10 +1399,21 @@ const TurnArticle = memo(function TurnArticle({
                 onSelectAnnotation={onSelectAnnotation}
                 onSelectBookmark={onSelectBookmark}
                 onSelectionCapture={onSelectionCapture}
+                onOpenExternalUrl={onOpenExternalUrl}
+                onOpenLocalFile={onOpenLocalFile}
               />
             ),
           )}
           </div>
+
+          {turn.modified_files && turn.modified_files.length > 0 && (
+            <TurnModifiedFilesCard
+              turnId={turn.id}
+              turnIndex={turn.index}
+              files={turn.modified_files}
+              onOpenLocalFile={onOpenLocalFile}
+            />
+          )}
         </>
       )}
     </article>
@@ -1052,6 +1437,8 @@ export const MarkdownReader = memo(function MarkdownReader({
   activeAnnotationId,
   activeBookmarkId = null,
   autoExpandOnScroll = false,
+  closePopoverOnOutsideClick = false,
+  findQuery = "",
   scrollRequestNonce = 0,
   isLoading = false,
   onCreateAnnotation,
@@ -1064,6 +1451,8 @@ export const MarkdownReader = memo(function MarkdownReader({
   onLoadNewerTurns,
   onJumpToLatest,
   onLoadTurnSteps,
+  onOpenExternalUrl,
+  onOpenLocalFile,
   onPopoverOpenChange,
   scrollContainerRef,
 }: MarkdownReaderProps) {
@@ -1321,17 +1710,24 @@ export const MarkdownReader = memo(function MarkdownReader({
           if (articles.length === 0) {
             return;
           }
+          const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
           let candidateId: string | null = null;
-          for (const article of articles) {
-            const rect = article.getBoundingClientRect();
-            const turnId = article.id.slice("turn-".length);
-            if (!candidateId) {
-              candidateId = turnId;
-            }
-            if (rect.top <= anchorY) {
-              candidateId = turnId;
-            } else {
-              break;
+          if (!hasEarlierTurns && el.scrollTop <= 16) {
+            candidateId = articles[0].id.slice("turn-".length);
+          } else if (!hasLaterTurns && distFromBottom <= 24) {
+            candidateId = articles[articles.length - 1].id.slice("turn-".length);
+          } else {
+            for (const article of articles) {
+              const rect = article.getBoundingClientRect();
+              const turnId = article.id.slice("turn-".length);
+              if (!candidateId) {
+                candidateId = turnId;
+              }
+              if (rect.top <= anchorY) {
+                candidateId = turnId;
+              } else {
+                break;
+              }
             }
           }
           if (candidateId && candidateId !== activeTurnIdRef.current) {
@@ -1367,6 +1763,26 @@ export const MarkdownReader = memo(function MarkdownReader({
       onLoadNewerTurns,
     ],
   );
+
+  const normalizedFindQuery = findQuery.trim().toLowerCase();
+  const findExpandedTurnIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!normalizedFindQuery) {
+      return ids;
+    }
+    for (const turn of turns) {
+      if (ids.size >= 20) {
+        break;
+      }
+      if (
+        turn.user_text.toLowerCase().includes(normalizedFindQuery) ||
+        turn.assistant_markdown.toLowerCase().includes(normalizedFindQuery)
+      ) {
+        ids.add(turn.id);
+      }
+    }
+    return ids;
+  }, [turns, normalizedFindQuery]);
 
   const windowFirstIndex = turns[0]?.index ?? 0;
   const windowLastIndex = turns[turns.length - 1]?.index ?? 0;
@@ -1422,7 +1838,8 @@ export const MarkdownReader = memo(function MarkdownReader({
               const turnAnnotations = annotationsByTurn[turn.id] ?? EMPTY_ANNOTATIONS;
               const turnBookmarks = bookmarksByTurn[turn.id] ?? EMPTY_BOOKMARKS;
               const isExpanded =
-                turnOpenOverrides[turn.id] ?? turn.id === latestTurnId;
+                findExpandedTurnIds.has(turn.id) ||
+                (turnOpenOverrides[turn.id] ?? turn.id === latestTurnId);
 
               return (
                 <TurnArticle
@@ -1432,6 +1849,11 @@ export const MarkdownReader = memo(function MarkdownReader({
                   onToggleExpand={handleToggleTurnExpand}
                   turnAnnotations={turnAnnotations}
                   turnBookmarks={turnBookmarks}
+                  pendingAnchor={
+                    pendingSelection?.anchor.turn_id === turn.id
+                      ? pendingSelection.anchor
+                      : null
+                  }
                   annotationNumberById={annotationNumberById}
                   activeAnnotationId={activeAnnotationId}
                   activeBookmarkId={activeBookmarkId}
@@ -1443,6 +1865,8 @@ export const MarkdownReader = memo(function MarkdownReader({
                   onOpenBranchModal={onOpenBranchModal}
                   onLoadTurnSteps={onLoadTurnSteps}
                   onOpenImagePreview={handleOpenImagePreview}
+                  onOpenExternalUrl={onOpenExternalUrl}
+                  onOpenLocalFile={onOpenLocalFile}
                 />
               );
             })}
@@ -1491,6 +1915,7 @@ export const MarkdownReader = memo(function MarkdownReader({
           mode="add"
           quote={pendingSelection.anchor.quote}
           position={pendingSelection.position}
+          closeOnOutsideClick={closePopoverOnOutsideClick}
           onSave={handleSaveComment}
           onSaveBookmark={onCreateBookmark ? handleSaveBookmark : undefined}
           onCancel={handleCancelComment}

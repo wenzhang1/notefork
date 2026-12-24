@@ -14,7 +14,8 @@ use uuid::Uuid;
 
 use crate::adapters::{
     atomic_write, extract_headings, file_mtime_rfc3339, parse_complete_lines,
-    read_bounded_head_tail, truncate_chars, AdapterError, ForkedSessionResult, Result,
+    read_bounded_head_tail, truncate_chars, AdapterError, FileChangeTracker, ForkedSessionResult,
+    Result,
 };
 use crate::models::{
     AssistantBlock, HarnessKind, SessionSummary, ToolCallSummary, Turn, TurnStepsPayload,
@@ -80,6 +81,7 @@ struct StreamWorkingTurn {
     thinking_parts: Vec<String>,
     tool_calls: Vec<ToolCallSummary>,
     tool_call_locs: HashMap<String, (usize, usize)>,
+    file_changes: FileChangeTracker,
     thinking_count: usize,
     tool_call_count: usize,
     /// Index into `assistant_blocks` after the last tool call (tracks `is_intermediate` even when tool calls are skipped lazily).
@@ -162,6 +164,7 @@ impl StreamWorkingTurn {
             headings,
             thinking,
             tool_calls,
+            modified_files: self.file_changes.clone().into_vec(),
             timestamp: self.timestamp.clone(),
             last_context_tokens: self.last_context_tokens,
             last_cache_read_tokens: self.last_cache_read_tokens,
@@ -718,11 +721,31 @@ pub fn parse_codex_indexed_incremental(
                     && memmem::find(trimmed, b"\"type\":\"function_call\"").is_some())
             {
                 if cursor.pending_preamble_start.is_none() {
+                    let cwd_snapshot = cursor.latest_cwd.clone().unwrap_or_default();
                     if let Some(current) = cursor.turns.last_mut() {
                         current.tool_call_count += 1;
                         current.last_tool_block_pos = Some(current.assistant_blocks.len());
                         current.byte_end = line_end;
                         current.native_anchor_id = format!("line-{idx}");
+                        if memmem::find(trimmed, b"apply_patch").is_some()
+                            || memmem::find(trimmed, b"write_file").is_some()
+                            || memmem::find(trimmed, b"edit_file").is_some()
+                        {
+                            if let Ok(rec) = serde_json::from_slice::<Value>(trimmed) {
+                                if let Some(payload) = rec.get("payload") {
+                                    let name = payload
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default();
+                                    let raw_args = payload
+                                        .get("input")
+                                        .or_else(|| payload.get("arguments"));
+                                    current
+                                        .file_changes
+                                        .record_tool_call(name, raw_args, &cwd_snapshot);
+                                }
+                            }
+                        }
                     }
                 }
                 continue;
@@ -857,6 +880,7 @@ pub fn parse_codex_indexed_incremental(
                                     thinking_parts: Vec::new(),
                                     tool_calls: Vec::new(),
                                     tool_call_locs: HashMap::new(),
+                                    file_changes: FileChangeTracker::default(),
                                     thinking_count: 0,
                                     tool_call_count: 0,
                                     last_tool_block_pos: None,
@@ -1078,6 +1102,7 @@ fn apply_inline_step_value(
     if cursor.pending_preamble_start.is_some() {
         return;
     }
+    let cwd_snapshot = cursor.latest_cwd.clone().unwrap_or_default();
     let Some(current) = cursor.turns.last_mut() else {
         return;
     };
@@ -1111,8 +1136,11 @@ fn apply_inline_step_value(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
-            let input_summary =
-                summarize_value(payload.get("input").or_else(|| payload.get("arguments")));
+            let raw_args = payload.get("input").or_else(|| payload.get("arguments"));
+            let input_summary = summarize_value(raw_args);
+            current
+                .file_changes
+                .record_tool_call(&name, raw_args, &cwd_snapshot);
             let tool_call = ToolCallSummary {
                 id: id.clone(),
                 name,
@@ -1738,6 +1766,7 @@ struct WorkingTurn {
     thinking_parts: Vec<String>,
     tool_calls: Vec<ToolCallSummary>,
     tool_call_locs: HashMap<String, (usize, usize)>,
+    file_changes: FileChangeTracker,
     timestamp: String,
     last_context_tokens: Option<u64>,
     last_cache_read_tokens: Option<u64>,
@@ -1817,6 +1846,7 @@ impl WorkingTurn {
             headings,
             thinking,
             tool_calls: self.tool_calls,
+            modified_files: self.file_changes.into_vec(),
             timestamp: self.timestamp,
             last_context_tokens: self.last_context_tokens,
             last_cache_read_tokens: self.last_cache_read_tokens,
@@ -1950,6 +1980,7 @@ fn analyze_records(records: &[Value]) -> Analysis {
                                     thinking_parts: Vec::new(),
                                     tool_calls: Vec::new(),
                                     tool_call_locs: HashMap::new(),
+                                    file_changes: FileChangeTracker::default(),
                                     timestamp,
                                     last_context_tokens: None,
                                     last_cache_read_tokens: None,
@@ -2159,7 +2190,9 @@ fn append_tool_call(turn: &mut WorkingTurn, payload: &Value) {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let input_summary = summarize_value(payload.get("input").or_else(|| payload.get("arguments")));
+    let raw_args = payload.get("input").or_else(|| payload.get("arguments"));
+    let input_summary = summarize_value(raw_args);
+    turn.file_changes.record_tool_call(&name, raw_args, "");
 
     let tool_call = ToolCallSummary {
         id: id.clone(),

@@ -282,3 +282,132 @@ export function stableTextHash(text: string): string {
   }
   return `${text.length}-${(hash >>> 0).toString(36)}`;
 }
+
+export const FILE_TURN_ID_PREFIX = "file:";
+
+export interface ParsedFileTurnId {
+  path: string;
+  fileName: string;
+  lineStart?: number;
+  lineEnd?: number;
+}
+
+export function makeFileTurnId(
+  path: string,
+  lineStart?: number | null,
+  lineEnd?: number | null,
+): string {
+  const clean = path.trim();
+  if (lineStart && lineStart > 0) {
+    if (lineEnd && lineEnd > lineStart) {
+      return `${FILE_TURN_ID_PREFIX}${clean}#L${lineStart}-L${lineEnd}`;
+    }
+    return `${FILE_TURN_ID_PREFIX}${clean}#L${lineStart}`;
+  }
+  return `${FILE_TURN_ID_PREFIX}${clean}`;
+}
+
+export function parseFileTurnId(turnId: string): ParsedFileTurnId | null {
+  if (!turnId.startsWith(FILE_TURN_ID_PREFIX)) {
+    return null;
+  }
+  const body = turnId.slice(FILE_TURN_ID_PREFIX.length);
+  const hashIdx = body.lastIndexOf("#L");
+  let path = body;
+  let lineStart: number | undefined;
+  let lineEnd: number | undefined;
+  if (hashIdx > 0) {
+    const frag = body.slice(hashIdx + 2);
+    const match = /^(\d+)(?:-L?(\d+))?$/i.exec(frag);
+    if (match) {
+      path = body.slice(0, hashIdx);
+      lineStart = Number(match[1]);
+      if (match[2]) {
+        lineEnd = Number(match[2]);
+      }
+    }
+  }
+  const normalized = path.replace(/\\/g, "/");
+  const fileName = normalized.split("/").pop() || normalized;
+  return { path, fileName, lineStart, lineEnd };
+}
+
+export function formatFileAnnotationLabel(
+  parsed: ParsedFileTurnId,
+  lang: "en" | "zh",
+): string {
+  if (parsed.lineStart) {
+    const range =
+      parsed.lineEnd && parsed.lineEnd > parsed.lineStart
+        ? `${parsed.lineStart}-${parsed.lineEnd}`
+        : `${parsed.lineStart}`;
+    return lang === "zh"
+      ? `${parsed.fileName} 第 ${range} 行`
+      : `${parsed.fileName}:L${range}`;
+  }
+  return parsed.fileName;
+}
+
+export type ParsedMarkdownLink =
+  | { kind: "external"; url: string }
+  | { kind: "file"; path: string; lineStart?: number; lineEnd?: number }
+  | { kind: "hash"; hash: string };
+
+export function parseMarkdownLink(rawHref: string | undefined): ParsedMarkdownLink | null {
+  if (!rawHref) {
+    return null;
+  }
+  const href = rawHref.trim();
+  if (!href) {
+    return null;
+  }
+  if (/^https?:\/\//i.test(href)) {
+    return { kind: "external", url: href };
+  }
+  if (href.startsWith("#")) {
+    return { kind: "hash", hash: href };
+  }
+  if (/^(mailto:|tel:|javascript:|data:)/i.test(href)) {
+    return null;
+  }
+
+  let body = href;
+  if (/^file:\/\//i.test(body)) {
+    body = body.replace(/^file:\/\//i, "");
+  }
+  let lineStart: number | undefined;
+  let lineEnd: number | undefined;
+  const hashIdx = body.lastIndexOf("#");
+  if (hashIdx > 0) {
+    const frag = body.slice(hashIdx + 1);
+    const match = /^L?(\d+)(?:-L?(\d+))?$/i.exec(frag);
+    if (match) {
+      lineStart = Number(match[1]);
+      if (match[2]) {
+        lineEnd = Number(match[2]);
+      }
+    }
+    body = body.slice(0, hashIdx);
+  } else {
+    // Handle `path/to/file.ts:42` or `path/to/file.ts:42-50`
+    const colonMatch = /:(\d+)(?:-(\d+))?$/.exec(body);
+    if (colonMatch) {
+      lineStart = Number(colonMatch[1]);
+      if (colonMatch[2]) {
+        lineEnd = Number(colonMatch[2]);
+      }
+      body = body.slice(0, colonMatch.index);
+    }
+  }
+
+  try {
+    body = decodeURIComponent(body);
+  } catch {
+    // Keep raw path if percent-encoding is malformed.
+  }
+
+  if (!body) {
+    return null;
+  }
+  return { kind: "file", path: body, lineStart, lineEnd };
+}

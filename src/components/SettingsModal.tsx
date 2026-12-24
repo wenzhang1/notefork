@@ -1,6 +1,15 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { normalizeLang, useI18n } from "../i18n";
 import {
+  CODE_THEMES,
+  DEFAULT_APPEARANCE_SETTINGS,
+  normalizeAppThemeMode,
+  normalizeCodeTheme,
+  normalizeOverlayOpacity,
+  type AppearanceSettings,
+  type CodeThemeId,
+} from "../lib/codeThemes";
+import {
   DEFAULT_FEEDBACK_TEMPLATE_EN,
   DEFAULT_FEEDBACK_TEMPLATE_ZH,
 } from "../lib/feedbackFormatter";
@@ -15,6 +24,12 @@ import type {
 
 export interface SettingsModalProps {
   preferences: UserPreferences;
+  appearance?: AppearanceSettings;
+  onAppearanceChange?: (next: AppearanceSettings) => void;
+  codeTheme?: CodeThemeId;
+  onCodeThemeChange?: (theme: CodeThemeId) => void;
+  closePopoverOnOutsideClick?: boolean;
+  onClosePopoverOnOutsideClickChange?: (next: boolean) => void;
   appVersion?: string;
   updateStatus?: AppUpdateStatus;
   updateInfo?: UpdateCheckResult | null;
@@ -25,7 +40,13 @@ export interface SettingsModalProps {
 
 export function SettingsModal({
   preferences,
-  appVersion = "0.2.0",
+  appearance = DEFAULT_APPEARANCE_SETTINGS,
+  onAppearanceChange,
+  codeTheme = "github",
+  onCodeThemeChange,
+  closePopoverOnOutsideClick = false,
+  onClosePopoverOnOutsideClickChange,
+  appVersion = "0.3.0",
   updateStatus = "idle",
   updateInfo = null,
   onCheckForUpdate,
@@ -226,6 +247,236 @@ export function SettingsModal({
               </p>
             </div>
 
+            {/* Appearance & Code Highlight Themes */}
+            {onAppearanceChange && (
+              <div className="space-y-3 rounded-xl border nf-border bg-white/50 p-3 dark:bg-neutral-900/40">
+                <div className="text-[11px] font-semibold text-neutral-700 dark:text-neutral-200">
+                  {t("settings.appearanceSection")}
+                </div>
+
+                <label className="flex cursor-pointer items-center gap-2 select-none">
+                  <input
+                    type="checkbox"
+                    data-testid="settings-follow-system-theme"
+                    checked={appearance.followSystemTheme}
+                    onChange={(e) =>
+                      onAppearanceChange({
+                        ...appearance,
+                        followSystemTheme: e.target.checked,
+                      })
+                    }
+                    className="rounded border-neutral-300 text-blue-600"
+                  />
+                  <span className="font-medium text-neutral-800 dark:text-neutral-100">
+                    {t("settings.followSystemTheme")}
+                  </span>
+                </label>
+
+                <div className={appearance.followSystemTheme ? "opacity-55" : ""}>
+                  <label
+                    htmlFor="nf-settings-theme-mode"
+                    className="mb-1 block font-medium text-neutral-700 dark:text-neutral-300"
+                  >
+                    {t("settings.themeMode")}
+                  </label>
+                  <select
+                    id="nf-settings-theme-mode"
+                    data-testid="settings-theme-mode"
+                    disabled={appearance.followSystemTheme}
+                    value={appearance.manualThemeMode}
+                    onChange={(e) =>
+                      onAppearanceChange({
+                        ...appearance,
+                        manualThemeMode: normalizeAppThemeMode(e.target.value),
+                      })
+                    }
+                    className="w-full rounded-lg border nf-border bg-white/80 px-3 py-1.5 text-xs outline-none focus:border-blue-500/60 disabled:cursor-not-allowed dark:bg-neutral-800/80"
+                  >
+                    <option value="light">{t("settings.themeLight")}</option>
+                    <option value="dark">{t("settings.themeDark")}</option>
+                    <option value="schedule">{t("settings.themeSchedule")}</option>
+                  </select>
+                </div>
+
+                {/* Overlay opacity slider */}
+                <div>
+                  <div className="mb-1 flex items-center justify-between">
+                    <label
+                      htmlFor="nf-settings-overlay-opacity"
+                      className="font-medium text-neutral-700 dark:text-neutral-300"
+                    >
+                      {t("settings.overlayOpacity")}
+                    </label>
+                    <span
+                      data-testid="settings-overlay-opacity-value"
+                      className="font-mono text-[11px] font-semibold text-neutral-600 dark:text-neutral-300"
+                    >
+                      {Math.round((appearance.overlayOpacity ?? 0.96) * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    id="nf-settings-overlay-opacity"
+                    data-testid="settings-overlay-opacity"
+                    type="range"
+                    min={55}
+                    max={100}
+                    step={1}
+                    value={Math.round((appearance.overlayOpacity ?? 0.96) * 100)}
+                    onChange={(e) =>
+                      onAppearanceChange({
+                        ...appearance,
+                        overlayOpacity: normalizeOverlayOpacity(
+                          Number(e.target.value) / 100,
+                        ),
+                      })
+                    }
+                    className="w-full accent-blue-600"
+                  />
+                  <p className="mt-0.5 text-[10.5px] text-neutral-500">
+                    {t("settings.overlayOpacityHint")}
+                  </p>
+                </div>
+
+                <div className="border-t nf-border pt-2.5 space-y-2.5">
+                  <label className="flex cursor-pointer items-center gap-2 select-none">
+                    <input
+                      type="checkbox"
+                      data-testid="settings-sync-code-theme"
+                      checked={appearance.syncCodeThemeWithAppearance}
+                      onChange={(e) =>
+                        onAppearanceChange({
+                          ...appearance,
+                          syncCodeThemeWithAppearance: e.target.checked,
+                        })
+                      }
+                      className="rounded border-neutral-300 text-blue-600"
+                    />
+                    <span className="font-medium text-neutral-800 dark:text-neutral-100">
+                      {t("settings.syncCodeTheme")}
+                    </span>
+                  </label>
+
+                  {appearance.syncCodeThemeWithAppearance ? (
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      <div>
+                        <label
+                          htmlFor="nf-settings-code-theme-light"
+                          className="mb-1 block font-medium text-neutral-700 dark:text-neutral-300"
+                        >
+                          {t("settings.codeThemeLight")}
+                        </label>
+                        <select
+                          id="nf-settings-code-theme-light"
+                          data-testid="settings-code-theme-light"
+                          value={appearance.codeThemeLight}
+                          onChange={(e) =>
+                            onAppearanceChange({
+                              ...appearance,
+                              codeThemeLight: normalizeCodeTheme(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border nf-border bg-white/80 px-2.5 py-1.5 text-xs outline-none focus:border-blue-500/60 dark:bg-neutral-800/80"
+                        >
+                          {CODE_THEMES.map((theme) => (
+                            <option key={theme.id} value={theme.id}>
+                              {theme.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="nf-settings-code-theme-dark"
+                          className="mb-1 block font-medium text-neutral-700 dark:text-neutral-300"
+                        >
+                          {t("settings.codeThemeDark")}
+                        </label>
+                        <select
+                          id="nf-settings-code-theme-dark"
+                          data-testid="settings-code-theme-dark"
+                          value={appearance.codeThemeDark}
+                          onChange={(e) =>
+                            onAppearanceChange({
+                              ...appearance,
+                              codeThemeDark: normalizeCodeTheme(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-lg border nf-border bg-white/80 px-2.5 py-1.5 text-xs outline-none focus:border-blue-500/60 dark:bg-neutral-800/80"
+                        >
+                          {CODE_THEMES.map((theme) => (
+                            <option key={theme.id} value={theme.id}>
+                              {theme.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                  ) : (
+                    <div>
+                      <label
+                        htmlFor="nf-settings-code-theme"
+                        className="mb-1 block font-medium text-neutral-700 dark:text-neutral-300"
+                      >
+                        {t("settings.codeTheme")}
+                      </label>
+                      <select
+                        id="nf-settings-code-theme"
+                        data-testid="settings-code-theme-unified"
+                        value={appearance.codeThemeUnified}
+                        onChange={(e) => {
+                          const nextTheme = normalizeCodeTheme(e.target.value);
+                          onAppearanceChange({
+                            ...appearance,
+                            codeThemeUnified: nextTheme,
+                          });
+                          onCodeThemeChange?.(nextTheme);
+                        }}
+                        className="w-full rounded-lg border nf-border bg-white/80 px-2.5 py-1.5 text-xs outline-none focus:border-blue-500/60 dark:bg-neutral-800/80"
+                      >
+                        {CODE_THEMES.map((theme) => (
+                          <option key={theme.id} value={theme.id}>
+                            {theme.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                  <p className="text-[10.5px] text-neutral-500">
+                    {t("settings.codeThemeHint")}
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {!onAppearanceChange && onCodeThemeChange && (
+              <div>
+                <label
+                  htmlFor="nf-settings-code-theme"
+                  className="mb-1 block font-medium text-neutral-700 dark:text-neutral-300"
+                >
+                  {t("settings.codeTheme")}
+                </label>
+                <select
+                  id="nf-settings-code-theme"
+                  value={codeTheme}
+                  onChange={(e) =>
+                    onCodeThemeChange(normalizeCodeTheme(e.target.value))
+                  }
+                  className="w-full rounded-lg border nf-border bg-white/80 px-3 py-1.5 text-xs outline-none focus:border-blue-500/60 dark:bg-neutral-800/80"
+                >
+                  {CODE_THEMES.map((theme) => (
+                    <option key={theme.id} value={theme.id}>
+                      {theme.label}
+                    </option>
+                  ))}
+                </select>
+                <p className="mt-1 text-[10.5px] text-neutral-500">
+                  {t("settings.codeThemeHint")}
+                </p>
+              </div>
+            )}
+
             {/* Behavior toggles */}
             <div className="space-y-2 rounded-xl border nf-border bg-white/50 p-3 dark:bg-neutral-900/40">
               <label className="flex cursor-pointer items-center gap-2 select-none">
@@ -275,6 +526,23 @@ export function SettingsModal({
                   {t("settings.hideOnBlur")}
                 </span>
               </label>
+
+              {onClosePopoverOnOutsideClickChange && (
+                <label className="flex cursor-pointer items-center gap-2 select-none">
+                  <input
+                    type="checkbox"
+                    data-testid="settings-close-popover-outside"
+                    checked={closePopoverOnOutsideClick}
+                    onChange={(e) =>
+                      onClosePopoverOnOutsideClickChange(e.target.checked)
+                    }
+                    className="rounded border-neutral-300 text-blue-600"
+                  />
+                  <span className="font-medium text-neutral-800 dark:text-neutral-100">
+                    {t("settings.closePopoverOnOutsideClick")}
+                  </span>
+                </label>
+              )}
 
               <label className="flex cursor-pointer items-center gap-2 select-none">
                 <input

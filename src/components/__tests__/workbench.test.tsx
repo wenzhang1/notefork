@@ -334,6 +334,7 @@ function renderWorkbench() {
 describe("Workbench UI", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    window.localStorage.clear();
     eventHandlers = {};
     mockIsTauri.mockReturnValue(true);
     mockListen.mockImplementation(async (eventName: string, handler: ListenerHandler) => {
@@ -523,8 +524,11 @@ describe("Workbench UI", () => {
       expect(screen.getByText("Migration Plan", { selector: "h2" })).toBeInTheDocument();
     });
 
-    const badge = await screen.findByText("₁");
-    expect(badge).toBeInTheDocument();
+    await waitFor(() => {
+      const badge = document.querySelector("sup.nf-highlight-badge");
+      expect(badge).not.toBeNull();
+      expect(badge?.textContent).toBe("1");
+    });
 
     const draftSection = screen.getByText(/Draft Comments \(1\)/).closest("aside");
     expect(draftSection).not.toBeNull();
@@ -533,7 +537,7 @@ describe("Workbench UI", () => {
     });
     await user.click(locateBtn);
 
-    const updatedBadge = screen.getByText("₁");
+    const updatedBadge = document.querySelector("sup.nf-highlight-badge") as HTMLElement;
     const mark =
       updatedBadge.previousElementSibling ??
       document.querySelector("mark.nf-highlight");
@@ -542,7 +546,7 @@ describe("Workbench UI", () => {
     // Clicking the superscript badge keeps the highlight active & linked back
     await user.click(updatedBadge);
     expect(
-      screen.getByText("₁").previousElementSibling,
+      document.querySelector("sup.nf-highlight-badge")?.previousElementSibling,
     ).toHaveClass("nf-highlight-active");
   });
 
@@ -2218,5 +2222,696 @@ describe("Workbench UI", () => {
         "Update v0.2.0 →",
       );
     });
+  });
+
+  it("clears_bookmark_focus_when_clicking_outline_turn_and_auto_scrolls_outline", async () => {
+    const user = userEvent.setup();
+    const twoTurnDetail: SessionDetail = {
+      ...mainDetail,
+      turns: [
+        mainDetail.turns[0],
+        {
+          ...mainDetail.turns[0],
+          id: "turn-2",
+          index: 2,
+          user_text: "Second turn prompt",
+          assistant_blocks: [
+            { kind: "text", text: "Second turn reply body.", is_intermediate: false },
+          ],
+          assistant_markdown: "Second turn reply body.",
+          native_anchor_id: "uuid-2",
+        },
+      ],
+    };
+    const bm = {
+      id: "bm-turn2",
+      session_id: "sess-main",
+      turn_id: "turn-2",
+      quote: "Second turn reply",
+      prefix: "",
+      suffix: " body.",
+      start_offset: 0,
+      end_offset: 17,
+      note: "Pinned note",
+      created_at: "2026-12-23T08:00:00Z",
+    };
+
+    const scrollIntoViewSpy = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoViewSpy;
+
+    setupMockBackend({
+      annotationsBySession: { "sess-main": [] },
+      handlers: {
+        get_session_detail: () => twoTurnDetail,
+        list_bookmarks: () => [bm],
+      },
+    });
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByTestId("outline-turn-turn-2")).toHaveAttribute("data-active", "true");
+    });
+
+    // Click bookmark header badge and locate bookmark on Turn #2
+    await user.click(screen.getByTestId("bookmarks-header-badge"));
+    await user.click(await screen.findByText("Pinned note"));
+    scrollIntoViewSpy.mockClear();
+
+    // Clicking Turn #1 in the left outline must switch active turn to turn-1 and scroll to it
+    // without bouncing back to the highlighted bookmark on Turn #2.
+    await user.click(screen.getByTestId("outline-turn-turn-1"));
+    await waitFor(() => {
+      expect(screen.getByTestId("outline-turn-turn-1")).toHaveAttribute("data-active", "true");
+      expect(screen.getByTestId("outline-turn-turn-2")).toHaveAttribute("data-active", "false");
+    });
+    expect(scrollIntoViewSpy).toHaveBeenCalled();
+  });
+
+  it("opens_external_links_in_browser_and_opens_modified_or_linked_files_in_center_viewer_with_annotations", async () => {
+    const user = userEvent.setup();
+    const detailWithLinksAndFiles: SessionDetail = {
+      ...mainDetail,
+      turns: [
+        {
+          ...mainDetail.turns[0],
+          assistant_blocks: [
+            {
+              kind: "text",
+              text: "See [GitHub Docs](https://github.com/wenzhang1/notefork) and [design.md](file:///Users/dev/project/docs/design.md).",
+              is_intermediate: false,
+            },
+          ],
+          assistant_markdown:
+            "See [GitHub Docs](https://github.com/wenzhang1/notefork) and [design.md](file:///Users/dev/project/docs/design.md).",
+          modified_files: [
+            {
+              path: "/Users/dev/project/src/auth.ts",
+              display_path: "src/auth.ts",
+              added_lines: 12,
+              removed_lines: 4,
+              kind: "modified",
+              diff_preview:
+                "@@ -1 +2 @@\n-return false;\n+return token.length > 0;\n+export const AUTH_V2 = true;",
+            },
+            {
+              path: "/Users/dev/project/docs/design.md",
+              display_path: "docs/design.md",
+              added_lines: 20,
+              removed_lines: 0,
+              kind: "created",
+            },
+          ],
+        },
+      ],
+    };
+
+    setupMockBackend({
+      annotationsBySession: { "sess-main": [] },
+      handlers: {
+        get_session_detail: () => detailWithLinksAndFiles,
+        open_external_url_cmd: () => undefined,
+        copy_to_clipboard_cmd: () => undefined,
+        read_local_file_cmd: (args) => {
+          const p = String(args?.path ?? "");
+          if (p.endsWith("design.md")) {
+            return {
+              path: "/Users/dev/project/docs/design.md",
+              display_path: "docs/design.md",
+              file_name: "design.md",
+              language: "markdown",
+              is_markdown: true,
+              content:
+                "<!-- comment -->\n<div align=\"center\"><h3>NoteFork Architecture</h3></div>\n\nUse Redis tokens for fast revocation.",
+              line_count: 4,
+              git_diff: null,
+            };
+          }
+          return {
+            path: "/Users/dev/project/src/auth.ts",
+            display_path: "src/auth.ts",
+            file_name: "auth.ts",
+            language: "typescript",
+            is_markdown: false,
+            content: "export function verifyToken(token: string) {\n  return token.length > 0;\n}",
+            line_count: 3,
+            git_diff: "@@ -1,2 +1,3 @@\n+export function verifyToken(token: string) {}",
+          };
+        },
+      },
+    });
+
+    renderWorkbench();
+
+    // 1. Clicking an https:// link opens it in external browser instead of navigating
+    const extLink = await screen.findByRole("link", { name: /GitHub Docs/i });
+    await user.click(extLink);
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("open_external_url_cmd", {
+        url: "https://github.com/wenzhang1/notefork",
+      });
+    });
+
+    // 2. Modified Files summary card renders at bottom of turn ("2 files changed +32 -4")
+    const modCard = await screen.findByTestId("turn-modified-files-turn-1");
+    expect(within(modCard).getByText("2 files changed")).toBeInTheDocument();
+    expect(within(modCard).getByText("+32")).toBeInTheDocument();
+    expect(within(modCard).getByText("-4")).toBeInTheDocument();
+
+    // Expand modified files list and click src/auth.ts -> defaults directly to Turn Diff view
+    await user.click(screen.getByTestId("turn-modified-files-toggle-turn-1"));
+    await user.click(await screen.findByTestId("modified-file-item-src/auth.ts"));
+
+    const fileViewer = await screen.findByTestId("file-viewer");
+    expect(within(fileViewer).getByText("src/auth.ts")).toBeInTheDocument();
+    expect(screen.getByTestId("center-tab-file-auth.ts")).toBeInTheDocument();
+
+    const diffView = await screen.findByTestId("file-diff-view");
+    expect(screen.getByTestId("file-diff-source-label")).toHaveTextContent("Turn #1 changes");
+    expect(diffView.textContent).toContain("return false;");
+    expect(diffView.textContent).toContain("export const AUTH_V2 = true;");
+    expect(diffView.querySelectorAll('[data-testid="diff-line-number-new"]').length).toBeGreaterThan(0);
+
+    // Switching code theme in FileViewer updates data-code-theme on shell & persists
+    const themeSelect = screen.getByTestId("code-theme-select");
+    await user.selectOptions(themeSelect, "tokyo-night");
+    expect(screen.getByTestId("nf-app-shell")).toHaveAttribute("data-code-theme", "tokyo-night");
+    expect(window.localStorage.getItem("notefork:codeTheme")).toBe("tokyo-night");
+
+    // Switching to Working tree git diff shows git_diff
+    await user.click(screen.getByTestId("file-diff-source-git"));
+    expect(screen.getByTestId("file-diff-source-label")).toHaveTextContent("Working tree git diff");
+    expect(screen.getByTestId("file-diff-view").textContent).toContain(
+      "export function verifyToken(token: string) {}",
+    );
+
+    // Switch to Source mode -> renders highlight.js syntax tokens (.hljs-keyword)
+    await user.click(screen.getByTestId("file-mode-source"));
+    const codeRoot = await screen.findByTestId("file-source-code");
+    expect(codeRoot.querySelector(".hljs-keyword")).toBeInTheDocument();
+
+    // Highlight code on line 2 across syntax-highlighted tokens and add an inline comment with file+line reference
+    const line2Row = codeRoot.querySelector('[data-line-number="2"]') as HTMLElement;
+    const codeSpan = line2Row.querySelector("span.hljs") as HTMLElement;
+    const range = document.createRange();
+    range.selectNodeContents(codeSpan);
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+    fireEvent.mouseUp(codeRoot);
+
+    const dialog = await screen.findByRole("dialog", { name: "Add Comment" });
+    await user.type(within(dialog).getByRole("textbox"), "Check JWT signature here");
+    await user.click(within(dialog).getByRole("button", { name: /Save/ }));
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "save_annotation",
+        expect.objectContaining({
+          ann: expect.objectContaining({
+            turn_id: "file:/Users/dev/project/src/auth.ts#L2",
+            body: "Check JWT signature here",
+          }),
+        }),
+      );
+      expect(screen.getByText("auth.ts:L2")).toBeInTheDocument();
+    });
+
+    // Copying feedback formats the file+line label cleanly
+    await user.click(screen.getByRole("button", { name: "Copy Feedback" }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "copy_to_clipboard_cmd",
+        expect.objectContaining({
+          text: expect.stringContaining("[auth.ts:L2]"),
+        }),
+      );
+    });
+
+    // Switch back to Conversation tab and click file:// link to open design.md in Preview mode
+    // with safe raw HTML rendered properly (no literal `<!-- comment -->` or `<div>` tags)
+    await user.click(screen.getByTestId("center-tab-conversation"));
+    const mdLink = await screen.findByRole("link", { name: /design\.md/i });
+    await user.click(mdLink);
+    await waitFor(() => {
+      expect(screen.getByTestId("center-tab-file-design.md")).toBeInTheDocument();
+      const preview = screen.getByTestId("file-markdown-preview");
+      expect(within(preview).getByRole("heading", { name: "NoteFork Architecture" })).toBeInTheDocument();
+      expect(preview.textContent).not.toContain("<!-- comment -->");
+      expect(preview.textContent).not.toContain("<div");
+    });
+  });
+
+  it("renders_html_markdown_with_async_local_images_in_strict_mode_without_dom_normalize_crash", async () => {
+    // Regression: README.md has `<a href="..."><img src="relative.png"></a>` surrounded by whitespace
+    // text nodes; previously `container.normalize()` in useLayoutEffect cleanup merged adjacent React
+    // text nodes and threw `NotFoundError: The child can not be found in the parent` when the async
+    // local image resolved, causing a full white screen under StrictMode.
+    const { StrictMode } = await import("react");
+    const { FileViewer } = await import("../FileViewer");
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "read_local_image") {
+        return "data:image/png;base64,iVBORw0KGgo=";
+      }
+      return null;
+    });
+
+    const readmeSample = [
+      '<a id="readme-top"></a>',
+      "<!-- PROJECT LOGO -->",
+      '<div align="center">',
+      '  <a href="https://github.com/wenzhang1/notefork">',
+      '    <img src="src-tauri/icons/128x128.png" alt="NoteFork Logo" width="80" height="80">',
+      "  </a>",
+      '  <h3 align="center">NoteFork</h3>',
+      "</div>",
+    ].join("\n");
+
+    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      render(
+        <StrictMode>
+          <I18nProvider initialLang="en">
+            <FileViewer
+              file={{
+                path: "/Users/dev/notefork/README.md",
+                display_path: "README.md",
+                file_name: "README.md",
+                language: "markdown",
+                is_markdown: true,
+                content: readmeSample,
+                line_count: 8,
+                git_diff: null,
+              }}
+              isLoading={false}
+              error={null}
+              scrollRequestNonce={1}
+              annotations={[]}
+              bookmarks={[]}
+              annotationNumberById={{}}
+              activeAnnotationId={null}
+              activeBookmarkId={null}
+              onCreateAnnotation={vi.fn()}
+              onSelectAnnotation={vi.fn()}
+              onReload={vi.fn()}
+            />
+          </I18nProvider>
+        </StrictMode>,
+      );
+
+      await waitFor(() => {
+        const preview = screen.getByTestId("file-markdown-preview");
+        const img = within(preview).getByRole("img", { name: "NoteFork Logo" });
+        expect(img).toHaveAttribute("src", "data:image/png;base64,iVBORw0KGgo=");
+      });
+      expect(consoleErrorSpy).not.toHaveBeenCalled();
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
+  });
+
+  it("collapses_and_expands_left_and_right_sidebars_via_topbar_and_shortcuts", async () => {
+    const user = userEvent.setup();
+    setupMockBackend({
+      annotationsBySession: { "sess-main": [draftAnnotation] },
+    });
+
+    renderWorkbench();
+
+    await screen.findByTestId("left-sidebar");
+    await screen.findByText(/Draft Comments \(1\)/);
+
+    // Collapse left sidebar via TopBar button
+    const leftBtn = screen.getByTestId("toggle-left-sidebar");
+    await user.click(leftBtn);
+    expect(screen.queryByTestId("left-sidebar")).not.toBeInTheDocument();
+    expect(leftBtn).toHaveAttribute("aria-pressed", "false");
+
+    // Collapse right sidebar via TopBar button -> shows draft count badge on toggle button
+    const rightBtn = screen.getByTestId("toggle-right-sidebar");
+    await user.click(rightBtn);
+    expect(screen.queryByText(/Draft Comments \(1\)/)).not.toBeInTheDocument();
+    expect(screen.getByTestId("right-sidebar-collapsed-draft-badge")).toHaveTextContent("1");
+    expect(rightBtn).toHaveAttribute("aria-pressed", "false");
+
+    // Expand both sidebars via Cmd+[ and Cmd+] keyboard shortcuts
+    fireEvent.keyDown(window, { key: "[", metaKey: true });
+    expect(await screen.findByTestId("left-sidebar")).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "]", metaKey: true });
+    expect(await screen.findByText(/Draft Comments \(1\)/)).toBeInTheDocument();
+    expect(screen.queryByTestId("right-sidebar-collapsed-draft-badge")).not.toBeInTheDocument();
+  });
+
+  it("skips_structural_whitespace_marks_across_list_items_and_renders_codeblock_line_numbers", async () => {
+    const listMarkdown = [
+      "- First bullet point with `Cmd+[` shortcut.",
+      "- Second bullet point with details.",
+      "",
+      "```ts",
+      "const a = 1;",
+      "const b = 2;",
+      "console.log(a + b);",
+      "```",
+    ].join("\n");
+
+    const listDetail: SessionDetail = {
+      ...mainDetail,
+      turns: [
+        {
+          ...mainDetail.turns[0],
+          assistant_blocks: [
+            { kind: "text", text: listMarkdown, is_intermediate: false },
+          ],
+          assistant_markdown: listMarkdown,
+        },
+      ],
+    };
+
+    const crossListAnnotation: Annotation = {
+      id: "ann-cross-list",
+      session_id: "sess-main",
+      turn_id: "turn-1",
+      quote: "First bullet point with Cmd+[ shortcut.\nSecond bullet point with details.",
+      prefix: "",
+      suffix: "",
+      start_offset: 0,
+      end_offset: 73,
+      body: "Tighten wording across both bullets",
+      status: "draft",
+      batch_id: null,
+      created_at: "2026-12-22T10:01:00Z",
+      sent_at: null,
+    };
+
+    setupMockBackend({
+      annotationsBySession: { "sess-main": [crossListAnnotation] },
+      handlers: {
+        get_session_detail: () => listDetail,
+      },
+    });
+
+    const { container } = renderWorkbench();
+
+    await waitFor(() => {
+      const marks = container.querySelectorAll('mark[data-nf-mark="ann-cross-list"]');
+      expect(marks.length).toBeGreaterThan(0);
+    });
+
+    // No direct `<mark>` child inside `<ul>` (would create phantom blank yellow lines between `<li>`s)
+    const directUlMarks = container.querySelectorAll("ul > mark[data-nf-mark]");
+    expect(directUlMarks.length).toBe(0);
+
+    // Markdown fenced code block displays line numbers 1, 2, 3
+    const gutter = screen.getByTestId("codeblock-line-numbers");
+    expect(gutter.textContent).toBe("123");
+  });
+
+  it("adds_multiple_multiline_annotations_across_lists_links_and_codeblocks_in_strict_mode_without_crash", async () => {
+    // Regression: inline arrow callbacks (`onOpenExternalUrl`/`onOpenLocalFile`) caused
+    // `MarkdownContent` to re-render with fresh `components` functions while `<mark>` elements
+    // wrapped React-owned text nodes inside `<a>` and `<CodeBlock>`, throwing `NotFoundError`
+    // and white-screening the app when saving a multi-line annotation.
+    const user = userEvent.setup();
+    const richMarkdown = [
+      "- First item with [Docs](https://github.com/wenzhang1/notefork) and `Cmd+[`.",
+      "- Second item with more details.",
+      "",
+      "```ts",
+      "const alpha = 1;",
+      "const beta = 2;",
+      "```",
+    ].join("\n");
+
+    const richDetail: SessionDetail = {
+      ...mainDetail,
+      turns: [
+        {
+          ...mainDetail.turns[0],
+          assistant_blocks: [
+            { kind: "text", text: richMarkdown, is_intermediate: false },
+          ],
+          assistant_markdown: richMarkdown,
+        },
+      ],
+    };
+
+    setupMockBackend({
+      annotationsBySession: { "sess-main": [] },
+      handlers: {
+        get_session_detail: () => richDetail,
+      },
+    });
+
+    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { container } = render(
+        <StrictMode>
+          <I18nProvider initialLang="en">
+            <App />
+          </I18nProvider>
+        </StrictMode>,
+      );
+
+      await screen.findByText(/First item with/);
+      const proseBlock = container.querySelector('[data-turn-prose="turn-1"]') as HTMLElement;
+      expect(proseBlock).toBeTruthy();
+
+      // 1. Select across the first list item (including <a> link & <code>) into the second list item
+      const listItems = proseBlock.querySelectorAll("li");
+      const range1 = document.createRange();
+      range1.setStart(listItems[0].firstChild!, 0);
+      range1.setEnd(listItems[1].firstChild!, listItems[1].firstChild!.textContent!.length);
+      const sel = window.getSelection()!;
+      sel.removeAllRanges();
+      sel.addRange(range1);
+      fireEvent.mouseUp(proseBlock);
+
+      const dialog1 = await screen.findByRole("dialog", { name: "Add Comment" });
+      await user.type(within(dialog1).getByRole("textbox"), "Comment across list + link");
+      await user.click(within(dialog1).getByRole("button", { name: /Save/ }));
+
+      await waitFor(() => {
+        expect(screen.getByText(/Draft Comments \(1\)/)).toBeInTheDocument();
+        expect(container.querySelectorAll("mark[data-nf-mark]").length).toBeGreaterThan(0);
+      });
+
+      // 2. While Annotation #1's <mark> wraps <a> & <li> text, add Annotation #2 across the fenced code block
+      const preEl = proseBlock.querySelector("pre") as HTMLElement;
+      const range2 = document.createRange();
+      range2.selectNodeContents(preEl);
+      sel.removeAllRanges();
+      sel.addRange(range2);
+      fireEvent.mouseUp(proseBlock);
+
+      const dialog2 = await screen.findByRole("dialog", { name: "Add Comment" });
+      await user.type(within(dialog2).getByRole("textbox"), "Comment on multiline code block");
+      await user.click(within(dialog2).getByRole("button", { name: /Save/ }));
+
+      await waitFor(() => {
+        expect(screen.getByText(/Draft Comments \(2\)/)).toBeInTheDocument();
+      });
+
+      // 3. Toggle language and sidebars while both multi-line annotations are mounted
+      await user.click(screen.getByRole("button", { name: /EN \/ 中文/ }));
+      await user.click(screen.getByTestId("toggle-left-sidebar"));
+      await user.click(screen.getByTestId("toggle-left-sidebar"));
+
+      expect(screen.getByTestId("nf-app-shell")).toBeInTheDocument();
+      expect(consoleErrorSpy).not.toHaveBeenCalled();
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
+  });
+
+  it("keeps_pending_selection_highlighted_and_respects_outside_click_close_setting", async () => {
+    const user = userEvent.setup();
+    setupMockBackend({ annotationsBySession: { "sess-main": [] } });
+
+    const { container } = renderWorkbench();
+    const headingEl = await screen.findByText("Migration Plan", { selector: "h2" });
+    const proseBlock = headingEl.closest('[data-turn-prose="turn-1"]') as HTMLElement;
+    expect(proseBlock).not.toBeNull();
+
+    const selectHeading = () => {
+      const heading = within(proseBlock).getByText("Migration Plan", { selector: "h2" });
+      const range = document.createRange();
+      range.selectNodeContents(heading);
+      const sel = window.getSelection()!;
+      sel.removeAllRanges();
+      sel.addRange(range);
+      fireEvent.mouseUp(proseBlock);
+    };
+
+    // 1. Selecting text opens CommentPopover and renders a pending highlight mark
+    selectHeading();
+    await screen.findByRole("dialog", { name: "Add Comment" });
+    await waitFor(() => {
+      const pendingMark = container.querySelector('mark[data-nf-status="pending"]');
+      expect(pendingMark).not.toBeNull();
+      expect(pendingMark?.textContent).toContain("Migration Plan");
+    });
+
+    // 2. By default (closePopoverOnOutsideClick = false), clicking outside keeps popover open
+    fireEvent.mouseDown(screen.getByTestId("topbar-header"));
+    expect(screen.getByRole("dialog", { name: "Add Comment" })).toBeInTheDocument();
+
+    // Close popover with Cancel -> pending highlight disappears cleanly
+    await user.click(screen.getByRole("button", { name: /Cancel/ }));
+    expect(screen.queryByRole("dialog", { name: "Add Comment" })).not.toBeInTheDocument();
+    expect(container.querySelector('mark[data-nf-status="pending"]')).toBeNull();
+
+    // 3. Enable "Close comment popover when clicking outside" in Settings
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    const checkbox = await screen.findByTestId("settings-close-popover-outside");
+    expect(checkbox).not.toBeChecked();
+    await user.click(checkbox);
+    expect(checkbox).toBeChecked();
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+
+    // 4. Now clicking outside closes the CommentPopover automatically
+    selectHeading();
+    await screen.findByRole("dialog", { name: "Add Comment" });
+    fireEvent.mouseDown(screen.getByTestId("topbar-header"));
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: "Add Comment" })).not.toBeInTheDocument();
+      expect(container.querySelector('mark[data-nf-status="pending"]')).toBeNull();
+    });
+  });
+
+  it("switches_between_light_dark_system_and_scheduled_themes_with_separate_code_themes", async () => {
+    const user = userEvent.setup();
+    const { resolveAppTheme, resolveActiveCodeTheme } = await import(
+      "../../lib/codeThemes"
+    );
+
+    // Pure helper checks: system, manual, and time-based schedule (19:00-07:00 dark)
+    expect(
+      resolveAppTheme(
+        { followSystemTheme: true, manualThemeMode: "light" },
+        true,
+      ),
+    ).toBe("dark");
+    expect(
+      resolveAppTheme(
+        { followSystemTheme: false, manualThemeMode: "schedule" },
+        false,
+        new Date(2026, 11, 23, 14, 0, 0),
+      ),
+    ).toBe("light");
+    expect(
+      resolveAppTheme(
+        { followSystemTheme: false, manualThemeMode: "schedule" },
+        false,
+        new Date(2026, 11, 23, 22, 0, 0),
+      ),
+    ).toBe("dark");
+    expect(
+      resolveActiveCodeTheme(
+        {
+          syncCodeThemeWithAppearance: true,
+          codeThemeLight: "catppuccin-latte",
+          codeThemeDark: "tokyo-night",
+          codeThemeUnified: "github",
+        },
+        "dark",
+      ),
+    ).toBe("tokyo-night");
+
+    // End-to-end Settings UI check
+    renderWorkbench();
+    const shell = await screen.findByTestId("nf-app-shell");
+    expect(shell).toHaveAttribute("data-theme", "light");
+    expect(shell).toHaveAttribute("data-code-theme", "github-light");
+
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    const followSystem = await screen.findByTestId("settings-follow-system-theme");
+    expect(followSystem).toBeChecked();
+    await user.click(followSystem);
+    expect(followSystem).not.toBeChecked();
+
+    // Switch to Dark mode -> app theme becomes dark & code theme auto-switches to dark palette ("one-dark")
+    const modeSelect = screen.getByTestId("settings-theme-mode");
+    await user.selectOptions(modeSelect, "dark");
+    expect(shell).toHaveAttribute("data-theme", "dark");
+    expect(document.documentElement).toHaveAttribute("data-theme", "dark");
+    expect(shell).toHaveAttribute("data-code-theme", "one-dark");
+
+    // Customize Dark mode code theme to "tokyo-night" & Light mode code theme to "catppuccin-latte"
+    await user.selectOptions(screen.getByTestId("settings-code-theme-dark"), "tokyo-night");
+    expect(shell).toHaveAttribute("data-code-theme", "tokyo-night");
+
+    await user.selectOptions(
+      screen.getByTestId("settings-code-theme-light"),
+      "catppuccin-latte",
+    );
+    // Still in dark mode, so active code theme stays "tokyo-night"
+    expect(shell).toHaveAttribute("data-code-theme", "tokyo-night");
+
+    // Switch back to Light mode -> active code theme switches automatically to "catppuccin-latte"
+    await user.selectOptions(modeSelect, "light");
+    expect(shell).toHaveAttribute("data-theme", "light");
+    expect(shell).toHaveAttribute("data-code-theme", "catppuccin-latte");
+  });
+
+  it("supports_overlay_opacity_slider_draggable_comment_popover_and_cmd_f_search", async () => {
+    const user = userEvent.setup();
+    setupMockBackend({ annotationsBySession: { "sess-main": [] } });
+
+    const { container } = renderWorkbench();
+    const headingEl = await screen.findByText("Migration Plan", { selector: "h2" });
+
+    // 1. Adjust overlay opacity slider in Settings -> updates --nf-bg-alpha CSS variable
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    const opacitySlider = await screen.findByTestId("settings-overlay-opacity");
+    fireEvent.change(opacitySlider, { target: { value: "80" } });
+    expect(screen.getByTestId("settings-overlay-opacity-value")).toHaveTextContent("80%");
+    expect(document.documentElement.style.getPropertyValue("--nf-bg-alpha")).toBe("0.8");
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+
+    // 2. Open CommentPopover and drag it by its header handle
+    const proseBlock = headingEl.closest('[data-turn-prose="turn-1"]') as HTMLElement;
+    const range = document.createRange();
+    range.selectNodeContents(headingEl);
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+    fireEvent.mouseUp(proseBlock);
+
+    const dialog = await screen.findByRole("dialog", { name: "Add Comment" });
+    const initialLeft = Number.parseFloat(dialog.style.left || "0");
+    const initialTop = Number.parseFloat(dialog.style.top || "0");
+    const dragHandle = screen.getByTestId("comment-popover-drag-handle");
+
+    fireEvent.mouseDown(dragHandle, { button: 0, clientX: 200, clientY: 150 });
+    fireEvent.mouseMove(window, { clientX: 280, clientY: 210 });
+    fireEvent.mouseUp(window);
+
+    expect(Number.parseFloat(dialog.style.left)).toBe(initialLeft + 80);
+    expect(Number.parseFloat(dialog.style.top)).toBe(initialTop + 60);
+    await user.click(within(dialog).getByRole("button", { name: /Cancel/ }));
+
+    // 3. Press Cmd+F to open FindBar, search across turns (auto-expanding collapsed turns), cycle matches, and close with Esc
+    fireEvent.keyDown(window, { key: "f", metaKey: true });
+    const findInput = await screen.findByTestId("find-bar-input");
+    await user.type(findInput, "plan");
+
+    await waitFor(() => {
+      const countText = screen.getByTestId("find-bar-count").textContent ?? "";
+      expect(countText).toMatch(/^1 \/ [1-9]\d*$/);
+    });
+
+    // Step to next match via Enter
+    fireEvent.keyDown(findInput, { key: "Enter" });
+    await waitFor(() => {
+      const countText = screen.getByTestId("find-bar-count").textContent ?? "";
+      expect(countText).toMatch(/^[12] \/ [1-9]\d*$/);
+    });
+
+    // Press Escape closes FindBar WITHOUT calling hide_overlay
+    fireEvent.keyDown(findInput, { key: "Escape" });
+    expect(screen.queryByTestId("find-bar")).not.toBeInTheDocument();
+    expect(mockInvoke).not.toHaveBeenCalledWith("hide_overlay", expect.anything());
+    expect(container.querySelector('[data-testid="nf-app-shell"]')).not.toBeNull();
   });
 });

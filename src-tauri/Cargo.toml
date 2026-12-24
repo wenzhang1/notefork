@@ -1,6 +1,6 @@
 [package]
 name = "notefork"
-version = "0.2.0"
+version = "0.3.0"
 description = "NoteFork — macOS companion overlay for inline commenting and non-destructive branching"
 edition = "2021"
 
@@ -12,7 +12,7 @@ crate-type = ["rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon"] }
+tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
 tauri-plugin-global-shortcut = "2"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
