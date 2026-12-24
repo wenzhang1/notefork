@@ -492,11 +492,11 @@ fn toggle_overlay(app: &AppHandle) {
 
     let terminal_hint = effective_app.as_ref().and_then(|app_info| {
         if crate::macos::is_terminal_app(app_info) {
-            Some(
-                state
-                    .driver
-                    .detect_active_terminal_hint(app_info.pid, &state.watch_roots.codex_sessions),
-            )
+            Some(state.driver.detect_active_terminal_hint(
+                app_info.pid,
+                &state.watch_roots.codex_sessions,
+                &state.watch_roots.claude_projects,
+            ))
         } else {
             None
         }
@@ -1211,6 +1211,31 @@ mod tests {
         .unwrap();
         assert!(matched_cur.is_exact);
         assert_eq!(matched_cur.session.id, "cur-active");
+    }
+
+    #[test]
+    fn match_summoned_session_uses_exact_claude_session_id_over_newer_same_cwd_session() {
+        let ghostty = FrontmostApp {
+            bundle_id: GHOSTTY_BUNDLE_ID.to_string(),
+            pid: 99,
+            name: "Ghostty".to_string(),
+        };
+        // Newer session2 sorts first; session1 is the conversation the user switched back to.
+        let mut session2 = summary("session2", HarnessKind::Claude, "2026-12-24T06:00:00Z");
+        session2.cwd = "/workspace/notefork".to_string();
+        let mut session1 = summary("session1", HarnessKind::Claude, "2026-12-24T05:00:00Z");
+        session1.cwd = "/workspace/notefork".to_string();
+        let list = vec![session2, session1];
+
+        let hint = ActiveTerminalHint {
+            harness: Some(HarnessKind::Claude),
+            session_id: Some("session1".to_string()),
+            cwd: Some("/workspace/notefork".to_string()),
+        };
+        let matched =
+            match_summoned_session(Some(&ghostty), &list, Some(&hint), None, None).unwrap();
+        assert!(matched.is_exact);
+        assert_eq!(matched.session.id, "session1");
     }
 
     #[test]

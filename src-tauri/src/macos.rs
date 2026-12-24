@@ -138,6 +138,7 @@ pub trait PlatformDriver: Send + Sync {
         &self,
         _pid: i32,
         _codex_sessions_root: &std::path::Path,
+        _claude_projects_root: &std::path::Path,
     ) -> ActiveTerminalHint {
         ActiveTerminalHint::default()
     }
@@ -1381,8 +1382,9 @@ if (!app) {
         &self,
         pid: i32,
         codex_sessions_root: &std::path::Path,
+        claude_projects_root: &std::path::Path,
     ) -> ActiveTerminalHint {
-        detect_ghostty_active_session_hint(pid, codex_sessions_root)
+        detect_ghostty_active_session_hint(pid, codex_sessions_root, claude_projects_root)
     }
 
     fn focused_window_hint(&self, pid: i32) -> WindowFocusHint {
@@ -1429,10 +1431,12 @@ fn is_uuid_like(token: &str) -> bool {
     true
 }
 
-pub(crate) fn extract_terminal_hint_from_ps_rows(
+/// Collect every harness CLI process (Codex / Claude) running under `root_pid`.
+/// Callers pick among them using live activity signals (a Ghostty window can host both).
+pub(crate) fn extract_terminal_hint_candidates_from_ps_rows(
     root_pid: i32,
     rows: &[(i32, i32, String)],
-) -> Option<(i32, ActiveTerminalHint)> {
+) -> Vec<(i32, ActiveTerminalHint)> {
     use std::collections::{HashMap, VecDeque};
 
     let mut children_by_ppid: HashMap<i32, Vec<(i32, &str)>> = HashMap::new();
@@ -1445,7 +1449,7 @@ pub(crate) fn extract_terminal_hint_from_ps_rows(
 
     let mut queue = VecDeque::new();
     queue.push_back(root_pid);
-    let mut best: Option<(i32, ActiveTerminalHint)> = None;
+    let mut candidates: Vec<(i32, ActiveTerminalHint)> = Vec::new();
 
     while let Some(curr) = queue.pop_front() {
         let Some(children) = children_by_ppid.get(&curr) else {
@@ -1474,15 +1478,14 @@ pub(crate) fn extract_terminal_hint_from_ps_rows(
                     .iter()
                     .find(|t| is_uuid_like(t))
                     .map(|s| (*s).to_string());
-                let hint = ActiveTerminalHint {
-                    harness: Some(HarnessKind::Codex),
-                    session_id,
-                    cwd: None,
-                };
-                if hint.session_id.is_some() {
-                    return Some((pid, hint));
-                }
-                best = Some((pid, hint));
+                candidates.push((
+                    pid,
+                    ActiveTerminalHint {
+                        harness: Some(HarnessKind::Codex),
+                        session_id,
+                        cwd: None,
+                    },
+                ));
             } else if bin == "claude" {
                 let mut session_id = None;
                 for i in 0..tokens.len() {
@@ -1500,25 +1503,35 @@ pub(crate) fn extract_terminal_hint_from_ps_rows(
                         }
                     }
                 }
-                let hint = ActiveTerminalHint {
-                    harness: Some(HarnessKind::Claude),
-                    session_id,
-                    cwd: None,
-                };
-                if hint.session_id.is_some() {
-                    return Some((pid, hint));
-                }
-                if best.is_none() {
-                    best = Some((pid, hint));
-                }
+                candidates.push((
+                    pid,
+                    ActiveTerminalHint {
+                        harness: Some(HarnessKind::Claude),
+                        session_id,
+                        cwd: None,
+                    },
+                ));
             }
         }
     }
 
-    best
+    candidates
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(test)]
+pub(crate) fn extract_terminal_hint_from_ps_rows(
+    root_pid: i32,
+    rows: &[(i32, i32, String)],
+) -> Option<(i32, ActiveTerminalHint)> {
+    let candidates = extract_terminal_hint_candidates_from_ps_rows(root_pid, rows);
+    candidates
+        .iter()
+        .find(|(_, hint)| hint.session_id.is_some())
+        .cloned()
+        .or_else(|| candidates.into_iter().next())
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn detect_process_cwd(pid: i32) -> Option<String> {
     let output = Command::new("lsof")
         .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
@@ -1535,32 +1548,415 @@ fn detect_process_cwd(pid: i32) -> Option<String> {
         .map(str::to_string)
 }
 
-#[cfg(target_os = "macos")]
-fn newest_codex_writer_lock_session_id(codex_sessions_root: &std::path::Path) -> Option<String> {
-    let locks_dir = codex_sessions_root.parent()?.join("thread-writer-locks");
-    let entries = std::fs::read_dir(locks_dir).ok()?;
-    let mut best: Option<(std::time::SystemTime, String)> = None;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let Some(stem) = name.strip_suffix(".lock") else {
-            continue;
-        };
-        if !is_uuid_like(stem) {
-            continue;
-        }
-        let mtime = entry
-            .metadata()
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        if best.as_ref().is_none_or(|(prev, _)| mtime > *prev) {
-            best = Some((mtime, stem.to_string()));
+#[cfg(any(target_os = "macos", test))]
+fn is_session_id_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+#[cfg(any(target_os = "macos", test))]
+struct ClaudeSessionRegistry {
+    session_id: String,
+    cwd: Option<String>,
+    activity: Option<std::time::SystemTime>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn epoch_ms_to_system_time(ms: u64) -> Option<std::time::SystemTime> {
+    if ms == 0 {
+        return None;
+    }
+    std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(ms))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn take_latest(
+    current: Option<std::time::SystemTime>,
+    candidate: Option<std::time::SystemTime>,
+) -> Option<std::time::SystemTime> {
+    match (current, candidate) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Latest transcript mtime for a Claude session (`~/.claude/projects/<project>/<id>.jsonl`).
+#[cfg(any(target_os = "macos", test))]
+fn claude_transcript_mtime(
+    claude_projects_root: &std::path::Path,
+    session_id: &str,
+) -> Option<std::time::SystemTime> {
+    if !is_session_id_token(session_id) {
+        return None;
+    }
+    let file_name = format!("{session_id}.jsonl");
+    let entries = std::fs::read_dir(claude_projects_root).ok()?;
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            std::fs::metadata(entry.path().join(&file_name))
+                .ok()?
+                .modified()
+                .ok()
+        })
+        .max()
+}
+
+/// Claude Code maintains a live per-process registry at `~/.claude/sessions/<pid>.json`
+/// containing the process's current `sessionId`, `cwd`, and activity timestamps. It is
+/// updated when the TUI switches conversations (e.g. `/resume`), so it is fresher than
+/// the launch-time argv.
+#[cfg(any(target_os = "macos", test))]
+fn read_claude_session_registry(
+    claude_projects_root: &std::path::Path,
+    child_pid: i32,
+) -> Option<ClaudeSessionRegistry> {
+    let claude_home = claude_projects_root.parent()?;
+    let registry_path = claude_home
+        .join("sessions")
+        .join(format!("{child_pid}.json"));
+    let file_mtime = std::fs::metadata(&registry_path)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    let raw = std::fs::read_to_string(&registry_path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    if let Some(pid) = value.get("pid").and_then(serde_json::Value::as_i64) {
+        if pid != i64::from(child_pid) {
+            return None;
         }
     }
-    best.map(|(_, id)| id)
+    let session_id = value
+        .get("sessionId")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| is_session_id_token(s))?
+        .to_string();
+    let cwd = value
+        .get("cwd")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut activity = file_mtime;
+    for key in ["updatedAt", "statusUpdatedAt", "promptedAt"] {
+        let ts = value
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .and_then(epoch_ms_to_system_time);
+        activity = take_latest(activity, ts);
+    }
+    activity = take_latest(
+        activity,
+        claude_transcript_mtime(claude_projects_root, &session_id),
+    );
+    Some(ClaudeSessionRegistry {
+        session_id,
+        cwd,
+        activity,
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn codex_writer_lock_mtime(
+    codex_sessions_root: &std::path::Path,
+    session_id: &str,
+) -> Option<std::time::SystemTime> {
+    if !is_uuid_like(session_id) {
+        return None;
+    }
+    let locks_dir = codex_sessions_root.parent()?.join("thread-writer-locks");
+    std::fs::metadata(locks_dir.join(format!("{session_id}.lock")))
+        .ok()?
+        .modified()
+        .ok()
+}
+
+/// Latest shell snapshot mtime for a Codex session (`~/.codex/shell_snapshots/<id>.<ns>.sh`).
+/// Codex writes a snapshot whenever a thread becomes active (launch, resume, or in-TUI switch).
+#[cfg(any(target_os = "macos", test))]
+fn codex_shell_snapshot_mtime(
+    codex_sessions_root: &std::path::Path,
+    session_id: &str,
+) -> Option<std::time::SystemTime> {
+    if !is_uuid_like(session_id) {
+        return None;
+    }
+    let snapshots_dir = codex_sessions_root.parent()?.join("shell_snapshots");
+    let prefix = format!("{session_id}.");
+    let entries = std::fs::read_dir(snapshots_dir).ok()?;
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            if name.starts_with(&prefix) && name.ends_with(".sh") {
+                entry.metadata().ok()?.modified().ok()
+            } else {
+                None
+            }
+        })
+        .max()
+}
+
+/// Latest rollout transcript mtime per Codex session id
+/// (`~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<uuid>.jsonl`).
+#[cfg(any(target_os = "macos", test))]
+fn codex_rollout_activity(
+    codex_sessions_root: &std::path::Path,
+) -> std::collections::HashMap<String, std::time::SystemTime> {
+    let mut activity = std::collections::HashMap::new();
+    let mut stack = vec![codex_sessions_root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                stack.push(entry.path());
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let Some(stem) = name.strip_suffix(".jsonl") else {
+                continue;
+            };
+            if !stem.starts_with("rollout-") || stem.len() < 36 {
+                continue;
+            }
+            let id = &stem[stem.len() - 36..];
+            if !is_uuid_like(id) {
+                continue;
+            }
+            let Some(mtime) = entry.metadata().ok().and_then(|m| m.modified().ok()) else {
+                continue;
+            };
+            let slot = activity.entry(id.to_string()).or_insert(mtime);
+            if mtime > *slot {
+                *slot = mtime;
+            }
+        }
+    }
+    activity
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn codex_session_activity_mtime(
+    codex_sessions_root: &std::path::Path,
+    session_id: &str,
+    rollouts: &std::collections::HashMap<String, std::time::SystemTime>,
+) -> Option<std::time::SystemTime> {
+    let lock = codex_writer_lock_mtime(codex_sessions_root, session_id);
+    let snapshot = codex_shell_snapshot_mtime(codex_sessions_root, session_id);
+    let rollout = rollouts.get(session_id).copied();
+    take_latest(take_latest(lock, snapshot), rollout)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn newest_codex_active_session(
+    codex_sessions_root: &std::path::Path,
+    rollouts: &std::collections::HashMap<String, std::time::SystemTime>,
+) -> Option<(std::time::SystemTime, String)> {
+    let Some(codex_home) = codex_sessions_root.parent() else {
+        return None;
+    };
+    let mut best: Option<(std::time::SystemTime, String)> = None;
+    let mut consider = |mtime: std::time::SystemTime, id: &str| {
+        if best.as_ref().is_none_or(|(prev, _)| mtime > *prev) {
+            best = Some((mtime, id.to_string()));
+        }
+    };
+
+    if let Ok(entries) = std::fs::read_dir(codex_home.join("thread-writer-locks")) {
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let Some(stem) = name.strip_suffix(".lock") else {
+                continue;
+            };
+            if !is_uuid_like(stem) {
+                continue;
+            }
+            let mtime = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            consider(mtime, stem);
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir(codex_home.join("shell_snapshots")) {
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let Some((stem, _)) = name.split_once('.') else {
+                continue;
+            };
+            if !name.ends_with(".sh") || !is_uuid_like(stem) {
+                continue;
+            }
+            let mtime = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            consider(mtime, stem);
+        }
+    }
+
+    for (id, mtime) in rollouts {
+        consider(*mtime, id);
+    }
+
+    best
+}
+
+/// Refine a raw ps-derived hint using live per-process state that reflects in-TUI session
+/// switches (Claude `~/.claude/sessions/<pid>.json`, Codex writer locks & shell snapshots),
+/// and return the candidate's most recent activity timestamp.
+#[cfg(any(target_os = "macos", test))]
+fn enrich_terminal_hint_activity(
+    hint: &mut ActiveTerminalHint,
+    child_pid: i32,
+    codex_sessions_root: &std::path::Path,
+    claude_projects_root: &std::path::Path,
+    rollouts: &std::collections::HashMap<String, std::time::SystemTime>,
+) -> Option<std::time::SystemTime> {
+    match hint.harness {
+        Some(HarnessKind::Claude) => {
+            let mut activity = None;
+            if let Some(registry) =
+                read_claude_session_registry(claude_projects_root, child_pid)
+            {
+                hint.session_id = Some(registry.session_id);
+                if registry.cwd.is_some() {
+                    hint.cwd = registry.cwd;
+                }
+                activity = registry.activity;
+            }
+            if activity.is_none() {
+                if let Some(session_id) = hint.session_id.as_deref() {
+                    activity = claude_transcript_mtime(claude_projects_root, session_id);
+                }
+            }
+            if hint.cwd.is_none() {
+                hint.cwd = detect_process_cwd(child_pid);
+            }
+            activity
+        }
+        Some(HarnessKind::Codex) => {
+            let newest_active = newest_codex_active_session(codex_sessions_root, rollouts);
+            match hint.session_id.clone() {
+                Some(cmdline_id) => {
+                    let cmdline_mtime = codex_session_activity_mtime(
+                        codex_sessions_root,
+                        &cmdline_id,
+                        rollouts,
+                    );
+                    if let (Some(cmdline_mtime), Some((newest_mtime, newest_id))) =
+                        (cmdline_mtime, newest_active)
+                    {
+                        if newest_id != cmdline_id && newest_mtime > cmdline_mtime {
+                            // Another Codex thread became active after the process started
+                            // (in-TUI `/resume` switch) — trust the newer activity.
+                            hint.session_id = Some(newest_id.clone());
+                            if hint.cwd.is_none() {
+                                hint.cwd = detect_process_cwd(child_pid);
+                            }
+                            return Some(newest_mtime);
+                        }
+                    }
+                    cmdline_mtime
+                }
+                None => {
+                    if hint.cwd.is_none() {
+                        hint.cwd = detect_process_cwd(child_pid);
+                    }
+                    if let Some((mtime, newest_id)) = newest_active {
+                        hint.session_id = Some(newest_id);
+                        Some(mtime)
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+        _ => {
+            if hint.session_id.is_none() && hint.cwd.is_none() {
+                hint.cwd = detect_process_cwd(child_pid);
+            }
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+fn enrich_terminal_hint(
+    hint: &mut ActiveTerminalHint,
+    child_pid: i32,
+    codex_sessions_root: &std::path::Path,
+    claude_projects_root: &std::path::Path,
+) {
+    let rollouts = codex_rollout_activity(codex_sessions_root);
+    let _ = enrich_terminal_hint_activity(
+        hint,
+        child_pid,
+        codex_sessions_root,
+        claude_projects_root,
+        &rollouts,
+    );
+}
+
+/// Enrich every candidate under the terminal and keep the one with the newest activity,
+/// so a Ghostty window running both Codex and Claude selects the conversation in use.
+#[cfg(any(target_os = "macos", test))]
+fn pick_active_terminal_hint(
+    candidates: Vec<(i32, ActiveTerminalHint)>,
+    codex_sessions_root: &std::path::Path,
+    claude_projects_root: &std::path::Path,
+) -> Option<(i32, ActiveTerminalHint)> {
+    if candidates.len() <= 1 {
+        let (pid, mut hint) = candidates.into_iter().next()?;
+        let rollouts = codex_rollout_activity(codex_sessions_root);
+        let _ = enrich_terminal_hint_activity(
+            &mut hint,
+            pid,
+            codex_sessions_root,
+            claude_projects_root,
+            &rollouts,
+        );
+        return Some((pid, hint));
+    }
+    let rollouts = codex_rollout_activity(codex_sessions_root);
+    let mut best: Option<(i32, ActiveTerminalHint, Option<std::time::SystemTime>)> = None;
+    for (pid, mut hint) in candidates {
+        let activity = enrich_terminal_hint_activity(
+            &mut hint,
+            pid,
+            codex_sessions_root,
+            claude_projects_root,
+            &rollouts,
+        );
+        let is_newer = match (&best, activity) {
+            (None, _) => true,
+            (Some((_, _, None)), Some(_)) => true,
+            (Some((_, _, Some(prev))), Some(cur)) => cur > *prev,
+            _ => false,
+        };
+        if is_newer {
+            best = Some((pid, hint, activity));
+        }
+    }
+    best.map(|(pid, hint, _)| (pid, hint))
 }
 
 pub(crate) fn parse_ps_rows(stdout: &str) -> Vec<(i32, i32, String)> {
@@ -1587,6 +1983,7 @@ pub(crate) fn parse_ps_rows(stdout: &str) -> Vec<(i32, i32, String)> {
 pub fn detect_ghostty_active_session_hint(
     terminal_pid: i32,
     codex_sessions_root: &std::path::Path,
+    claude_projects_root: &std::path::Path,
 ) -> ActiveTerminalHint {
     let Ok(output) = Command::new("ps")
         .args(["-axww", "-o", "pid=,ppid=,args="])
@@ -1602,35 +1999,35 @@ pub fn detect_ghostty_active_session_hint(
 
     // Search descendants of the focused terminal PID first; for iTerm2 (whose shells live under
     // detached `iTermServer` daemons with ppid=1), also check `iTermServer` roots when needed.
-    let found = extract_terminal_hint_from_ps_rows(terminal_pid, &rows).or_else(|| {
+    let mut candidates = extract_terminal_hint_candidates_from_ps_rows(terminal_pid, &rows);
+    if candidates.is_empty() {
         let is_iterm = rows
             .iter()
             .find(|(pid, _, _)| *pid == terminal_pid)
             .is_some_and(|(_, _, args)| args.to_ascii_lowercase().contains("iterm"));
-        if !is_iterm {
-            return None;
-        }
-        rows.iter()
-            .filter(|(_, _, args)| args.contains("iTermServer"))
-            .find_map(|(srv_pid, _, _)| extract_terminal_hint_from_ps_rows(*srv_pid, &rows))
-    });
-
-    let Some((child_pid, mut hint)) = found else {
-        return ActiveTerminalHint::default();
-    };
-    if hint.session_id.is_none() {
-        hint.cwd = detect_process_cwd(child_pid);
-        if hint.harness == Some(HarnessKind::Codex) {
-            hint.session_id = newest_codex_writer_lock_session_id(codex_sessions_root);
+        if is_iterm {
+            for (srv_pid, _, _) in rows
+                .iter()
+                .filter(|(_, _, args)| args.contains("iTermServer"))
+            {
+                candidates.extend(extract_terminal_hint_candidates_from_ps_rows(
+                    *srv_pid, &rows,
+                ));
+            }
         }
     }
-    hint
+
+    match pick_active_terminal_hint(candidates, codex_sessions_root, claude_projects_root) {
+        Some((_, hint)) => hint,
+        None => ActiveTerminalHint::default(),
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
 pub fn detect_ghostty_active_session_hint(
     _ghostty_pid: i32,
     _codex_sessions_root: &std::path::Path,
+    _claude_projects_root: &std::path::Path,
 ) -> ActiveTerminalHint {
     ActiveTerminalHint::default()
 }
@@ -2661,6 +3058,245 @@ mod tests {
         assert_eq!(cpid, 302);
         assert_eq!(chint.harness, Some(HarnessKind::Claude));
         assert_eq!(chint.session_id.as_deref(), Some("claude-abc-123"));
+    }
+
+    #[test]
+    fn claude_session_registry_overrides_stale_cmdline_resume_uuid() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude_projects_root = dir.path().join(".claude").join("projects");
+        let sessions_dir = dir.path().join(".claude").join("sessions");
+        std::fs::create_dir_all(&claude_projects_root).unwrap();
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let codex_sessions_root = dir.path().join(".codex").join("sessions");
+
+        let live_id = "0b33478a-fdfd-49ef-ace1-810fa2cdcb6d";
+        let stale_id = "11111111-2222-7333-8444-555555555555";
+        std::fs::write(
+            sessions_dir.join("4242.json"),
+            serde_json::json!({
+                "pid": 4242,
+                "sessionId": live_id,
+                "cwd": "/Users/dev/notefork"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // argv still names the originally resumed session; the live registry has the
+        // session the TUI switched to via `/resume`.
+        let mut hint = ActiveTerminalHint {
+            harness: Some(HarnessKind::Claude),
+            session_id: Some(stale_id.to_string()),
+            cwd: None,
+        };
+        enrich_terminal_hint(&mut hint, 4242, &codex_sessions_root, &claude_projects_root);
+        assert_eq!(hint.session_id.as_deref(), Some(live_id));
+        assert_eq!(hint.cwd.as_deref(), Some("/Users/dev/notefork"));
+
+        // Registry entry belonging to another pid is ignored.
+        std::fs::write(
+            sessions_dir.join("4242.json"),
+            serde_json::json!({ "pid": 9999, "sessionId": live_id }).to_string(),
+        )
+        .unwrap();
+        let mut stale_hint = ActiveTerminalHint {
+            harness: Some(HarnessKind::Claude),
+            session_id: Some(stale_id.to_string()),
+            cwd: None,
+        };
+        enrich_terminal_hint(
+            &mut stale_hint,
+            4242,
+            &codex_sessions_root,
+            &claude_projects_root,
+        );
+        assert_eq!(stale_hint.session_id.as_deref(), Some(stale_id));
+
+        // Missing registry (older Claude Code builds) keeps the argv-derived hint.
+        std::fs::remove_file(sessions_dir.join("4242.json")).unwrap();
+        let mut legacy_hint = ActiveTerminalHint {
+            harness: Some(HarnessKind::Claude),
+            session_id: Some(stale_id.to_string()),
+            cwd: None,
+        };
+        enrich_terminal_hint(
+            &mut legacy_hint,
+            4242,
+            &codex_sessions_root,
+            &claude_projects_root,
+        );
+        assert_eq!(legacy_hint.session_id.as_deref(), Some(stale_id));
+    }
+
+    #[test]
+    fn codex_newer_writer_activity_overrides_stale_cmdline_resume_uuid() {
+        let dir = tempfile::tempdir().unwrap();
+        let codex_home = dir.path().join(".codex");
+        let codex_sessions_root = codex_home.join("sessions");
+        let locks_dir = codex_home.join("thread-writer-locks");
+        let snapshots_dir = codex_home.join("shell_snapshots");
+        let claude_projects_root = dir.path().join(".claude").join("projects");
+        std::fs::create_dir_all(&codex_sessions_root).unwrap();
+        std::fs::create_dir_all(&locks_dir).unwrap();
+        std::fs::create_dir_all(&snapshots_dir).unwrap();
+
+        let old_id = "11111111-2222-7333-8444-555555555555";
+        let new_id = "0b33478a-fdfd-49ef-ace1-810fa2cdcb6d";
+        let now = std::time::SystemTime::now();
+        let set_mtime = |path: &std::path::Path, mtime: std::time::SystemTime| {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap();
+            file.set_modified(mtime).unwrap();
+        };
+        let old_lock = locks_dir.join(format!("{old_id}.lock"));
+        let new_lock = locks_dir.join(format!("{new_id}.lock"));
+        std::fs::write(&old_lock, b"").unwrap();
+        std::fs::write(&new_lock, b"").unwrap();
+        set_mtime(&old_lock, now - std::time::Duration::from_secs(30));
+        set_mtime(&new_lock, now - std::time::Duration::from_secs(10));
+
+        // cmdline `codex resume old_id`, but new_id has newer writer-lock activity.
+        let mut hint = ActiveTerminalHint {
+            harness: Some(HarnessKind::Codex),
+            session_id: Some(old_id.to_string()),
+            cwd: None,
+        };
+        enrich_terminal_hint(
+            &mut hint,
+            4242,
+            &codex_sessions_root,
+            &claude_projects_root,
+        );
+        assert_eq!(hint.session_id.as_deref(), Some(new_id));
+
+        // When old_id becomes the newest writer again, argv is kept.
+        set_mtime(&old_lock, now);
+        let mut hint2 = ActiveTerminalHint {
+            harness: Some(HarnessKind::Codex),
+            session_id: Some(old_id.to_string()),
+            cwd: None,
+        };
+        enrich_terminal_hint(
+            &mut hint2,
+            4242,
+            &codex_sessions_root,
+            &claude_projects_root,
+        );
+        assert_eq!(hint2.session_id.as_deref(), Some(old_id));
+
+        // A shell snapshot written for new_id also counts as newer activity evidence.
+        set_mtime(&old_lock, now - std::time::Duration::from_secs(60));
+        set_mtime(&new_lock, now - std::time::Duration::from_secs(40));
+        let snapshot = snapshots_dir.join(format!("{new_id}.1798121664149405000.sh"));
+        std::fs::write(&snapshot, b"# snapshot").unwrap();
+        set_mtime(&snapshot, now);
+        let mut hint3 = ActiveTerminalHint {
+            harness: Some(HarnessKind::Codex),
+            session_id: Some(old_id.to_string()),
+            cwd: None,
+        };
+        enrich_terminal_hint(
+            &mut hint3,
+            4242,
+            &codex_sessions_root,
+            &claude_projects_root,
+        );
+        assert_eq!(hint3.session_id.as_deref(), Some(new_id));
+    }
+
+    #[test]
+    fn picks_most_recently_active_harness_when_ghostty_runs_codex_and_claude_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude_home = dir.path().join(".claude");
+        let claude_projects_root = claude_home.join("projects");
+        let claude_project_dir = claude_projects_root.join("-workspace-notefork");
+        let claude_sessions_dir = claude_home.join("sessions");
+        let codex_home = dir.path().join(".codex");
+        let codex_sessions_root = codex_home.join("sessions");
+        let codex_day_dir = codex_sessions_root.join("2026/12/24");
+        let locks_dir = codex_home.join("thread-writer-locks");
+        for dir_path in [
+            &claude_project_dir,
+            &claude_sessions_dir,
+            &codex_day_dir,
+            &locks_dir,
+        ] {
+            std::fs::create_dir_all(dir_path).unwrap();
+        }
+
+        let rows = parse_ps_rows(
+            "\
+100 1 /Applications/Ghostty.app/Contents/MacOS/ghostty
+101 100 -/bin/zsh
+102 101 codex resume 01a278eb-95d3-7ee2-af0a-805ac2ad95b1 --dangerously-bypass
+103 100 -/bin/zsh
+104 103 claude
+",
+        );
+        let codex_id = "01a278eb-95d3-7ee2-af0a-805ac2ad95b1";
+        let claude_id = "0b33478a-fdfd-49ef-ace1-810fa2cdcb6d";
+        let now = std::time::SystemTime::now();
+        let set_mtime = |path: &std::path::Path, mtime: std::time::SystemTime| {
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_modified(mtime).unwrap();
+        };
+        let claude_ts = now - std::time::Duration::from_secs(10);
+        let codex_ts = now - std::time::Duration::from_secs(60);
+        let claude_ts_ms = claude_ts
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        let registry_path = claude_sessions_dir.join("104.json");
+        std::fs::write(
+            &registry_path,
+            serde_json::json!({
+                "pid": 104,
+                "sessionId": claude_id,
+                "cwd": "/workspace/notefork",
+                "updatedAt": claude_ts_ms
+            })
+            .to_string(),
+        )
+        .unwrap();
+        set_mtime(&registry_path, claude_ts);
+        let transcript_path = claude_project_dir.join(format!("{claude_id}.jsonl"));
+        std::fs::write(&transcript_path, b"{}\n").unwrap();
+        set_mtime(&transcript_path, claude_ts);
+
+        let lock_path = locks_dir.join(format!("{codex_id}.lock"));
+        std::fs::write(&lock_path, b"").unwrap();
+        set_mtime(&lock_path, codex_ts);
+        let rollout_path = codex_day_dir.join(format!(
+            "rollout-2026-12-15T00-57-17-{codex_id}.jsonl"
+        ));
+        std::fs::write(&rollout_path, b"{}\n").unwrap();
+        set_mtime(&rollout_path, codex_ts);
+
+        // Codex appears first in process-tree order, but Claude was active more recently.
+        let candidates = extract_terminal_hint_candidates_from_ps_rows(100, &rows);
+        assert_eq!(candidates.len(), 2);
+        let (pid, hint) =
+            pick_active_terminal_hint(candidates.clone(), &codex_sessions_root, &claude_projects_root)
+                .unwrap();
+        assert_eq!(pid, 104);
+        assert_eq!(hint.harness, Some(HarnessKind::Claude));
+        assert_eq!(hint.session_id.as_deref(), Some(claude_id));
+        assert_eq!(hint.cwd.as_deref(), Some("/workspace/notefork"));
+
+        // When Codex rolls out newer activity than Claude, Codex wins instead.
+        let newer = now - std::time::Duration::from_secs(2);
+        set_mtime(&rollout_path, newer);
+        set_mtime(&transcript_path, codex_ts);
+        set_mtime(&registry_path, codex_ts);
+        let (pid, hint) =
+            pick_active_terminal_hint(candidates, &codex_sessions_root, &claude_projects_root)
+                .unwrap();
+        assert_eq!(pid, 102);
+        assert_eq!(hint.harness, Some(HarnessKind::Codex));
+        assert_eq!(hint.session_id.as_deref(), Some(codex_id));
     }
 
     #[test]
