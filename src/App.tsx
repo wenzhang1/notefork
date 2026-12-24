@@ -30,6 +30,11 @@ import {
   resolveDispatchTarget,
   sortDraftAnnotations,
 } from "./lib/formatters";
+import {
+  loadSavedCodeTheme,
+  saveCodeTheme,
+  type CodeThemeId,
+} from "./lib/codeThemes";
 import { tauriApi } from "./lib/tauriApi";
 import type {
   Annotation,
@@ -245,6 +250,13 @@ export function App({
       }
       return next;
     });
+  }, []);
+
+  // Code highlight theme (persisted locally; applies to Source/Diff & Markdown code blocks)
+  const [codeTheme, setCodeTheme] = useState<CodeThemeId>(() => loadSavedCodeTheme());
+  const handleCodeThemeChange = useCallback((next: CodeThemeId) => {
+    setCodeTheme(next);
+    saveCodeTheme(next);
   }, []);
 
   // In-session file viewer tabs
@@ -2570,7 +2582,11 @@ export function App({
   }, []);
 
   return (
-    <div className="nf-shell flex h-full w-full flex-col overflow-hidden rounded-xl border nf-border shadow-2xl">
+    <div
+      data-testid="nf-app-shell"
+      data-code-theme={codeTheme}
+      className="nf-shell flex h-full w-full flex-col overflow-hidden rounded-xl border nf-border shadow-2xl"
+    >
       <TopBar
         harnessFilter={harnessFilter}
         onHarnessFilterChange={setHarnessFilter}
@@ -2785,6 +2801,8 @@ export function App({
               turnDiff={activeFileTab.turnDiff}
               turnIndex={activeFileTab.turnIndex}
               preferredMode={activeFileTab.preferredMode}
+              codeTheme={codeTheme}
+              onCodeThemeChange={handleCodeThemeChange}
               scrollRequestNonce={scrollRequestNonce}
               annotations={activeFileAnnotations}
               bookmarks={activeFileBookmarks}
@@ -2927,6 +2945,8 @@ export function App({
         ) : (
           <SettingsModal
             preferences={preferences}
+            codeTheme={codeTheme}
+            onCodeThemeChange={handleCodeThemeChange}
             appVersion={appVersion}
             updateStatus={updateStatus}
             updateInfo={updateInfo}

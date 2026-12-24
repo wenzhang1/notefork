@@ -2384,14 +2384,21 @@ describe("Workbench UI", () => {
 
     const diffView = await screen.findByTestId("file-diff-view");
     expect(screen.getByTestId("file-diff-source-label")).toHaveTextContent("Turn #1 changes");
-    expect(diffView.textContent).toContain("-return false;");
-    expect(diffView.textContent).toContain("+export const AUTH_V2 = true;");
+    expect(diffView.textContent).toContain("return false;");
+    expect(diffView.textContent).toContain("export const AUTH_V2 = true;");
+    expect(diffView.querySelectorAll('[data-testid="diff-line-number-new"]').length).toBeGreaterThan(0);
+
+    // Switching code theme in FileViewer updates data-code-theme on shell & persists
+    const themeSelect = screen.getByTestId("code-theme-select");
+    await user.selectOptions(themeSelect, "tokyo-night");
+    expect(screen.getByTestId("nf-app-shell")).toHaveAttribute("data-code-theme", "tokyo-night");
+    expect(window.localStorage.getItem("notefork:codeTheme")).toBe("tokyo-night");
 
     // Switching to Working tree git diff shows git_diff
     await user.click(screen.getByTestId("file-diff-source-git"));
     expect(screen.getByTestId("file-diff-source-label")).toHaveTextContent("Working tree git diff");
     expect(screen.getByTestId("file-diff-view").textContent).toContain(
-      "+export function verifyToken(token: string) {}",
+      "export function verifyToken(token: string) {}",
     );
 
     // Switch to Source mode -> renders highlight.js syntax tokens (.hljs-keyword)
@@ -2551,5 +2558,69 @@ describe("Workbench UI", () => {
     fireEvent.keyDown(window, { key: "]", metaKey: true });
     expect(await screen.findByText(/Draft Comments \(1\)/)).toBeInTheDocument();
     expect(screen.queryByTestId("right-sidebar-collapsed-draft-badge")).not.toBeInTheDocument();
+  });
+
+  it("skips_structural_whitespace_marks_across_list_items_and_renders_codeblock_line_numbers", async () => {
+    const listMarkdown = [
+      "- First bullet point with `Cmd+[` shortcut.",
+      "- Second bullet point with details.",
+      "",
+      "```ts",
+      "const a = 1;",
+      "const b = 2;",
+      "console.log(a + b);",
+      "```",
+    ].join("\n");
+
+    const listDetail: SessionDetail = {
+      ...mainDetail,
+      turns: [
+        {
+          ...mainDetail.turns[0],
+          assistant_blocks: [
+            { kind: "text", text: listMarkdown, is_intermediate: false },
+          ],
+          assistant_markdown: listMarkdown,
+        },
+      ],
+    };
+
+    const crossListAnnotation: Annotation = {
+      id: "ann-cross-list",
+      session_id: "sess-main",
+      turn_id: "turn-1",
+      quote: "First bullet point with Cmd+[ shortcut.\nSecond bullet point with details.",
+      prefix: "",
+      suffix: "",
+      start_offset: 0,
+      end_offset: 73,
+      body: "Tighten wording across both bullets",
+      status: "draft",
+      batch_id: null,
+      created_at: "2026-12-22T10:01:00Z",
+      sent_at: null,
+    };
+
+    setupMockBackend({
+      annotationsBySession: { "sess-main": [crossListAnnotation] },
+      handlers: {
+        get_session_detail: () => listDetail,
+      },
+    });
+
+    const { container } = renderWorkbench();
+
+    await waitFor(() => {
+      const marks = container.querySelectorAll('mark[data-nf-mark="ann-cross-list"]');
+      expect(marks.length).toBeGreaterThan(0);
+    });
+
+    // No direct `<mark>` child inside `<ul>` (would create phantom blank yellow lines between `<li>`s)
+    const directUlMarks = container.querySelectorAll("ul > mark[data-nf-mark]");
+    expect(directUlMarks.length).toBe(0);
+
+    // Markdown fenced code block displays line numbers 1, 2, 3
+    const gutter = screen.getByTestId("codeblock-line-numbers");
+    expect(gutter.textContent).toBe("123");
   });
 });

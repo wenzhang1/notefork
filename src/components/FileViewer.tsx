@@ -30,6 +30,11 @@ import {
   stableTextHash,
   toSubscriptNumber,
 } from "../lib/formatters";
+import {
+  CODE_THEMES,
+  normalizeCodeTheme,
+  type CodeThemeId,
+} from "../lib/codeThemes";
 import { tauriApi } from "../lib/tauriApi";
 import { CommentPopover } from "./CommentPopover";
 import type { Annotation, Bookmark, LocalFileContent } from "../types/domain";
@@ -45,6 +50,8 @@ export interface FileViewerProps {
   turnDiff?: string | null;
   turnIndex?: number;
   preferredMode?: "preview" | "source" | "diff";
+  codeTheme?: CodeThemeId;
+  onCodeThemeChange?: (theme: CodeThemeId) => void;
   scrollRequestNonce: number;
   annotations: Annotation[];
   bookmarks: Bookmark[];
@@ -138,6 +145,21 @@ function collectTextSegments(container: HTMLElement): TextSegment[] {
   return segments;
 }
 
+const FILE_STRUCTURAL_CONTAINERS = new Set([
+  "UL",
+  "OL",
+  "TABLE",
+  "THEAD",
+  "TBODY",
+  "TFOOT",
+  "TR",
+  "DL",
+  "DIV",
+  "SECTION",
+  "ARTICLE",
+  "BLOCKQUOTE",
+]);
+
 function applyFileHighlightRange(
   container: HTMLElement,
   rangeStart: number,
@@ -164,6 +186,14 @@ function applyFileHighlightRange(
     const localStart = Math.max(0, rangeStart - seg.start);
     const localEnd = Math.min(seg.node.data.length, rangeEnd - seg.start);
     if (localStart >= localEnd) {
+      continue;
+    }
+    const sliceText = seg.node.data.slice(localStart, localEnd);
+    const parentTag = seg.node.parentElement?.tagName ?? "";
+    if (
+      sliceText.trim().length === 0 &&
+      (sliceText.includes("\n") || FILE_STRUCTURAL_CONTAINERS.has(parentTag))
+    ) {
       continue;
     }
     let targetNode = seg.node;
@@ -320,6 +350,263 @@ function highlightCodeLines(content: string, language: string): string[] {
   return normalized.split("\n").map(escapeHtml);
 }
 
+interface ParsedDiffRow {
+  kind: "hunk" | "meta" | "add" | "del" | "ctx";
+  oldLine: number | null;
+  newLine: number | null;
+  sign: string;
+  text: string;
+  html: string;
+}
+
+function findSequenceStartLine(fileLines: string[], needle: string[], searchFrom: number): number | null {
+  if (needle.length === 0 || fileLines.length === 0) {
+    return null;
+  }
+  const maxStart = fileLines.length - needle.length;
+  for (let i = Math.max(0, searchFrom); i <= maxStart; i += 1) {
+    let matched = true;
+    for (let j = 0; j < needle.length; j += 1) {
+      if (fileLines[i + j] !== needle[j]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) {
+      return i + 1;
+    }
+  }
+  return null;
+}
+
+function highlightDiffCodeLine(code: string, hljsLang: string | undefined): string {
+  if (!code) {
+    return " ";
+  }
+  if (hljsLang && hljs.getLanguage(hljsLang)) {
+    try {
+      return hljs.highlight(code, { language: hljsLang, ignoreIllegals: true }).value;
+    } catch {
+      // Fall back to escaped text.
+    }
+  }
+  return escapeHtml(code);
+}
+
+function parseDiffRows(
+  diffText: string,
+  fileContent: string | null,
+  language: string,
+): ParsedDiffRow[] {
+  const rawLines = diffText.replace(/\r\n/g, "\n").split("\n");
+  const fileLines = fileContent ? fileContent.replace(/\r\n/g, "\n").split("\n") : [];
+  const hljsLang = HLJS_LANG_MAP[language.toLowerCase()];
+  const rows: ParsedDiffRow[] = [];
+
+  let oldCur = 1;
+  let newCur = 1;
+  let searchCursor = 0;
+
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const line = rawLines[i];
+    if (line.startsWith("@@")) {
+      // Standard unified diff header: @@ -oldStart,oldCount +newStart,newCount @@
+      const fullMatch = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+      const hasExplicitStarts = /^@@ -\d+,\d+ \+\d+,\d+ @@/.test(line) || /^@@ -0,0 \+1,/.test(line);
+      if (hasExplicitStarts && fullMatch) {
+        oldCur = Math.max(1, Number(fullMatch[1]));
+        newCur = Math.max(1, Number(fullMatch[2]));
+      } else {
+        // Synthesized per-turn hunk (e.g. `@@ -4 +5 @@`): resolve actual file line numbers
+        const nextSideLines: string[] = [];
+        for (let k = i + 1; k < rawLines.length; k += 1) {
+          const probe = rawLines[k];
+          if (probe.startsWith("@@")) {
+            break;
+          }
+          if (probe.startsWith("+") && !probe.startsWith("+++")) {
+            nextSideLines.push(probe.slice(1));
+          } else if (probe.startsWith(" ")) {
+            nextSideLines.push(probe.slice(1));
+          }
+        }
+        const resolvedStart =
+          findSequenceStartLine(fileLines, nextSideLines, searchCursor) ??
+          findSequenceStartLine(fileLines, nextSideLines, 0);
+        if (resolvedStart !== null) {
+          oldCur = resolvedStart;
+          newCur = resolvedStart;
+          searchCursor = resolvedStart - 1 + nextSideLines.length;
+        } else if (fullMatch) {
+          oldCur = Math.max(1, Number(fullMatch[1]));
+          newCur = Math.max(1, Number(fullMatch[2]));
+        }
+      }
+      rows.push({
+        kind: "hunk",
+        oldLine: null,
+        newLine: null,
+        sign: "",
+        text: line,
+        html: escapeHtml(line),
+      });
+      continue;
+    }
+
+    if (
+      line.startsWith("diff --git") ||
+      line.startsWith("index ") ||
+      line.startsWith("--- ") ||
+      line.startsWith("+++ ")
+    ) {
+      rows.push({
+        kind: "meta",
+        oldLine: null,
+        newLine: null,
+        sign: "",
+        text: line,
+        html: escapeHtml(line),
+      });
+      continue;
+    }
+
+    if (line.startsWith("+")) {
+      const code = line.slice(1);
+      rows.push({
+        kind: "add",
+        oldLine: null,
+        newLine: newCur,
+        sign: "+",
+        text: code,
+        html: highlightDiffCodeLine(code, hljsLang),
+      });
+      newCur += 1;
+      continue;
+    }
+
+    if (line.startsWith("-")) {
+      const code = line.slice(1);
+      rows.push({
+        kind: "del",
+        oldLine: oldCur,
+        newLine: null,
+        sign: "-",
+        text: code,
+        html: highlightDiffCodeLine(code, hljsLang),
+      });
+      oldCur += 1;
+      continue;
+    }
+
+    const code = line.startsWith(" ") ? line.slice(1) : line;
+    rows.push({
+      kind: "ctx",
+      oldLine: oldCur,
+      newLine: newCur,
+      sign: " ",
+      text: code,
+      html: highlightDiffCodeLine(code, hljsLang),
+    });
+    oldCur += 1;
+    newCur += 1;
+  }
+
+  return rows;
+}
+
+function extractPreviewCodeMeta(children: ReactNode): { language: string; lineCount: number } {
+  let language = "";
+  let text = "";
+  const walk = (node: ReactNode): void => {
+    if (typeof node === "string" || typeof node === "number") {
+      text += String(node);
+      return;
+    }
+    if (Array.isArray(node)) {
+      node.forEach(walk);
+      return;
+    }
+    if (node && typeof node === "object" && "props" in node) {
+      const props = (node as { props?: { className?: string; children?: ReactNode } }).props;
+      if (!language && typeof props?.className === "string") {
+        const m = /language-([\w+-]+)/i.exec(props.className);
+        if (m) {
+          language = m[1].toLowerCase();
+        }
+      }
+      if (props?.children !== undefined) {
+        walk(props.children);
+      }
+    }
+  };
+  walk(children);
+  const normalized = text.replace(/\r\n/g, "\n").replace(/\n$/, "");
+  return {
+    language,
+    lineCount: normalized.length === 0 ? 1 : normalized.split("\n").length,
+  };
+}
+
+function PreviewCodeBlock({ children }: { children?: ReactNode }) {
+  const { t } = useI18n();
+  const [copied, setCopied] = useState(false);
+  const preRef = useRef<HTMLPreElement | null>(null);
+  const { language, lineCount } = useMemo(() => extractPreviewCodeMeta(children), [children]);
+
+  const handleCopy = async () => {
+    const codeText = preRef.current?.textContent ?? "";
+    try {
+      await navigator.clipboard?.writeText(codeText);
+    } catch {
+      // Ignore clipboard failures.
+    }
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1600);
+  };
+
+  return (
+    <div
+      className="nf-code-surface my-3 overflow-hidden rounded-lg border"
+      style={{ borderColor: "var(--nf-code-border)" }}
+    >
+      <div
+        data-nf-ignore-anchor="true"
+        className="flex items-center justify-between border-b px-2.5 py-1"
+        style={{
+          background: "var(--nf-code-header)",
+          borderColor: "var(--nf-code-border)",
+        }}
+      >
+        <span className="font-mono text-[10px] font-medium uppercase tracking-wide opacity-60">
+          {language || "code"}
+        </span>
+        <button
+          type="button"
+          data-nf-ignore-anchor="true"
+          onClick={() => void handleCopy()}
+          className="rounded px-1.5 py-0.5 text-[10.5px] font-medium opacity-75 transition-opacity hover:opacity-100"
+        >
+          {copied ? t("reader.copied") : t("reader.copyCode")}
+        </button>
+      </div>
+      <div className="flex overflow-x-auto" style={{ background: "var(--nf-code-bg)" }}>
+        <div
+          aria-hidden="true"
+          data-nf-ignore-anchor="true"
+          className="nf-code-gutter shrink-0 select-none px-2.5 py-[0.85rem] text-right font-mono text-[12.5px] leading-[1.55]"
+        >
+          {Array.from({ length: lineCount }, (_, idx) => (
+            <div key={idx}>{idx + 1}</div>
+          ))}
+        </div>
+        <pre ref={preRef} className="min-w-0 flex-1 !bg-transparent">
+          {children}
+        </pre>
+      </div>
+    </div>
+  );
+}
+
 function resolveRelativePath(baseFilePath: string, relativeSrc: string): string {
   const cleanSrc = relativeSrc.replace(/^file:\/\//i, "");
   if (cleanSrc.startsWith("/")) {
@@ -467,6 +754,8 @@ export const FileViewer = memo(function FileViewer({
   turnDiff,
   turnIndex,
   preferredMode,
+  codeTheme = "github",
+  onCodeThemeChange,
   scrollRequestNonce,
   annotations,
   bookmarks,
@@ -687,7 +976,7 @@ export const FileViewer = memo(function FileViewer({
     const range = selection.getRangeAt(0);
     let lineStart: number | undefined;
     let lineEnd: number | undefined;
-    if (viewMode === "source") {
+    if (viewMode === "source" || viewMode === "diff") {
       const startLn = findLineNumber(range.startContainer);
       const endLn = findLineNumber(range.endContainer);
       if (startLn !== undefined) {
@@ -747,6 +1036,7 @@ export const FileViewer = memo(function FileViewer({
   const markdownComponents = useMemo<Components>(() => {
     const filePath = file?.path ?? "";
     return {
+      pre: ({ children }) => <PreviewCodeBlock>{children}</PreviewCodeBlock>,
       img: ({ src, alt, width, height }) => (
         <LocalMarkdownImage
           src={src}
@@ -783,12 +1073,12 @@ export const FileViewer = memo(function FileViewer({
     };
   }, [file?.path, onOpenExternalUrl, onOpenLocalFile]);
 
-  const diffLines = useMemo(() => {
+  const diffRows = useMemo(() => {
     if (!activeDiffText) {
       return [];
     }
-    return activeDiffText.replace(/\r\n/g, "\n").split("\n");
-  }, [activeDiffText]);
+    return parseDiffRows(activeDiffText, file?.content ?? null, file?.language ?? "");
+  }, [activeDiffText, file?.content, file?.language]);
 
   return (
     <div
@@ -861,6 +1151,23 @@ export const FileViewer = memo(function FileViewer({
             </div>
           )}
 
+          {onCodeThemeChange && (
+            <select
+              aria-label={t("fileViewer.codeTheme")}
+              title={t("fileViewer.codeTheme")}
+              data-testid="code-theme-select"
+              value={codeTheme}
+              onChange={(e) => onCodeThemeChange(normalizeCodeTheme(e.target.value))}
+              className="rounded-md border nf-border bg-white/80 px-2 py-1 text-[11px] font-medium text-neutral-700 outline-none transition-colors hover:bg-white dark:bg-neutral-800/80 dark:text-neutral-200 dark:hover:bg-neutral-800"
+            >
+              {CODE_THEMES.map((theme) => (
+                <option key={theme.id} value={theme.id}>
+                  {theme.label}
+                </option>
+              ))}
+            </select>
+          )}
+
           <button
             type="button"
             onClick={onReload}
@@ -889,7 +1196,7 @@ export const FileViewer = memo(function FileViewer({
             <span>{t("fileViewer.loading")}</span>
           </div>
         ) : viewMode === "diff" && hasAnyDiff ? (
-          <div className="mx-auto max-w-5xl pb-16">
+          <div className="mx-auto max-w-6xl pb-16">
             <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-neutral-500 dark:text-neutral-400">
               <span
                 data-testid="file-diff-source-label"
@@ -933,28 +1240,94 @@ export const FileViewer = memo(function FileViewer({
               ref={anchorContainerRef}
               data-testid="file-diff-view"
               onMouseUp={handleMouseUp}
-              className="overflow-x-auto rounded-xl border nf-border bg-white/80 font-mono text-[12px] leading-relaxed dark:bg-neutral-900/60"
+              className="nf-code-surface overflow-x-auto rounded-xl border py-1 font-mono text-[12px] leading-[1.6]"
             >
-              {diffLines.length === 0 ? (
-                <div className="p-4 text-center text-xs text-neutral-500">
+              {diffRows.length === 0 ? (
+                <div className="p-4 text-center text-xs opacity-60">
                   {t("fileViewer.noDiff")}
                 </div>
               ) : (
-                diffLines.map((line, idx) => {
-                  const isAdded = line.startsWith("+") && !line.startsWith("+++");
-                  const isRemoved = line.startsWith("-") && !line.startsWith("---");
-                  const isHunk = line.startsWith("@@");
-                  const cls = isAdded
-                    ? "bg-emerald-500/12 text-emerald-900 dark:text-emerald-200"
-                    : isRemoved
-                      ? "bg-red-500/12 text-red-900 dark:text-red-200"
-                      : isHunk
-                        ? "bg-blue-500/10 font-semibold text-blue-700 dark:text-blue-300"
-                        : "text-neutral-700 dark:text-neutral-300";
+                diffRows.map((row, idx) => {
+                  if (row.kind === "hunk" || row.kind === "meta") {
+                    return (
+                      <div
+                        key={idx}
+                        data-nf-ignore-anchor="true"
+                        className="flex select-none px-3 py-0.5 text-[11px] font-semibold"
+                        style={{
+                          background:
+                            row.kind === "hunk"
+                              ? "var(--nf-diff-hunk-bg)"
+                              : "var(--nf-code-header)",
+                          color:
+                            row.kind === "hunk"
+                              ? "var(--nf-diff-hunk-fg)"
+                              : "var(--nf-code-gutter-fg)",
+                        }}
+                      >
+                        {row.text}
+                      </div>
+                    );
+                  }
+                  const rowBg =
+                    row.kind === "add"
+                      ? "var(--nf-diff-add-bg)"
+                      : row.kind === "del"
+                        ? "var(--nf-diff-del-bg)"
+                        : "transparent";
+                  const gutterBg =
+                    row.kind === "add"
+                      ? "var(--nf-diff-add-gutter)"
+                      : row.kind === "del"
+                        ? "var(--nf-diff-del-gutter)"
+                        : "var(--nf-code-gutter-bg)";
+                  const signColor =
+                    row.kind === "add"
+                      ? "var(--nf-diff-add-fg)"
+                      : row.kind === "del"
+                        ? "var(--nf-diff-del-fg)"
+                        : "var(--nf-code-gutter-fg)";
                   return (
-                    <div key={idx} className={`whitespace-pre px-3 py-0.5 ${cls}`}>
-                      {line || " "}
-                      {"\n"}
+                    <div
+                      key={idx}
+                      data-line-number={row.newLine ?? row.oldLine ?? undefined}
+                      className="flex"
+                      style={{ background: rowBg }}
+                    >
+                      <span
+                        data-nf-ignore-anchor="true"
+                        data-testid="diff-line-number-old"
+                        className="w-10 shrink-0 select-none px-1.5 text-right text-[11px]"
+                        style={{
+                          background: gutterBg,
+                          color: "var(--nf-code-gutter-fg)",
+                        }}
+                      >
+                        {row.oldLine ?? ""}
+                      </span>
+                      <span
+                        data-nf-ignore-anchor="true"
+                        data-testid="diff-line-number-new"
+                        className="w-10 shrink-0 select-none border-r px-1.5 text-right text-[11px]"
+                        style={{
+                          background: gutterBg,
+                          color: "var(--nf-code-gutter-fg)",
+                          borderColor: "var(--nf-code-border)",
+                        }}
+                      >
+                        {row.newLine ?? ""}
+                      </span>
+                      <span
+                        data-nf-ignore-anchor="true"
+                        className="w-5 shrink-0 select-none text-center font-semibold"
+                        style={{ color: signColor }}
+                      >
+                        {row.sign}
+                      </span>
+                      <span className="hljs min-w-0 flex-1 whitespace-pre pr-3">
+                        <span dangerouslySetInnerHTML={{ __html: row.html }} />
+                        {"\n"}
+                      </span>
                     </div>
                   );
                 })
@@ -1000,7 +1373,7 @@ export const FileViewer = memo(function FileViewer({
             ref={anchorContainerRef}
             data-testid="file-source-code"
             onMouseUp={handleMouseUp}
-            className="mx-auto max-w-6xl overflow-x-auto rounded-xl border nf-border bg-white/80 py-2 font-mono text-[12px] leading-[1.6] dark:bg-neutral-900/60"
+            className="nf-code-surface mx-auto max-w-6xl overflow-x-auto rounded-xl border py-1.5 font-mono text-[12px] leading-[1.6]"
           >
             {highlightedSourceLines.map((htmlLine, idx) => {
               const lineNo = idx + 1;
@@ -1015,19 +1388,17 @@ export const FileViewer = memo(function FileViewer({
                     lineRefs.current[lineNo] = el;
                   }}
                   data-line-number={lineNo}
-                  className={`flex px-2 ${
-                    isHighlightedLine
-                      ? "bg-blue-500/12 dark:bg-blue-400/15"
-                      : "hover:bg-black/[0.02] dark:hover:bg-white/[0.025]"
+                  className={`flex ${
+                    isHighlightedLine ? "bg-blue-500/15" : ""
                   }`}
                 >
                   <span
                     data-nf-ignore-anchor="true"
-                    className="mr-4 w-10 shrink-0 select-none text-right text-[11px] text-neutral-400"
+                    className="nf-code-gutter mr-3 w-12 shrink-0 select-none px-2 text-right text-[11px]"
                   >
                     {lineNo}
                   </span>
-                  <span className="hljs min-w-0 flex-1 whitespace-pre text-neutral-800 dark:text-neutral-100">
+                  <span className="hljs min-w-0 flex-1 whitespace-pre pr-4">
                     <span dangerouslySetInnerHTML={{ __html: htmlLine }} />
                     {"\n"}
                   </span>

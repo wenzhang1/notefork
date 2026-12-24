@@ -123,6 +123,7 @@ export const en = {
   "fileViewer.gitDiffBadge": "Working tree git diff",
   "fileViewer.diffSourceTurn": "Turn #{index}",
   "fileViewer.diffSourceGit": "Git diff",
+  "fileViewer.codeTheme": "Code theme",
   "fileViewer.previewFallback": "Unable to render Markdown preview. Switch to Source view to inspect the file.",
 
   // Comment Popover
@@ -268,6 +269,9 @@ export const en = {
   "settings.defaultTerminal": "Default terminal",
   "settings.defaultTerminalHint":
     "Used when opening a new terminal window or returning to a CLI branch.",
+  "settings.codeTheme": "Code highlight theme",
+  "settings.codeThemeHint":
+    "Applies to file Source/Diff views and Markdown code blocks.",
   "settings.terminalGhostty": "Ghostty",
   "settings.terminalITerm2": "iTerm2",
   "settings.terminalApple": "Terminal.app",

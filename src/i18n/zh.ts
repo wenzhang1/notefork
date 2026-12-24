@@ -124,6 +124,7 @@ export const zh = {
   "fileViewer.gitDiffBadge": "工作区 Git 差异",
   "fileViewer.diffSourceTurn": "本轮修改 (#{index})",
   "fileViewer.diffSourceGit": "Git 差异",
+  "fileViewer.codeTheme": "代码配色",
   "fileViewer.previewFallback": "Markdown 预览渲染失败，请切换到「源码」视图查看文件内容。",
 
   // Comment Popover
@@ -265,6 +266,9 @@ export const zh = {
   "settings.defaultTerminal": "默认终端",
   "settings.defaultTerminalHint":
     "用于新开终端窗口启动分支或「回到此分支」；发批注会自动贴回唤起时的终端。",
+  "settings.codeTheme": "代码高亮主题",
+  "settings.codeThemeHint":
+    "同时应用于文件源码 / Diff 视图与对话中的 Markdown 代码块。",
   "settings.terminalGhostty": "Ghostty",
   "settings.terminalITerm2": "iTerm2",
   "settings.terminalApple": "Terminal.app（系统终端）",

@@ -1,6 +1,11 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { normalizeLang, useI18n } from "../i18n";
 import {
+  CODE_THEMES,
+  normalizeCodeTheme,
+  type CodeThemeId,
+} from "../lib/codeThemes";
+import {
   DEFAULT_FEEDBACK_TEMPLATE_EN,
   DEFAULT_FEEDBACK_TEMPLATE_ZH,
 } from "../lib/feedbackFormatter";
@@ -15,6 +20,8 @@ import type {
 
 export interface SettingsModalProps {
   preferences: UserPreferences;
+  codeTheme?: CodeThemeId;
+  onCodeThemeChange?: (theme: CodeThemeId) => void;
   appVersion?: string;
   updateStatus?: AppUpdateStatus;
   updateInfo?: UpdateCheckResult | null;
@@ -25,6 +32,8 @@ export interface SettingsModalProps {
 
 export function SettingsModal({
   preferences,
+  codeTheme = "github",
+  onCodeThemeChange,
   appVersion = "0.2.0",
   updateStatus = "idle",
   updateInfo = null,
@@ -201,29 +210,59 @@ export function SettingsModal({
               </div>
             </div>
 
-            {/* Default Terminal */}
-            <div>
-              <label
-                htmlFor="nf-settings-terminal"
-                className="mb-1 block font-medium text-neutral-700 dark:text-neutral-300"
-              >
-                {t("settings.defaultTerminal")}
-              </label>
-              <select
-                id="nf-settings-terminal"
-                value={defaultTerminal}
-                onChange={(e) =>
-                  setDefaultTerminal(normalizeDefaultTerminal(e.target.value))
-                }
-                className="w-full rounded-lg border nf-border bg-white/80 px-3 py-1.5 text-xs outline-none focus:border-blue-500/60 dark:bg-neutral-800/80"
-              >
-                <option value="ghostty">{t("settings.terminalGhostty")}</option>
-                <option value="iterm2">{t("settings.terminalITerm2")}</option>
-                <option value="terminal">{t("settings.terminalApple")}</option>
-              </select>
-              <p className="mt-1 text-[10.5px] text-neutral-500">
-                {t("settings.defaultTerminalHint")}
-              </p>
+            {/* Default Terminal & Code Theme */}
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label
+                  htmlFor="nf-settings-terminal"
+                  className="mb-1 block font-medium text-neutral-700 dark:text-neutral-300"
+                >
+                  {t("settings.defaultTerminal")}
+                </label>
+                <select
+                  id="nf-settings-terminal"
+                  value={defaultTerminal}
+                  onChange={(e) =>
+                    setDefaultTerminal(normalizeDefaultTerminal(e.target.value))
+                  }
+                  className="w-full rounded-lg border nf-border bg-white/80 px-3 py-1.5 text-xs outline-none focus:border-blue-500/60 dark:bg-neutral-800/80"
+                >
+                  <option value="ghostty">{t("settings.terminalGhostty")}</option>
+                  <option value="iterm2">{t("settings.terminalITerm2")}</option>
+                  <option value="terminal">{t("settings.terminalApple")}</option>
+                </select>
+                <p className="mt-1 text-[10.5px] text-neutral-500">
+                  {t("settings.defaultTerminalHint")}
+                </p>
+              </div>
+
+              {onCodeThemeChange && (
+                <div>
+                  <label
+                    htmlFor="nf-settings-code-theme"
+                    className="mb-1 block font-medium text-neutral-700 dark:text-neutral-300"
+                  >
+                    {t("settings.codeTheme")}
+                  </label>
+                  <select
+                    id="nf-settings-code-theme"
+                    value={codeTheme}
+                    onChange={(e) =>
+                      onCodeThemeChange(normalizeCodeTheme(e.target.value))
+                    }
+                    className="w-full rounded-lg border nf-border bg-white/80 px-3 py-1.5 text-xs outline-none focus:border-blue-500/60 dark:bg-neutral-800/80"
+                  >
+                    {CODE_THEMES.map((theme) => (
+                      <option key={theme.id} value={theme.id}>
+                        {theme.label}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="mt-1 text-[10.5px] text-neutral-500">
+                    {t("settings.codeThemeHint")}
+                  </p>
+                </div>
+              )}
             </div>
 
             {/* Behavior toggles */}
