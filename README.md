@@ -79,7 +79,7 @@
 
 - **Preserves native harnesses & prompt caching**: Zero LLM API keys or SDK wrappers—your conversations stay inside Claude Code, Codex, Antigravity, and Cursor.
 - **Built for huge real-world logs**: SIMD-prefiltered Rust streaming parser, LRU detail cache, incremental tail parsing, windowed turn loading, and lazy step/image rendering handle 270 MB+ Codex rollouts smoothly.
-- **Smart context-aware summon & lock**: Press `Option+Space` inside Ghostty, iTerm2, Terminal.app, Warp, WezTerm, Kitty, Alacritty, VS Code, Antigravity, Cursor, or Claude/Codex Desktop and NoteFork automatically focuses the active session—or lock a session/branch to keep it pinned across switches.
+- **Smart context-aware summon & lock**: Press `Option+Space` inside Ghostty, iTerm2, Terminal.app, Warp, WezTerm, Kitty, Alacritty, VS Code, Antigravity, Cursor, or Claude/Codex Desktop and NoteFork automatically focuses the active session—or lock a session/branch to keep it pinned across switches. Every summon reloads the displayed session's latest content from disk (locked sessions included), and a manual **Refresh** button is always available in the reader.
 - **Focused review, file/diff inspection & bookmarking**: Scope comments to the current turn or all turns, check/uncheck individual drafts before sending, keep sent history with one-click re-queue, save `★` bookmarks on key passages, inspect per-turn **Modified Files** cards, and open local Markdown or code files right inside NoteFork (Preview / Source / Turn Diff / Git Diff) with full syntax highlighting, line numbers, and inline commenting.
 - **Clean, customizable overlay**: Light / Dark / Follow System / Time-scheduled appearance modes, 9 per-mode code highlight themes, adjustable overlay opacity (`55%–100%`), collapsible sidebars (`⌘[` / `⌘]`), draggable overlay & comment popover, `Cmd/Ctrl+F` in-page search, external browser link handling, auto-refocusing Antigravity/Cursor chat inputs on send, and earlier turns collapsed by default.
 - **Bilingual UI**: Switch between English (default) and 中文 anytime.
@@ -186,9 +186,10 @@ To let NoteFork automatically paste compiled feedback into your active terminal 
 - Press **`⌘F` / `Ctrl+F`** anytime to search across conversation turns (auto-expanding matching collapsed turns) or inside open Markdown / Source / Diff file tabs.
 - Click any external `http(s)` link to open it in your default browser, or click local Markdown/code paths and per-turn **Modified Files** entries to review them in-session with Preview, Source, and Turn/Git Diff modes.
 - When summoned from a supported terminal (**Ghostty**, **iTerm2**, **Terminal.app**, **Warp**, **WezTerm**, **Kitty**, **Alacritty**, **VS Code**) or desktop app (**Antigravity**, **Cursor**, **Claude Desktop**, **Codex Desktop**), NoteFork detects the active session and focuses it automatically.
-- Use the **Lock** button in the top bar, session picker, or branch tree to pin NoteFork to a specific session/branch even when switching between harnesses.
+- Every summon reloads the displayed session's content from disk and jumps to the newest turn—even when you continue working in the same session, or the session is locked.
+- Use the **Lock** button in the top bar, session picker, or branch tree to pin NoteFork to a specific session/branch even when switching between harnesses. Locking only prevents switching sessions; the locked session's latest content still auto-refreshes.
 - Use the **session dropdown** to filter by harness (`All / Claude / Codex / AGY / Cursor`) or search by session title, workspace path, or branch label; click the **ID** button anytime to copy a session ID.
-- Use the left **Turn Outline** (newest-first) to inspect token context fullness / cache hit rates and jump to any historical turn, or click the floating **Latest** button in the reader to jump straight back to the bottom.
+- Use the left **Turn Outline** (newest-first) to inspect token context fullness / cache hit rates and jump to any historical turn. The floating **Refresh** button in the reader forces a fresh reload from disk and jumps to the newest turn; the **Latest** button jumps straight back to the bottom.
 
 ### Inline Review Comments & Bookmarks
 
@@ -244,6 +245,7 @@ cd src-tauri && cargo test
 - [x] V1 Core: English & 中文 interface toggle
 - [x] V0.3: In-session Markdown & code/diff viewer with per-turn Modified Files cards, syntax highlighting, line numbers, and inline file annotations
 - [x] V0.3: Light / Dark / System / Time-scheduled themes, 9 per-mode code themes, overlay opacity control, collapsible sidebars (`⌘[` / `⌘]`), draggable comment popover, `Cmd/Ctrl+F` search, and auto-focusing GUI chat inputs on send
+- [x] V0.3.1: Live refresh reliability — summon always reloads the active/locked session detail and jumps to the newest turn, a manual **Refresh** button forces a fresh reload from disk, and Claude Code transcripts no longer truncate records appended after `last-prompt` checkpoints
 - [ ] Apple Developer ID code signing & notarization for macOS `.dmg` releases
 - [ ] Homebrew Cask distribution (`brew install --cask notefork`)
 - [ ] Additional harness adapters (e.g. OpenCode)

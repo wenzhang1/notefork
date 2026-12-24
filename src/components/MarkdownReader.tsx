@@ -68,6 +68,8 @@ export interface MarkdownReaderProps {
   onLoadEarlierTurns?: () => void;
   onLoadNewerTurns?: () => void;
   onJumpToLatest?: () => void;
+  onRefreshSession?: () => void | Promise<void>;
+  isRefreshing?: boolean;
   onLoadTurnSteps?: (turnId: string) => Promise<void>;
   onOpenExternalUrl?: (url: string) => void;
   onOpenLocalFile?: (
@@ -1450,6 +1452,8 @@ export const MarkdownReader = memo(function MarkdownReader({
   onLoadEarlierTurns,
   onLoadNewerTurns,
   onJumpToLatest,
+  onRefreshSession,
+  isRefreshing = false,
   onLoadTurnSteps,
   onOpenExternalUrl,
   onOpenLocalFile,
@@ -1897,17 +1901,42 @@ export const MarkdownReader = memo(function MarkdownReader({
         )}
       </div>
 
-      {session && turns.length > 0 && showScrollToBottom && (
-        <button
-          type="button"
-          data-testid="scroll-to-bottom-btn"
-          aria-label={t("reader.scrollToBottom")}
-          onClick={handleScrollToBottom}
-          className="absolute bottom-5 right-6 z-20 inline-flex items-center gap-1.5 rounded-full border nf-border bg-white/95 px-3 py-1.5 text-xs font-medium text-neutral-700 shadow-lg backdrop-blur-md transition-all hover:bg-white hover:text-neutral-950 dark:bg-neutral-800/95 dark:text-neutral-200 dark:hover:bg-neutral-800 dark:hover:text-white"
-        >
-          <span aria-hidden="true">↓</span>
-          <span>{t("reader.scrollToBottom")}</span>
-        </button>
+      {session && turns.length > 0 && (
+        <div className="absolute bottom-5 right-6 z-20 flex flex-col items-end gap-2">
+          {onRefreshSession && (
+            <button
+              type="button"
+              data-testid="refresh-session-btn"
+              aria-label={t("reader.refreshSession")}
+              title={t("reader.refreshSession")}
+              disabled={isRefreshing}
+              onClick={() => void onRefreshSession()}
+              className="inline-flex items-center gap-1.5 rounded-full border nf-border bg-white/95 px-3 py-1.5 text-xs font-medium text-neutral-700 shadow-lg backdrop-blur-md transition-all hover:bg-white hover:text-neutral-950 disabled:cursor-wait disabled:opacity-70 dark:bg-neutral-800/95 dark:text-neutral-200 dark:hover:bg-neutral-800 dark:hover:text-white"
+            >
+              <span
+                aria-hidden="true"
+                className={
+                  isRefreshing ? "inline-block animate-spin" : "inline-block"
+                }
+              >
+                ↻
+              </span>
+              <span>{t("reader.refreshSession")}</span>
+            </button>
+          )}
+          {showScrollToBottom && (
+            <button
+              type="button"
+              data-testid="scroll-to-bottom-btn"
+              aria-label={t("reader.scrollToBottom")}
+              onClick={handleScrollToBottom}
+              className="inline-flex items-center gap-1.5 rounded-full border nf-border bg-white/95 px-3 py-1.5 text-xs font-medium text-neutral-700 shadow-lg backdrop-blur-md transition-all hover:bg-white hover:text-neutral-950 dark:bg-neutral-800/95 dark:text-neutral-200 dark:hover:bg-neutral-800 dark:hover:text-white"
+            >
+              <span aria-hidden="true">↓</span>
+              <span>{t("reader.scrollToBottom")}</span>
+            </button>
+          )}
+        </div>
       )}
 
       {pendingSelection && (
