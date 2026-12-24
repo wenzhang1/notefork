@@ -163,6 +163,28 @@ const mainDetail: SessionDetail = {
   ],
 };
 
+const mainDetailWithSecondTurn: SessionDetail = {
+  ...mainDetail,
+  turns: [
+    mainDetail.turns[0],
+    {
+      ...mainDetail.turns[0],
+      id: "turn-2",
+      index: 2,
+      user_text: "Continue after codex CLI work",
+      assistant_blocks: [
+        {
+          kind: "text",
+          text: "Fresh turn two answer from disk.",
+          is_intermediate: false,
+        },
+      ],
+      assistant_markdown: "Fresh turn two answer from disk.",
+      native_anchor_id: "uuid-2",
+    },
+  ],
+};
+
 const childDetail: SessionDetail = {
   summary: sessionChild,
   is_git_repo: true,
@@ -613,6 +635,195 @@ describe("Workbench UI", () => {
       expect(getDetailCallsAfter).toBeGreaterThan(getDetailCallsBefore);
     });
     expect(screen.getByText("Can we use stateless JWT instead?")).toBeInTheDocument();
+  });
+
+  it("summoning_same_session_reloads_detail_and_shows_new_content", async () => {
+    let currentDetail = mainDetail;
+    setupMockBackend({
+      handlers: {
+        get_session_detail: () => currentDetail,
+      },
+    });
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByText("Migration Plan", { selector: "h2" })).toBeInTheDocument();
+    });
+
+    // New turn was written to disk while NoteFork was hidden.
+    currentDetail = mainDetailWithSecondTurn;
+    const getDetailCallsBefore = mockInvoke.mock.calls.filter(
+      ([cmd]) => cmd === "get_session_detail",
+    ).length;
+
+    await act(async () => {
+      eventHandlers["overlay-summoned"]?.({
+        payload: {
+          summoned_app: {
+            bundle_id: "com.mitchellh.ghostty",
+            pid: 4242,
+            name: "Ghostty",
+          },
+          summoned_session_id: "sess-main",
+          summoned_session: sessionMain,
+          session_match_exact: true,
+          accessibility_trusted: true,
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("Fresh turn two answer from disk.")).toBeInTheDocument();
+    });
+    const getDetailCallsAfter = mockInvoke.mock.calls.filter(
+      ([cmd]) => cmd === "get_session_detail",
+    ).length;
+    expect(getDetailCallsAfter).toBeGreaterThan(getDetailCallsBefore);
+    // The freshly loaded latest turn is expanded so new content is visible.
+    expect(screen.getByTestId("turn-toggle-turn-2")).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+  });
+
+  it("locked_session_keeps_selection_and_still_refreshes_on_summon", async () => {
+    let currentDetail = mainDetail;
+    setupMockBackend({
+      prefs: { ...basePrefs, locked_session_id: "sess-main" },
+      handlers: {
+        get_session_detail: (args) =>
+          args?.file_path === sessionChild.file_path ? childDetail : currentDetail,
+      },
+    });
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByText("Migration Plan", { selector: "h2" })).toBeInTheDocument();
+    });
+
+    currentDetail = mainDetailWithSecondTurn;
+    const getDetailCallsBefore = mockInvoke.mock.calls.filter(
+      ([cmd]) => cmd === "get_session_detail",
+    ).length;
+
+    // Summon from a terminal whose active session is sess-grpc: lock must keep
+    // sess-main selected, but sess-main's refreshed content must still load.
+    await act(async () => {
+      eventHandlers["overlay-summoned"]?.({
+        payload: {
+          summoned_app: {
+            bundle_id: "com.mitchellh.ghostty",
+            pid: 4242,
+            name: "Ghostty",
+          },
+          summoned_session_id: "sess-grpc",
+          summoned_session: sessionChild,
+          session_match_exact: true,
+          accessibility_trusted: true,
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("Fresh turn two answer from disk.")).toBeInTheDocument();
+    });
+    const getDetailCallsAfter = mockInvoke.mock.calls.filter(
+      ([cmd]) => cmd === "get_session_detail",
+    ).length;
+    expect(getDetailCallsAfter).toBeGreaterThan(getDetailCallsBefore);
+    // Locked session stays selected — not switched to sess-grpc.
+    expect(screen.queryByText("Here is the gRPC service proto sketch.")).not.toBeInTheDocument();
+    const header = document.querySelector("header")!;
+    expect(within(header).getByText("Auth Refactor")).toBeInTheDocument();
+  });
+
+  it("locked_session_still_auto_refreshes_on_session_updated", async () => {
+    let currentDetail = mainDetail;
+    setupMockBackend({
+      prefs: { ...basePrefs, locked_session_id: "sess-main" },
+      handlers: {
+        get_session_detail: () => currentDetail,
+      },
+    });
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByText("Migration Plan", { selector: "h2" })).toBeInTheDocument();
+    });
+
+    currentDetail = mainDetailWithSecondTurn;
+    const getDetailCallsBefore = mockInvoke.mock.calls.filter(
+      ([cmd]) => cmd === "get_session_detail",
+    ).length;
+
+    await act(async () => {
+      eventHandlers["session-updated"]?.({
+        payload: {
+          harness: "claude",
+          session_id: "sess-main",
+          path: sessionMain.file_path,
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("Fresh turn two answer from disk.")).toBeInTheDocument();
+    });
+    const getDetailCallsAfter = mockInvoke.mock.calls.filter(
+      ([cmd]) => cmd === "get_session_detail",
+    ).length;
+    expect(getDetailCallsAfter).toBeGreaterThan(getDetailCallsBefore);
+  });
+
+  it("manual_refresh_button_sits_above_scroll_to_bottom_and_forces_detail_reload", async () => {
+    const user = userEvent.setup();
+    let currentDetail = mainDetail;
+    setupMockBackend({
+      handlers: {
+        get_session_detail: () => currentDetail,
+      },
+    });
+    renderWorkbench();
+
+    await waitFor(() => {
+      expect(screen.getByText("Migration Plan", { selector: "h2" })).toBeInTheDocument();
+    });
+
+    const refreshBtn = screen.getByTestId("refresh-session-btn");
+    expect(refreshBtn).toHaveAccessibleName("Refresh");
+
+    // Scroll away from bottom so the scroll-to-bottom button also appears.
+    const scrollEl = screen.getByTestId("reader-scroll-container");
+    Object.defineProperty(scrollEl, "scrollHeight", { value: 2000, configurable: true });
+    Object.defineProperty(scrollEl, "clientHeight", { value: 600, configurable: true });
+    Object.defineProperty(scrollEl, "scrollTop", { value: 100, writable: true, configurable: true });
+    fireEvent.scroll(scrollEl);
+    const scrollBottomBtn = await screen.findByTestId("scroll-to-bottom-btn");
+    // Refresh button is rendered above (before) the scroll-to-bottom button.
+    expect(
+      refreshBtn.compareDocumentPosition(scrollBottomBtn) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    currentDetail = mainDetailWithSecondTurn;
+    const getDetailCallsBefore = mockInvoke.mock.calls.filter(
+      ([cmd]) => cmd === "get_session_detail",
+    ).length;
+
+    await user.click(refreshBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText("Fresh turn two answer from disk.")).toBeInTheDocument();
+    });
+    const getDetailCallsAfter = mockInvoke.mock.calls.filter(
+      ([cmd]) => cmd === "get_session_detail",
+    ).length;
+    expect(getDetailCallsAfter).toBeGreaterThan(getDetailCallsBefore);
+    expect(screen.getByTestId("turn-toggle-turn-2")).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    expect(await screen.findByText("Session refreshed.")).toBeInTheDocument();
   });
 
   it("cleans_up_deferred_event_listeners_under_strict_mode", async () => {

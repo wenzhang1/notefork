@@ -228,6 +228,7 @@ function AppWorkbench({
     Record<string, TurnStepsPayload>
   >({});
   const [isLoadingDetail, setIsLoadingDetail] = useState<boolean>(false);
+  const [isRefreshingSession, setIsRefreshingSession] = useState<boolean>(false);
   const [annotations, setAnnotations] = useState<Annotation[]>([]);
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
   const [preferences, setPreferences] = useState<UserPreferences>(DEFAULT_PREFERENCES);
@@ -442,6 +443,7 @@ function AppWorkbench({
   const hasEarlierTurnsRef = useRef<boolean>(false);
   const hasLaterTurnsRef = useRef<boolean>(false);
   const isLoadingTurnWindowRef = useRef<boolean>(false);
+  const isRefreshingSessionRef = useRef<boolean>(false);
   const detailRequestSeqRef = useRef<number>(0);
   const toastTimerRef = useRef<number | null>(null);
   const popoverOpenRef = useRef(false);
@@ -624,11 +626,17 @@ function AppWorkbench({
   );
 
   const loadSessionDetail = useCallback(
-    async (session: SessionSummary, preserveScroll: boolean) => {
+    async (
+      session: SessionSummary,
+      preserveScroll: boolean,
+      options?: { forceScrollToLatest?: boolean },
+    ) => {
       const reqSeq = ++detailRequestSeqRef.current;
-      const savedScrollTop = preserveScroll
-        ? scrollContainerRef.current?.scrollTop ?? null
-        : null;
+      const forceScrollToLatest = Boolean(options?.forceScrollToLatest);
+      const savedScrollTop =
+        preserveScroll && !forceScrollToLatest
+          ? scrollContainerRef.current?.scrollTop ?? null
+          : null;
       if (!preserveScroll) {
         setSessionDetail(null);
         setTurnOutline([]);
@@ -651,7 +659,7 @@ function AppWorkbench({
           detailRequestSeqRef.current !== reqSeq ||
           selectedSessionRef.current?.id !== session.id
         ) {
-          return;
+          return false;
         }
         setSessionDetail({
           summary: win.summary,
@@ -665,7 +673,23 @@ function AppWorkbench({
         setWindowEnd(win.window_end);
         setHasEarlierTurns(win.has_earlier);
         setHasLaterTurns(win.has_later);
-        if (preserveScroll && savedScrollTop !== null) {
+        if (forceScrollToLatest && win.turns.length > 0) {
+          // Summon / manual refresh: keep the current content on screen while
+          // fetching, then jump (and expand) the newest turn so fresh output
+          // is visible immediately.
+          const latestTurn = win.turns[win.turns.length - 1];
+          setActiveTurnId(latestTurn.id);
+          setScrollRequestNonce((n) => n + 1);
+          requestAnimationFrame(() => {
+            const latestEl = document.getElementById(`turn-${latestTurn.id}`);
+            if (latestEl?.scrollIntoView) {
+              latestEl.scrollIntoView({ behavior: "auto", block: "start" });
+            } else if (scrollContainerRef.current) {
+              scrollContainerRef.current.scrollTop =
+                scrollContainerRef.current.scrollHeight;
+            }
+          });
+        } else if (preserveScroll && savedScrollTop !== null) {
           requestAnimationFrame(() => {
             if (scrollContainerRef.current) {
               scrollContainerRef.current.scrollTop = savedScrollTop;
@@ -687,10 +711,12 @@ function AppWorkbench({
             });
           }
         }
+        return true;
       } catch (err) {
         if (detailRequestSeqRef.current === reqSeq) {
           showToast(tRef.current("toast.error", { error: String(err) }), "error");
         }
+        return false;
       } finally {
         if (
           !preserveScroll &&
@@ -703,6 +729,26 @@ function AppWorkbench({
     },
     [fetchSessionWindow, showToast],
   );
+
+  const handleRefreshSession = useCallback(async () => {
+    const current = selectedSessionRef.current;
+    if (!current || isRefreshingSessionRef.current) {
+      return;
+    }
+    isRefreshingSessionRef.current = true;
+    setIsRefreshingSession(true);
+    try {
+      const refreshed = await loadSessionDetail(current, true, {
+        forceScrollToLatest: true,
+      });
+      if (refreshed) {
+        showToast(tRef.current("toast.sessionRefreshed"));
+      }
+    } finally {
+      isRefreshingSessionRef.current = false;
+      setIsRefreshingSession(false);
+    }
+  }, [loadSessionDetail, showToast]);
 
   const handleLoadEarlierTurns = useCallback(async () => {
     const current = selectedSessionRef.current;
@@ -1139,6 +1185,7 @@ function AppWorkbench({
           return;
         }
         setOverlayContext(ctx);
+        const selectedIdBefore = selectedSessionRef.current?.id ?? null;
 
         // Switch to the detected active session when:
         //  1) we positively identified the exact session in the focused window (session_match_exact), OR
@@ -1198,12 +1245,19 @@ function AppWorkbench({
           setHasMoreSessions(freshPage.has_more);
           setBranchEdges(freshEdges);
           setPendingLinks(freshLinks);
+          const currentSelected = selectedSessionRef.current;
+          const syncedSelected = currentSelected
+            ? freshSessions.find((s) => s.id === currentSelected.id) ??
+              currentSelected
+            : currentSelected;
+          let nextSelected: SessionSummary | null = syncedSelected;
           if (!popoverOpenRef.current && isSessionLocked) {
             const lockedId = lockedSessionIdRef.current;
             if (lockedId && selectedSessionRef.current?.id !== lockedId) {
               const lockedMatch = freshSessions.find((s) => s.id === lockedId);
               if (lockedMatch) {
                 setSelectedSession(lockedMatch);
+                nextSelected = lockedMatch;
               } else {
                 syncSelectedSession(freshSessions);
               }
@@ -1216,12 +1270,14 @@ function AppWorkbench({
                 freshSessions.find((s) => s.id === directTarget.id) ??
                 directTarget;
               setSelectedSession(refreshed);
+              nextSelected = refreshed;
             } else if (ctx.summoned_session_id) {
               const match = freshSessions.find(
                 (s) => s.id === ctx.summoned_session_id,
               );
               if (match) {
                 setSelectedSession(match);
+                nextSelected = match;
               } else {
                 syncSelectedSession(freshSessions);
               }
@@ -1230,6 +1286,22 @@ function AppWorkbench({
             }
           } else {
             syncSelectedSession(freshSessions);
+          }
+
+          // Locking only prevents switching to another session; it must never
+          // prevent refreshing. Always reload the detail of the session that
+          // stays selected on summon, even when its id did not change (e.g.
+          // continuing in the same Codex/Claude session, or a locked session).
+          // When the id did change, the selectedSessionId effect reloads fresh
+          // detail with default scroll-to-latest behavior.
+          if (
+            !popoverOpenRef.current &&
+            nextSelected &&
+            nextSelected.id === selectedIdBefore
+          ) {
+            await loadSessionDetail(nextSelected, true, {
+              forceScrollToLatest: true,
+            });
           }
         } catch {
           // Ignore transient refresh failures.
@@ -2993,6 +3065,8 @@ function AppWorkbench({
               onLoadEarlierTurns={handleLoadEarlierTurns}
               onLoadNewerTurns={handleLoadNewerTurns}
               onJumpToLatest={handleJumpToLatest}
+              onRefreshSession={handleRefreshSession}
+              isRefreshing={isRefreshingSession}
               onLoadTurnSteps={handleLoadTurnSteps}
               onOpenExternalUrl={handleOpenExternalUrlStable}
               onOpenLocalFile={handleOpenLocalFileStable}
