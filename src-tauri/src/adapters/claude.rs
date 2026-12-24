@@ -404,28 +404,67 @@ fn resolve_active_leaf_uuid<'a>(
     records: &'a [Value],
     uuid_to_idx: &HashMap<String, usize>,
 ) -> Option<&'a str> {
-    for rec in records.iter().rev() {
+    // `last-prompt` is a periodically written checkpoint of the active branch
+    // (its leafUuid can lag behind records appended later in the same live turn).
+    let checkpoint_leaf = records.iter().rev().find_map(|rec| {
         if rec_type(rec) == Some("last-prompt") {
-            if let Some(leaf) = rec.get("leafUuid").and_then(Value::as_str) {
-                if uuid_to_idx.contains_key(leaf) {
-                    return Some(leaf);
-                }
-            }
+            rec.get("leafUuid")
+                .and_then(Value::as_str)
+                .filter(|leaf| uuid_to_idx.contains_key(*leaf))
+        } else {
+            None
         }
-    }
+    });
 
-    for rec in records.iter().rev() {
+    let newest_active_record = records.iter().rev().find_map(|rec| {
         if is_sidechain(rec) {
-            continue;
+            return None;
         }
         if matches!(rec_type(rec), Some("user") | Some("assistant")) {
-            if let Some(u) = rec_uuid(rec) {
-                return Some(u);
-            }
+            rec_uuid(rec)
+        } else {
+            None
         }
-    }
+    });
 
-    None
+    match (checkpoint_leaf, newest_active_record) {
+        (Some(checkpoint), Some(newest))
+            if newest == checkpoint
+                || chain_contains_ancestor(records, uuid_to_idx, newest, checkpoint) =>
+        {
+            // The newest record continues the checkpointed branch (records were
+            // appended after the last `last-prompt` was written) — follow it.
+            Some(newest)
+        }
+        // Either a record is an abandoned sibling branch (e.g. after `/rewind`),
+        // or there is no newer user/assistant record: keep the checkpoint leaf.
+        (Some(checkpoint), _) => Some(checkpoint),
+        (None, Some(newest)) => Some(newest),
+        (None, None) => None,
+    }
+}
+
+fn chain_contains_ancestor(
+    records: &[Value],
+    uuid_to_idx: &HashMap<String, usize>,
+    start_uuid: &str,
+    ancestor_uuid: &str,
+) -> bool {
+    let mut seen = HashSet::new();
+    let mut current = Some(start_uuid);
+    while let Some(u) = current {
+        if u == ancestor_uuid {
+            return true;
+        }
+        let Some(&idx) = uuid_to_idx.get(u) else {
+            break;
+        };
+        if !seen.insert(idx) {
+            break;
+        }
+        current = parent_uuid_of(&records[idx]);
+    }
+    false
 }
 
 fn walk_active_chain(
@@ -1476,6 +1515,129 @@ mod tests {
         assert_eq!(turn.last_cache_read_tokens, Some(4500));
         assert_eq!(turn.total_output_tokens, Some(40 + 160));
         assert_eq!(turn.headings, vec!["Findings", "Summary", "Next Steps"]);
+    }
+
+    #[test]
+    fn parses_records_appended_after_last_prompt_checkpoint() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("live.jsonl");
+        let sid = "sess-live";
+        let cwd = "/Users/dev/project";
+
+        let records = vec![
+            user_text_record("u1", None, sid, cwd, "2026-12-24T04:00:00Z", "Fix the parser"),
+            assistant_record(
+                "a1-step1",
+                "u1",
+                sid,
+                cwd,
+                "2026-12-24T04:00:05Z",
+                json!([
+                    { "type": "thinking", "thinking": "Inspecting parser." },
+                    { "type": "tool_use", "id": "tu-1", "name": "Edit", "input": { "file_path": "src/parser.rs" } }
+                ]),
+                Some(json!({
+                    "input_tokens": 1000,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 500,
+                    "output_tokens": 30
+                })),
+            ),
+            json!({
+                "type": "user",
+                "uuid": "u1-tr",
+                "parentUuid": "a1-step1",
+                "sessionId": sid,
+                "cwd": cwd,
+                "timestamp": "2026-12-24T04:00:06Z",
+                "isSidechain": false,
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "tu-1",
+                            "content": "ok",
+                            "is_error": false
+                        }
+                    ]
+                }
+            }),
+            // Checkpoint written mid-turn, before the final response streamed in.
+            last_prompt_record(sid, "u1-tr", cwd, "Fix the parser"),
+            // Records appended after the checkpoint continue the same branch.
+            assistant_record(
+                "a1-final",
+                "u1-tr",
+                sid,
+                cwd,
+                "2026-12-24T04:00:10Z",
+                json!([{ "type": "text", "text": "Parser fixed and verified." }]),
+                Some(json!({
+                    "input_tokens": 1200,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 800,
+                    "output_tokens": 60
+                })),
+            ),
+        ];
+
+        write_jsonl(&file, &records);
+        let (summary, turns) = parse_claude_session(&file).unwrap();
+        assert_eq!(summary.turn_count, 1);
+        assert_eq!(turns.len(), 1);
+        let turn = &turns[0];
+        assert_eq!(turn.id, "u1");
+        assert!(
+            turn.assistant_markdown.contains("Parser fixed and verified."),
+            "assistant text appended after last-prompt must be included: {:?}",
+            turn.assistant_markdown
+        );
+        assert_eq!(turn.native_anchor_id, "a1-final");
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert_eq!(turn.tool_calls[0].id, "tu-1");
+        assert_eq!(turn.total_output_tokens, Some(30 + 60));
+        assert_eq!(turn.last_context_tokens, Some(1200 + 800));
+    }
+
+    #[test]
+    fn keeps_last_prompt_leaf_when_abandoned_branch_appended_later() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("rewind.jsonl");
+        let sid = "sess-rewind";
+        let cwd = "/Users/dev/project";
+
+        let records = vec![
+            user_text_record("u1", None, sid, cwd, "2026-12-24T04:00:00Z", "Inspect"),
+            assistant_record(
+                "a1",
+                "u1",
+                sid,
+                cwd,
+                "2026-12-24T04:00:05Z",
+                json!([{ "type": "text", "text": "Active answer." }]),
+                None,
+            ),
+            last_prompt_record(sid, "a1", cwd, "Inspect"),
+            // Abandoned sibling branch appended after the checkpoint.
+            assistant_record(
+                "a1-abandoned",
+                "u1",
+                sid,
+                cwd,
+                "2026-12-24T04:00:06Z",
+                json!([{ "type": "text", "text": "Abandoned answer." }]),
+                None,
+            ),
+        ];
+
+        write_jsonl(&file, &records);
+        let (_summary, turns) = parse_claude_session(&file).unwrap();
+        assert_eq!(turns.len(), 1);
+        let turn = &turns[0];
+        assert!(turn.assistant_markdown.contains("Active answer."));
+        assert!(!turn.assistant_markdown.contains("Abandoned answer."));
+        assert_eq!(turn.native_anchor_id, "a1");
     }
 
     #[test]
