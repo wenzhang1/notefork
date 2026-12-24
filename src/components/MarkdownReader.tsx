@@ -56,6 +56,7 @@ export interface MarkdownReaderProps {
   activeBookmarkId?: string | null;
   autoExpandOnScroll?: boolean;
   closePopoverOnOutsideClick?: boolean;
+  findQuery?: string;
   scrollRequestNonce?: number;
   isLoading?: boolean;
   onCreateAnnotation: (anchor: TextAnchor, body: string) => void;
@@ -1437,6 +1438,7 @@ export const MarkdownReader = memo(function MarkdownReader({
   activeBookmarkId = null,
   autoExpandOnScroll = false,
   closePopoverOnOutsideClick = false,
+  findQuery = "",
   scrollRequestNonce = 0,
   isLoading = false,
   onCreateAnnotation,
@@ -1762,6 +1764,26 @@ export const MarkdownReader = memo(function MarkdownReader({
     ],
   );
 
+  const normalizedFindQuery = findQuery.trim().toLowerCase();
+  const findExpandedTurnIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!normalizedFindQuery) {
+      return ids;
+    }
+    for (const turn of turns) {
+      if (ids.size >= 20) {
+        break;
+      }
+      if (
+        turn.user_text.toLowerCase().includes(normalizedFindQuery) ||
+        turn.assistant_markdown.toLowerCase().includes(normalizedFindQuery)
+      ) {
+        ids.add(turn.id);
+      }
+    }
+    return ids;
+  }, [turns, normalizedFindQuery]);
+
   const windowFirstIndex = turns[0]?.index ?? 0;
   const windowLastIndex = turns[turns.length - 1]?.index ?? 0;
   const effectiveTotalTurns = totalTurns ?? turns.length;
@@ -1816,7 +1838,8 @@ export const MarkdownReader = memo(function MarkdownReader({
               const turnAnnotations = annotationsByTurn[turn.id] ?? EMPTY_ANNOTATIONS;
               const turnBookmarks = bookmarksByTurn[turn.id] ?? EMPTY_BOOKMARKS;
               const isExpanded =
-                turnOpenOverrides[turn.id] ?? turn.id === latestTurnId;
+                findExpandedTurnIds.has(turn.id) ||
+                (turnOpenOverrides[turn.id] ?? turn.id === latestTurnId);
 
               return (
                 <TurnArticle

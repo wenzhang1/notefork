@@ -3,8 +3,9 @@
 
 :root {
   color-scheme: light;
-  --nf-surface: rgba(255, 255, 255, 0.94);
-  --nf-surface-muted: rgba(246, 246, 248, 0.9);
+  --nf-bg-alpha: 0.96;
+  --nf-surface: rgba(255, 255, 255, var(--nf-bg-alpha));
+  --nf-surface-muted: rgba(246, 246, 248, calc(var(--nf-bg-alpha) * 0.95));
   --nf-border: rgba(15, 23, 42, 0.1);
   --nf-text: #171717;
   --nf-text-muted: #52525b;
@@ -41,8 +42,8 @@
 
 [data-theme="dark"] {
   color-scheme: dark;
-  --nf-surface: rgba(24, 24, 27, 0.96);
-  --nf-surface-muted: rgba(18, 18, 20, 0.94);
+  --nf-surface: rgba(24, 24, 27, var(--nf-bg-alpha));
+  --nf-surface-muted: rgba(18, 18, 20, calc(var(--nf-bg-alpha) * 0.95));
   --nf-border: rgba(255, 255, 255, 0.1);
   --nf-text: #f4f4f5;
   --nf-text-muted: #a1a1aa;
@@ -305,6 +306,17 @@ mark.nf-highlight-pending {
   background-color: rgba(59, 130, 246, 0.22);
   border-bottom: 1.5px solid rgba(59, 130, 246, 0.55);
   cursor: text;
+}
+
+/* Zero-DOM-mutation Cmd/Ctrl+F search highlights (CSS Custom Highlight API) */
+::highlight(nf-find-match) {
+  background-color: rgba(250, 204, 21, 0.42);
+  color: inherit;
+}
+
+::highlight(nf-find-active) {
+  background-color: rgba(249, 115, 22, 0.65);
+  color: #ffffff;
 }
 
 sup.nf-highlight-badge {

@@ -5,6 +5,7 @@ import {
   DEFAULT_APPEARANCE_SETTINGS,
   normalizeAppThemeMode,
   normalizeCodeTheme,
+  normalizeOverlayOpacity,
   type AppearanceSettings,
   type CodeThemeId,
 } from "../lib/codeThemes";
@@ -295,6 +296,45 @@ export function SettingsModal({
                     <option value="dark">{t("settings.themeDark")}</option>
                     <option value="schedule">{t("settings.themeSchedule")}</option>
                   </select>
+                </div>
+
+                {/* Overlay opacity slider */}
+                <div>
+                  <div className="mb-1 flex items-center justify-between">
+                    <label
+                      htmlFor="nf-settings-overlay-opacity"
+                      className="font-medium text-neutral-700 dark:text-neutral-300"
+                    >
+                      {t("settings.overlayOpacity")}
+                    </label>
+                    <span
+                      data-testid="settings-overlay-opacity-value"
+                      className="font-mono text-[11px] font-semibold text-neutral-600 dark:text-neutral-300"
+                    >
+                      {Math.round((appearance.overlayOpacity ?? 0.96) * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    id="nf-settings-overlay-opacity"
+                    data-testid="settings-overlay-opacity"
+                    type="range"
+                    min={55}
+                    max={100}
+                    step={1}
+                    value={Math.round((appearance.overlayOpacity ?? 0.96) * 100)}
+                    onChange={(e) =>
+                      onAppearanceChange({
+                        ...appearance,
+                        overlayOpacity: normalizeOverlayOpacity(
+                          Number(e.target.value) / 100,
+                        ),
+                      })
+                    }
+                    className="w-full accent-blue-600"
+                  />
+                  <p className="mt-0.5 text-[10.5px] text-neutral-500">
+                    {t("settings.overlayOpacityHint")}
+                  </p>
                 </div>
 
                 <div className="border-t nf-border pt-2.5 space-y-2.5">

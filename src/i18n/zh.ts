@@ -135,6 +135,13 @@ export const zh = {
   "commentPopover.saveBookmark": "★ 加为书签",
   "commentPopover.cancel": "取消 (Esc)",
   "commentPopover.addAction": "+ 添加批注 (⌘↵)",
+  "commentPopover.dragHint": "按住拖动位置",
+  "findBar.placeholder": "在当前页面搜索...",
+  "findBar.noMatches": "无匹配",
+  "findBar.caseSensitive": "区分大小写",
+  "findBar.previous": "上一个匹配 (Shift+Enter)",
+  "findBar.next": "下一个匹配 (Enter)",
+  "findBar.close": "关闭搜索 (Esc)",
 
   // Draft Comments Sidebar
   "draft.title": "待发送批注 ({count})",
@@ -278,6 +285,9 @@ export const zh = {
   "settings.syncCodeTheme": "按日间 / 夜间模式分别设置代码主题",
   "settings.codeThemeLight": "日间模式代码主题",
   "settings.codeThemeDark": "夜间模式代码主题",
+  "settings.overlayOpacity": "浮层透明度",
+  "settings.overlayOpacityHint":
+    "调整整体浮层背景不透明度（文字始终保持清晰可读）。",
   "settings.terminalGhostty": "Ghostty",
   "settings.terminalITerm2": "iTerm2",
   "settings.terminalApple": "Terminal.app（系统终端）",

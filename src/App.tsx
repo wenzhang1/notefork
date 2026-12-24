@@ -14,6 +14,7 @@ import { BranchModal } from "./components/BranchModal";
 import { BranchTree, type DeleteBranchOptions } from "./components/BranchTree";
 import { DraftCommentsSidebar, type SidebarScope } from "./components/DraftCommentsSidebar";
 import { FileViewer } from "./components/FileViewer";
+import { FindBar } from "./components/FindBar";
 import { MarkdownReader } from "./components/MarkdownReader";
 import { PendingLinkBanner } from "./components/PendingLinkBanner";
 import { SettingsModal } from "./components/SettingsModal";
@@ -357,7 +358,11 @@ function AppWorkbench({
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", resolvedAppTheme);
     document.documentElement.setAttribute("data-code-theme", codeTheme);
-  }, [resolvedAppTheme, codeTheme]);
+    document.documentElement.style.setProperty(
+      "--nf-bg-alpha",
+      String(appearance.overlayOpacity ?? 0.96),
+    );
+  }, [resolvedAppTheme, codeTheme, appearance.overlayOpacity]);
 
   const handleAppearanceChange = useCallback(
     (next: AppearanceSettings) => {
@@ -406,6 +411,16 @@ function AppWorkbench({
     } catch {
       // Ignore storage errors.
     }
+  }, []);
+
+  // In-page FindBar (Cmd/Ctrl + F)
+  const [findBarOpen, setFindBarOpen] = useState(false);
+  const [findFocusNonce, setFindFocusNonce] = useState(0);
+  const [findQuery, setFindQuery] = useState("");
+  const centerColumnRef = useRef<HTMLDivElement | null>(null);
+  const handleCloseFindBar = useCallback(() => {
+    setFindBarOpen(false);
+    setFindQuery("");
   }, []);
 
   // In-session file viewer tabs
@@ -1302,13 +1317,25 @@ function AppWorkbench({
     };
   }, [loadSessionDetail, refreshPendingLinks, syncSelectedSession]);
 
-  // Global Esc & sidebar toggle shortcuts (Cmd+[ / Cmd+])
+  // Global Esc, Cmd/Ctrl+F search, and sidebar toggle shortcuts (Cmd+[ / Cmd+])
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) {
         return;
       }
       if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey) {
+        if (
+          event.key.toLowerCase() === "f" &&
+          branchTargetTurn === null &&
+          !worktreesOpen &&
+          !settingsOpen &&
+          !aboutOpen
+        ) {
+          event.preventDefault();
+          setFindBarOpen(true);
+          setFindFocusNonce((n) => n + 1);
+          return;
+        }
         const activeTag = (document.activeElement as HTMLElement | null)?.tagName;
         const isEditable =
           activeTag === "INPUT" ||
@@ -1327,6 +1354,12 @@ function AppWorkbench({
         }
       }
       if (event.key !== "Escape" || event.defaultPrevented) {
+        return;
+      }
+      if (findBarOpen) {
+        event.preventDefault();
+        setFindBarOpen(false);
+        setFindQuery("");
         return;
       }
       if (branchTargetTurn !== null) {
@@ -1367,6 +1400,7 @@ function AppWorkbench({
     worktreesOpen,
     settingsOpen,
     aboutOpen,
+    findBarOpen,
     mismatchPending,
     commentPopoverOpen,
     handleToggleLeftSidebar,
@@ -2842,7 +2876,19 @@ function AppWorkbench({
         )}
 
         {/* Center column: Conversation & Opened Files */}
-        <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
+        <div
+          ref={centerColumnRef}
+          className="relative flex min-w-0 flex-1 flex-col overflow-hidden"
+        >
+          {findBarOpen && (
+            <FindBar
+              containerRef={centerColumnRef}
+              activeScopeKey={`${selectedSession?.id ?? ""}:${activeCenterTab}:${turns.length}:${scrollRequestNonce}`}
+              focusNonce={findFocusNonce}
+              onQueryChange={setFindQuery}
+              onClose={handleCloseFindBar}
+            />
+          )}
           {openFiles.length > 0 && (
             <div
               role="tablist"
@@ -2935,6 +2981,7 @@ function AppWorkbench({
               activeBookmarkId={activeBookmarkId}
               autoExpandOnScroll={Boolean(preferences.auto_expand_on_scroll)}
               closePopoverOnOutsideClick={closePopoverOnOutsideClick}
+              findQuery={activeCenterTab === "conversation" ? findQuery : ""}
               scrollRequestNonce={scrollRequestNonce}
               isLoading={isLoadingDetail}
               onCreateAnnotation={handleCreateAnnotationStable}

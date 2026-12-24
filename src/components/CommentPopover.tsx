@@ -12,6 +12,15 @@ export interface CommentPopoverProps {
   onCancel: () => void;
 }
 
+function clampPopoverPos(top: number, left: number): { top: number; left: number } {
+  const maxTop = Math.max(12, window.innerHeight - 230);
+  const maxLeft = Math.max(12, window.innerWidth - 332);
+  return {
+    top: Math.max(12, Math.min(maxTop, top)),
+    left: Math.max(12, Math.min(maxLeft, left)),
+  };
+}
+
 export function CommentPopover({
   mode,
   quote,
@@ -24,6 +33,10 @@ export function CommentPopover({
 }: CommentPopoverProps) {
   const { t } = useI18n();
   const [body, setBody] = useState(initialBody);
+  const [dragPos, setDragPos] = useState<{ top: number; left: number } | null>(() =>
+    position ? clampPopoverPos(position.top, position.left) : null,
+  );
+  const [isDragging, setIsDragging] = useState(false);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const onCancelRef = useRef(onCancel);
@@ -32,6 +45,14 @@ export function CommentPopover({
   useEffect(() => {
     setBody(initialBody);
   }, [initialBody]);
+
+  useEffect(() => {
+    if (position) {
+      setDragPos(clampPopoverPos(position.top, position.left));
+    } else {
+      setDragPos(null);
+    }
+  }, [position?.top, position?.left]);
 
   useEffect(() => {
     textareaRef.current?.focus();
@@ -68,6 +89,38 @@ export function CommentPopover({
     return () => window.removeEventListener("mousedown", handlePointerDown, true);
   }, [closeOnOutsideClick]);
 
+  const handleDragStart = (event: React.MouseEvent<HTMLDivElement>) => {
+    if (event.button !== 0) {
+      return;
+    }
+    const el = popoverRef.current;
+    if (!el) {
+      return;
+    }
+    event.preventDefault();
+    const rect = el.getBoundingClientRect();
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const origLeft = dragPos?.left ?? rect.left;
+    const origTop = dragPos?.top ?? rect.top;
+    setIsDragging(true);
+
+    const handleMove = (moveEvent: MouseEvent) => {
+      const dx = moveEvent.clientX - startX;
+      const dy = moveEvent.clientY - startY;
+      setDragPos(clampPopoverPos(origTop + dy, origLeft + dx));
+    };
+
+    const handleUp = () => {
+      setIsDragging(false);
+      window.removeEventListener("mousemove", handleMove);
+      window.removeEventListener("mouseup", handleUp);
+    };
+
+    window.addEventListener("mousemove", handleMove);
+    window.addEventListener("mouseup", handleUp);
+  };
+
   const handleSubmit = () => {
     const trimmed = body.trim();
     if (trimmed.length === 0) {
@@ -76,11 +129,11 @@ export function CommentPopover({
     onSave(trimmed);
   };
 
-  const style = position
+  const style = dragPos
     ? {
         position: "fixed" as const,
-        top: `${Math.max(12, Math.min(window.innerHeight - 230, position.top))}px`,
-        left: `${Math.max(12, Math.min(window.innerWidth - 332, position.left))}px`,
+        top: `${dragPos.top}px`,
+        left: `${dragPos.left}px`,
       }
     : undefined;
 
@@ -103,8 +156,23 @@ export function CommentPopover({
         }
       }}
     >
-      <div className="mb-1.5 text-[11px] font-semibold text-neutral-600 dark:text-neutral-300">
-        {mode === "edit" ? t("commentPopover.editTitle") : t("commentPopover.addTitle")}
+      <div
+        data-testid="comment-popover-drag-handle"
+        title={t("commentPopover.dragHint")}
+        onMouseDown={handleDragStart}
+        className={`mb-1.5 flex items-center justify-between select-none text-[11px] font-semibold text-neutral-600 dark:text-neutral-300 ${
+          isDragging ? "cursor-grabbing" : "cursor-grab"
+        }`}
+      >
+        <span>
+          {mode === "edit" ? t("commentPopover.editTitle") : t("commentPopover.addTitle")}
+        </span>
+        <span
+          aria-hidden="true"
+          className="rounded px-1 text-[11px] tracking-widest text-neutral-400 hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+        >
+          ⋮⋮
+        </span>
       </div>
       <blockquote className="mb-2 line-clamp-2 border-l-2 border-amber-400/80 pl-2 text-[11.5px] italic text-neutral-500 dark:text-neutral-400">
         “{quote}”

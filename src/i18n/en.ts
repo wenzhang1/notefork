@@ -134,6 +134,13 @@ export const en = {
   "commentPopover.saveBookmark": "★ Bookmark",
   "commentPopover.cancel": "Cancel (Esc)",
   "commentPopover.addAction": "+ Add Comment (⌘↵)",
+  "commentPopover.dragHint": "Drag to move",
+  "findBar.placeholder": "Find in page...",
+  "findBar.noMatches": "No results",
+  "findBar.caseSensitive": "Match case",
+  "findBar.previous": "Previous match (Shift+Enter)",
+  "findBar.next": "Next match (Enter)",
+  "findBar.close": "Close search (Esc)",
 
   // Draft Comments Sidebar
   "draft.title": "Draft Comments ({count})",
@@ -281,6 +288,9 @@ export const en = {
   "settings.syncCodeTheme": "Use separate code themes for Light & Dark mode",
   "settings.codeThemeLight": "Light mode code theme",
   "settings.codeThemeDark": "Dark mode code theme",
+  "settings.overlayOpacity": "Overlay opacity",
+  "settings.overlayOpacityHint":
+    "Adjusts window background transparency while keeping text sharp.",
   "settings.terminalGhostty": "Ghostty",
   "settings.terminalITerm2": "iTerm2",
   "settings.terminalApple": "Terminal.app",

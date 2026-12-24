@@ -2853,4 +2853,65 @@ describe("Workbench UI", () => {
     expect(shell).toHaveAttribute("data-theme", "light");
     expect(shell).toHaveAttribute("data-code-theme", "catppuccin-latte");
   });
+
+  it("supports_overlay_opacity_slider_draggable_comment_popover_and_cmd_f_search", async () => {
+    const user = userEvent.setup();
+    setupMockBackend({ annotationsBySession: { "sess-main": [] } });
+
+    const { container } = renderWorkbench();
+    const headingEl = await screen.findByText("Migration Plan", { selector: "h2" });
+
+    // 1. Adjust overlay opacity slider in Settings -> updates --nf-bg-alpha CSS variable
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    const opacitySlider = await screen.findByTestId("settings-overlay-opacity");
+    fireEvent.change(opacitySlider, { target: { value: "80" } });
+    expect(screen.getByTestId("settings-overlay-opacity-value")).toHaveTextContent("80%");
+    expect(document.documentElement.style.getPropertyValue("--nf-bg-alpha")).toBe("0.8");
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+
+    // 2. Open CommentPopover and drag it by its header handle
+    const proseBlock = headingEl.closest('[data-turn-prose="turn-1"]') as HTMLElement;
+    const range = document.createRange();
+    range.selectNodeContents(headingEl);
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+    fireEvent.mouseUp(proseBlock);
+
+    const dialog = await screen.findByRole("dialog", { name: "Add Comment" });
+    const initialLeft = Number.parseFloat(dialog.style.left || "0");
+    const initialTop = Number.parseFloat(dialog.style.top || "0");
+    const dragHandle = screen.getByTestId("comment-popover-drag-handle");
+
+    fireEvent.mouseDown(dragHandle, { button: 0, clientX: 200, clientY: 150 });
+    fireEvent.mouseMove(window, { clientX: 280, clientY: 210 });
+    fireEvent.mouseUp(window);
+
+    expect(Number.parseFloat(dialog.style.left)).toBe(initialLeft + 80);
+    expect(Number.parseFloat(dialog.style.top)).toBe(initialTop + 60);
+    await user.click(within(dialog).getByRole("button", { name: /Cancel/ }));
+
+    // 3. Press Cmd+F to open FindBar, search across turns (auto-expanding collapsed turns), cycle matches, and close with Esc
+    fireEvent.keyDown(window, { key: "f", metaKey: true });
+    const findInput = await screen.findByTestId("find-bar-input");
+    await user.type(findInput, "plan");
+
+    await waitFor(() => {
+      const countText = screen.getByTestId("find-bar-count").textContent ?? "";
+      expect(countText).toMatch(/^1 \/ [1-9]\d*$/);
+    });
+
+    // Step to next match via Enter
+    fireEvent.keyDown(findInput, { key: "Enter" });
+    await waitFor(() => {
+      const countText = screen.getByTestId("find-bar-count").textContent ?? "";
+      expect(countText).toMatch(/^[12] \/ [1-9]\d*$/);
+    });
+
+    // Press Escape closes FindBar WITHOUT calling hide_overlay
+    fireEvent.keyDown(findInput, { key: "Escape" });
+    expect(screen.queryByTestId("find-bar")).not.toBeInTheDocument();
+    expect(mockInvoke).not.toHaveBeenCalledWith("hide_overlay", expect.anything());
+    expect(container.querySelector('[data-testid="nf-app-shell"]')).not.toBeNull();
+  });
 });

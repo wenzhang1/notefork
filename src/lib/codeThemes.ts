@@ -25,6 +25,7 @@ export interface AppearanceSettings {
   codeThemeLight: CodeThemeId;
   codeThemeDark: CodeThemeId;
   codeThemeUnified: CodeThemeId;
+  overlayOpacity: number;
 }
 
 export const CODE_THEMES: CodeThemeOption[] = [
@@ -49,7 +50,16 @@ export const DEFAULT_APPEARANCE_SETTINGS: AppearanceSettings = {
   codeThemeLight: "github-light",
   codeThemeDark: "one-dark",
   codeThemeUnified: "github",
+  overlayOpacity: 0.96,
 };
+
+export function normalizeOverlayOpacity(raw: unknown): number {
+  const num = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(num)) {
+    return DEFAULT_APPEARANCE_SETTINGS.overlayOpacity;
+  }
+  return Math.min(1, Math.max(0.55, Math.round(num * 100) / 100));
+}
 
 export function normalizeCodeTheme(raw: string | null | undefined): CodeThemeId {
   const val = (raw ?? "").trim().toLowerCase();
@@ -123,6 +133,10 @@ export function loadSavedAppearanceSettings(): AppearanceSettings {
         codeThemeUnified: parsed.codeThemeUnified
           ? normalizeCodeTheme(parsed.codeThemeUnified)
           : DEFAULT_APPEARANCE_SETTINGS.codeThemeUnified,
+        overlayOpacity:
+          parsed.overlayOpacity !== undefined
+            ? normalizeOverlayOpacity(parsed.overlayOpacity)
+            : DEFAULT_APPEARANCE_SETTINGS.overlayOpacity,
       };
     }
     const legacyCodeTheme = window.localStorage.getItem(CODE_THEME_STORAGE_KEY);
