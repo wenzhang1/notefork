@@ -802,6 +802,15 @@ pub(crate) fn strip_xml_block(input: &str, open_tag: &str, close_tag: &str) -> S
     out
 }
 
+pub(crate) fn extract_xml_tag_body<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = text.find(&open)? + open.len();
+    let end = text[start..].find(&close)?;
+    let inner = text[start..start + end].trim();
+    (!inner.is_empty()).then_some(inner)
+}
+
 pub(crate) fn derive_title(user_text: &str) -> String {
     derive_title_with_limit(user_text, DEFAULT_TITLE_MAX_CHARS)
 }

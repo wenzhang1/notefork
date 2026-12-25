@@ -9,11 +9,13 @@ pub mod claude;
 pub mod codex;
 pub mod common;
 pub mod cursor;
+pub mod handoff;
 
 pub use common::{atomic_write, extract_headings, parse_complete_lines};
+pub use handoff::{build_prose_handoff, HandoffPayload};
 pub(crate) use common::{
     append_json_line, decode_file_uri, derive_title, file_mtime_rfc3339, file_stamp,
-    make_display_path, read_bounded_head_tail, strip_xml_block, truncate_chars, FileChangeTracker,
+    make_display_path, read_bounded_head_tail, extract_xml_tag_body, strip_xml_block, truncate_chars, FileChangeTracker,
     DEFAULT_TITLE_MAX_CHARS,
 };
 
