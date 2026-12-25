@@ -29,6 +29,12 @@
     &middot;
     <a href="CONTRIBUTING.md">参与贡献</a>
   </p>
+
+  <br />
+  <img src="https://github.com/user-attachments/assets/9cf8622a-13e3-4edd-9eca-4622973f2d6b" alt="NoteFork 内联划词批注演示" width="100%" />
+  <p align="center">
+    <sub><code>Option+Space</code> 呼出 &rarr; 像 Google Docs 一样划词写多条批注 &rarr; 一键结构化回传终端</sub>
+  </p>
 </div>
 
 <!-- TABLE OF CONTENTS -->
@@ -201,6 +207,10 @@ curl -fsSL https://raw.githubusercontent.com/wenzhang1/notefork/main/scripts/ins
    - 默认关闭「自动按回车发送」，方便确认后再提交。
    - 内置「会话不一致保护」，防止同一工具内把 A 会话的批注误贴进 B 会话。
 
+**演示 —— 会话内 Diff 预览与代码行批注：**
+
+https://github.com/user-attachments/assets/aab52276-8014-4003-8fc7-59f60d983024
+
 ### 无损分叉与代码隔离
 
 1. 点击任意轮次右上角的 **「从第 #N 轮分叉」**。
@@ -212,6 +222,10 @@ curl -fsSL https://raw.githubusercontent.com/wenzhang1/notefork/main/scripts/ins
    - **上下文交接**（Antigravity / Cursor）：勾选需保留的轮次粘贴至新对话（`Cmd+N` + 粘贴）并自动检测关联，也可按提示在客户端内手动 Fork。对 `agy` CLI 会话，NoteFork 会新开一个运行 `agy` 的终端窗口并复制交接内容，按 `Cmd+V` 粘贴即可；「回到此分支」会通过 `agy --conversation <id>` 打开对应会话，或切回已在运行它的终端。
    - **首条提示词**：启动分支时自动复制到剪贴板，会话加载后按 `Cmd+V` 即可发出。
 4. 在左侧「分支树」中随时切换、锁定、复制 ID、回到分支或删除分支（Claude Code / Codex 删除时可选是否同时删除本地会话文件，Antigravity / Cursor 始终只读），内置重复写入检测避免冲突。
+
+**演示 —— 无损会话分叉与 Git Worktree 代码隔离：**
+
+https://github.com/user-attachments/assets/00fa07d1-c87d-4853-a24f-19007481ba73
 
 ### 开发与测试
 

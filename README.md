@@ -29,6 +29,12 @@
     &middot;
     <a href="CONTRIBUTING.md">Contributing</a>
   </p>
+
+  <br />
+  <img src="https://github.com/user-attachments/assets/9cf8622a-13e3-4edd-9eca-4622973f2d6b" alt="NoteFork inline review comments demo" width="100%" />
+  <p align="center">
+    <sub><code>Option+Space</code> to summon &rarr; highlight &amp; leave inline review comments &rarr; 1-click send back to your terminal</sub>
+  </p>
 </div>
 
 <!-- TABLE OF CONTENTS -->
@@ -203,6 +209,10 @@ To let NoteFork automatically paste compiled feedback into your active terminal 
    - **Auto-press Enter** is off by default so you can always review before submitting.
    - A **Session Mismatch Guard** warns you if you switched to a different session than the one currently active in the same harness.
 
+**Demo — In-Session Diff Viewer & Code Line Comments:**
+
+https://github.com/user-attachments/assets/aab52276-8014-4003-8fc7-59f60d983024
+
 ### Non-Destructive Branching
 
 1. Click **Branch from Turn #N** on any turn header.
@@ -214,6 +224,10 @@ To let NoteFork automatically paste compiled feedback into your active terminal 
    - **Context Handoff** (Antigravity & Cursor): select turns to distill into a new chat (`Cmd+N` + paste) with automatic pending-link association, or fork natively inside the client if you prefer. For `agy` CLI sessions, NoteFork opens a fresh terminal session running `agy` and copies the handoff for `Cmd+V`; **Return to Branch** reopens the conversation via `agy --conversation <id>` or switches to the terminal already running it.
    - **Opening prompt**: copied automatically to clipboard for one-keystroke paste once the new session opens.
 4. Track, lock, copy session IDs, return to, or delete branches in the left **Branch Tree** (with optional local session file deletion for Claude Code / Codex and duplicate-writer detection).
+
+**Demo — Non-Destructive Fork & Git Worktree Isolation:**
+
+https://github.com/user-attachments/assets/00fa07d1-c87d-4853-a24f-19007481ba73
 
 ### Development & Testing
 
