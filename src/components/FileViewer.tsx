@@ -14,17 +14,22 @@ import {
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeRaw from "rehype-raw";
-import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
+import rehypeSanitize from "rehype-sanitize";
 import rehypeHighlight from "rehype-highlight";
 import hljs from "highlight.js/lib/common";
 import { useI18n } from "../i18n";
 import {
   captureTextAnchor,
   getAnchorableTextContent,
-  isIgnoredAnchorNode,
   resolveAnchorRange,
   type TextAnchor,
 } from "../lib/anchorEngine";
+import {
+  applyDomHighlightRange,
+  clearDomHighlights,
+  createHighlightTracker,
+  type HighlightVariant,
+} from "../lib/domHighlighter";
 import {
   makeFileTurnId,
   parseMarkdownLink,
@@ -36,6 +41,11 @@ import {
   type CodeThemeId,
 } from "../lib/codeThemes";
 import { tauriApi } from "../lib/tauriApi";
+import {
+  CodeBlock,
+  MARKDOWN_SANITIZE_SCHEMA,
+  safeMarkdownUrlTransform,
+} from "./CodeBlock";
 import { CommentPopover } from "./CommentPopover";
 import type { Annotation, Bookmark, LocalFileContent } from "../types/domain";
 
@@ -77,211 +87,7 @@ interface PendingSelection {
   position: { top: number; left: number };
 }
 
-type HighlightVariant = "draft" | "sent" | "bookmark" | "pending";
-
-interface TextSegment {
-  node: Text;
-  start: number;
-  end: number;
-}
-
-// Track only Text nodes created by our own splitText() calls so cleanup can
-// merge them back without ever calling container.normalize() on React-owned
-// sibling Text nodes (which breaks React's insertBefore anchors on async children).
-const FILE_SPLIT_TEXT_NODES = new WeakSet<Text>();
-
-function clearFileHighlights(container: HTMLElement): void {
-  const badges = container.querySelectorAll("sup[data-nf-badge]");
-  badges.forEach((badge) => badge.remove());
-  const marks = container.querySelectorAll("mark[data-nf-mark]");
-  if (marks.length === 0) {
-    return;
-  }
-  const touchedParents = new Set<Node>();
-  marks.forEach((mark) => {
-    const parent = mark.parentNode;
-    if (!parent) {
-      return;
-    }
-    touchedParents.add(parent);
-    while (mark.firstChild) {
-      parent.insertBefore(mark.firstChild, mark);
-    }
-    parent.removeChild(mark);
-  });
-
-  touchedParents.forEach((parent) => {
-    let child = parent.firstChild;
-    while (child) {
-      const next = child.nextSibling;
-      if (
-        child.nodeType === Node.TEXT_NODE &&
-        FILE_SPLIT_TEXT_NODES.has(child as Text) &&
-        child.previousSibling?.nodeType === Node.TEXT_NODE
-      ) {
-        (child.previousSibling as Text).appendData((child as Text).data);
-        FILE_SPLIT_TEXT_NODES.delete(child as Text);
-        parent.removeChild(child);
-      }
-      child = next;
-    }
-  });
-}
-
-function collectTextSegments(container: HTMLElement): TextSegment[] {
-  const doc = container.ownerDocument;
-  const walker = doc.createTreeWalker(container, NodeFilter.SHOW_TEXT);
-  const segments: TextSegment[] = [];
-  let offset = 0;
-  let current = walker.nextNode();
-  while (current) {
-    if (!isIgnoredAnchorNode(current, container)) {
-      const textNode = current as Text;
-      const len = textNode.data.length;
-      segments.push({ node: textNode, start: offset, end: offset + len });
-      offset += len;
-    }
-    current = walker.nextNode();
-  }
-  return segments;
-}
-
-const FILE_STRUCTURAL_CONTAINERS = new Set([
-  "UL",
-  "OL",
-  "TABLE",
-  "THEAD",
-  "TBODY",
-  "TFOOT",
-  "TR",
-  "DL",
-  "DIV",
-  "SECTION",
-  "ARTICLE",
-  "BLOCKQUOTE",
-]);
-
-function applyFileHighlightRange(
-  container: HTMLElement,
-  rangeStart: number,
-  rangeEnd: number,
-  itemId: string,
-  displayNumber: number | null,
-  variant: HighlightVariant,
-  isActive: boolean,
-  onSelect: (id: string) => void,
-): HTMLElement | null {
-  const segments = collectTextSegments(container);
-  const overlapping = segments.filter(
-    (seg) => seg.end > rangeStart && seg.start < rangeEnd,
-  );
-  if (overlapping.length === 0) {
-    return null;
-  }
-
-  let firstMark: HTMLElement | null = null;
-  let lastMark: HTMLElement | null = null;
-
-  for (let i = overlapping.length - 1; i >= 0; i -= 1) {
-    const seg = overlapping[i];
-    const localStart = Math.max(0, rangeStart - seg.start);
-    const localEnd = Math.min(seg.node.data.length, rangeEnd - seg.start);
-    if (localStart >= localEnd) {
-      continue;
-    }
-    const sliceText = seg.node.data.slice(localStart, localEnd);
-    const parentTag = seg.node.parentElement?.tagName ?? "";
-    if (
-      sliceText.trim().length === 0 &&
-      (sliceText.includes("\n") || FILE_STRUCTURAL_CONTAINERS.has(parentTag))
-    ) {
-      continue;
-    }
-    let targetNode = seg.node;
-    if (localEnd < targetNode.data.length) {
-      FILE_SPLIT_TEXT_NODES.add(targetNode.splitText(localEnd));
-    }
-    if (localStart > 0) {
-      targetNode = targetNode.splitText(localStart);
-      FILE_SPLIT_TEXT_NODES.add(targetNode);
-    }
-
-    const mark = container.ownerDocument.createElement("mark");
-    mark.setAttribute("data-nf-mark", itemId);
-    if (variant !== "draft") {
-      mark.setAttribute("data-nf-status", variant);
-    }
-    const baseClass =
-      variant === "pending"
-        ? "nf-highlight nf-highlight-pending"
-        : variant === "sent"
-          ? "nf-highlight nf-highlight-sent"
-          : variant === "bookmark"
-            ? "nf-highlight nf-highlight-bookmark"
-            : "nf-highlight";
-    mark.className = isActive ? `${baseClass} nf-highlight-active` : baseClass;
-    if (variant !== "pending") {
-      mark.addEventListener("click", (e) => {
-        e.stopPropagation();
-        onSelect(itemId);
-      });
-    }
-
-    targetNode.parentNode?.insertBefore(mark, targetNode);
-    mark.appendChild(targetNode);
-
-    if (!lastMark) {
-      lastMark = mark;
-    }
-    firstMark = mark;
-  }
-
-  if (lastMark && variant !== "pending") {
-    const badge = container.ownerDocument.createElement("sup");
-    badge.setAttribute("data-nf-badge", itemId);
-    badge.className =
-      variant === "sent"
-        ? "nf-highlight-badge nf-highlight-badge-sent"
-        : variant === "bookmark"
-          ? "nf-highlight-badge nf-highlight-badge-bookmark"
-          : "nf-highlight-badge";
-    badge.textContent =
-      variant === "sent"
-        ? "✓"
-        : variant === "bookmark"
-          ? "★"
-          : String(displayNumber ?? 1);
-    badge.addEventListener("click", (e) => {
-      e.stopPropagation();
-      onSelect(itemId);
-    });
-    lastMark.parentNode?.insertBefore(badge, lastMark.nextSibling);
-  }
-
-  return firstMark;
-}
-
-function safeUrlTransform(url: string): string {
-  const trimmed = url.trim();
-  if (/^(javascript|vbscript|data):/i.test(trimmed)) {
-    return "";
-  }
-  return trimmed;
-}
-
-const MARKDOWN_SANITIZE_SCHEMA = {
-  ...defaultSchema,
-  attributes: {
-    ...defaultSchema.attributes,
-    div: [...(defaultSchema.attributes?.div ?? []), "align"],
-    p: [...(defaultSchema.attributes?.p ?? []), "align"],
-    h1: [...(defaultSchema.attributes?.h1 ?? []), "align"],
-    h2: [...(defaultSchema.attributes?.h2 ?? []), "align"],
-    h3: [...(defaultSchema.attributes?.h3 ?? []), "align"],
-    img: [...(defaultSchema.attributes?.img ?? []), "width", "height", "align"],
-    a: [...(defaultSchema.attributes?.a ?? []), "id", "name"],
-  },
-};
+const FILE_HIGHLIGHT_TRACKER = createHighlightTracker();
 
 const HLJS_LANG_MAP: Record<string, string> = {
   typescript: "typescript",
@@ -519,99 +325,6 @@ function parseDiffRows(
   return rows;
 }
 
-function extractPreviewCodeMeta(children: ReactNode): { language: string; lineCount: number } {
-  let language = "";
-  let text = "";
-  const walk = (node: ReactNode): void => {
-    if (typeof node === "string" || typeof node === "number") {
-      text += String(node);
-      return;
-    }
-    if (Array.isArray(node)) {
-      node.forEach(walk);
-      return;
-    }
-    if (node && typeof node === "object" && "props" in node) {
-      const props = (node as { props?: { className?: string; children?: ReactNode } }).props;
-      if (!language && typeof props?.className === "string") {
-        const m = /language-([\w+-]+)/i.exec(props.className);
-        if (m) {
-          language = m[1].toLowerCase();
-        }
-      }
-      if (props?.children !== undefined) {
-        walk(props.children);
-      }
-    }
-  };
-  walk(children);
-  const normalized = text.replace(/\r\n/g, "\n").replace(/\n$/, "");
-  return {
-    language,
-    lineCount: normalized.length === 0 ? 1 : normalized.split("\n").length,
-  };
-}
-
-function PreviewCodeBlock({ children }: { children?: ReactNode }) {
-  const { t } = useI18n();
-  const [copied, setCopied] = useState(false);
-  const preRef = useRef<HTMLPreElement | null>(null);
-  const { language, lineCount } = useMemo(() => extractPreviewCodeMeta(children), [children]);
-
-  const handleCopy = async () => {
-    const codeText = preRef.current?.textContent ?? "";
-    try {
-      await navigator.clipboard?.writeText(codeText);
-    } catch {
-      // Ignore clipboard failures.
-    }
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1600);
-  };
-
-  return (
-    <div
-      className="nf-code-surface my-3 overflow-hidden rounded-lg border"
-      style={{ borderColor: "var(--nf-code-border)" }}
-    >
-      <div
-        data-nf-ignore-anchor="true"
-        className="flex items-center justify-between border-b px-2.5 py-1"
-        style={{
-          background: "var(--nf-code-header)",
-          borderColor: "var(--nf-code-border)",
-        }}
-      >
-        <span className="font-mono text-[10px] font-medium uppercase tracking-wide opacity-60">
-          {language || "code"}
-        </span>
-        <button
-          type="button"
-          data-nf-ignore-anchor="true"
-          onClick={() => void handleCopy()}
-          className="rounded px-1.5 py-0.5 text-[10.5px] font-medium opacity-75 transition-opacity hover:opacity-100"
-        >
-          {copied ? t("reader.copied") : t("reader.copyCode")}
-        </button>
-      </div>
-      <div className="flex overflow-x-auto" style={{ background: "var(--nf-code-bg)" }}>
-        <div
-          aria-hidden="true"
-          data-nf-ignore-anchor="true"
-          className="nf-code-gutter shrink-0 select-none px-2.5 py-[0.85rem] text-right font-mono text-[12.5px] leading-[1.55]"
-        >
-          {Array.from({ length: lineCount }, (_, idx) => (
-            <div key={idx}>{idx + 1}</div>
-          ))}
-        </div>
-        <pre ref={preRef} className="min-w-0 flex-1 !bg-transparent">
-          {children}
-        </pre>
-      </div>
-    </div>
-  );
-}
-
 function resolveRelativePath(baseFilePath: string, relativeSrc: string): string {
   const cleanSrc = relativeSrc.replace(/^file:\/\//i, "");
   if (cleanSrc.startsWith("/")) {
@@ -768,7 +481,7 @@ const FileMarkdownPreview = memo(function FileMarkdownPreview({
 
   const components = useMemo<Components>(
     () => ({
-      pre: ({ children }) => <PreviewCodeBlock>{children}</PreviewCodeBlock>,
+      pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
       img: ({ src, alt, width, height }) => (
         <LocalMarkdownImage
           src={src}
@@ -818,7 +531,7 @@ const FileMarkdownPreview = memo(function FileMarkdownPreview({
         [rehypeSanitize, MARKDOWN_SANITIZE_SCHEMA],
         rehypeHighlight,
       ]}
-      urlTransform={safeUrlTransform}
+      urlTransform={safeMarkdownUrlTransform}
       components={components}
     >
       {content}
@@ -1160,7 +873,7 @@ export const FileViewer = memo(function FileViewer({
         item.variant === "bookmark"
           ? item.id === activeBookmarkId
           : item.id === activeAnnotationId;
-      const firstMark = applyFileHighlightRange(
+      const firstMark = applyDomHighlightRange(
         el,
         item.start,
         item.end,
@@ -1171,6 +884,7 @@ export const FileViewer = memo(function FileViewer({
         item.variant === "bookmark"
           ? (id) => onSelectBookmark?.(id)
           : onSelectAnnotation,
+        FILE_HIGHLIGHT_TRACKER,
       );
       if (isActive && firstMark) {
         activeMark = firstMark;
@@ -1189,7 +903,7 @@ export const FileViewer = memo(function FileViewer({
     }
 
     return () => {
-      clearFileHighlights(el);
+      clearDomHighlights(el, FILE_HIGHLIGHT_TRACKER);
     };
   }, [
     file,
