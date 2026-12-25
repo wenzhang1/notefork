@@ -245,6 +245,7 @@ cd src-tauri && cargo test
 - [x] V0.3：日间/夜间/跟随系统/按时间段外观主题、9 套分模式代码主题、浮层透明度调节、左右栏折叠（`⌘[` / `⌘]`）、批注框拖动、`⌘F` 页内搜索与 GUI 输入框失焦自动聚焦
 - [x] V0.3.1：实时刷新可靠性修复 —— 呼出时始终重新加载当前/锁定会话详情并跳转到最新轮次，新增阅读区 **刷新** 按钮强制从磁盘重新读取，修复 Claude Code 在 `last-prompt` 快照之后追加记录被截断的问题
 - [x] V0.3.2：终端会话精准识别与 Antigravity `agy` CLI 支持 —— 跟随 Claude Code / Codex 在 TUI 内 `/resume` 切换后的当前会话，扫描 `~/.gemini/antigravity-cli` 的会话日志与元数据，识别终端中的 `agy` CLI 活跃会话并支持唤起定位、批注回传、上下文交接与回到分支，在同一终端运行多个工具时选中最近活跃的会话
+- [x] V0.3.3：架构模块化重构、Cursor 长对话去重与原生 macOS 状态栏图标 —— 拆分 Rust 后端（命令/监听/macOS 底层 FFI 隔离/四端对称适配器子模块）与前端（统一 DOM 高亮引擎与领域 Hooks），修复 Cursor 上下文压缩导致的重复 user 轮次与多路径会话重复，并升级为自适应深浅色模式的 macOS 单色模板状态栏图标
 - [ ] Apple Developer ID 签名与公证的 macOS `.dmg` 发布
 - [ ] Homebrew Cask 分发（`brew install --cask notefork`）
 - [ ] 更多 AI 编程工具适配（如 OpenCode）
