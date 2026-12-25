@@ -325,6 +325,9 @@ pub(crate) fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 
     #[cfg(target_os = "macos")]
     {
+        // Keep `icons/tray-template.png` tracked in rustc's dep-info because
+        // `tauri::include_image!` decodes via a proc-macro into an OUT_DIR file.
+        const _TRAY_TEMPLATE_ICON_DEP: &[u8] = include_bytes!("../icons/tray-template.png");
         builder = builder.icon_templated(tauri::include_image!("icons/tray-template.png"));
     }
     #[cfg(not(target_os = "macos"))]
