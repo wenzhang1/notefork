@@ -64,22 +64,28 @@ impl SessionIndexer {
 
         let cursor_meta = cursor::load_cursor_metadata(&roots.cursor_user_dir);
         let cursor_archived = cursor::load_molten_archived_ids(&roots.cursor_user_dir);
-        let mut cursor_candidates: Vec<(SystemTime, PathBuf)> = Vec::new();
-        let mut seen_cursor_ids = HashSet::new();
+        let mut cursor_by_id: HashMap<String, (SystemTime, PathBuf)> = HashMap::new();
         for (id, path) in discover_cursor_transcripts(&roots.cursor_projects) {
             if cursor_meta.get(&id).is_some_and(|m| m.is_subagent)
                 || cursor_archived.contains(&id)
             {
                 continue;
             }
-            seen_cursor_ids.insert(id);
             let mtime = fs::metadata(&path)
                 .and_then(|m| m.modified())
                 .unwrap_or(SystemTime::UNIX_EPOCH);
-            cursor_candidates.push((mtime, path));
+            match cursor_by_id.get(&id) {
+                Some((prev_mtime, prev_path))
+                    if *prev_mtime > mtime || (*prev_mtime == mtime && *prev_path >= path) => {}
+                _ => {
+                    cursor_by_id.insert(id, (mtime, path));
+                }
+            }
         }
+        let mut cursor_candidates: Vec<(SystemTime, PathBuf)> = cursor_by_id.values().cloned().collect();
         for (id, molten_path, mtime) in cursor::discover_molten_sessions(&roots.cursor_user_dir) {
-            if !cursor_archived.contains(&id) && seen_cursor_ids.insert(id) {
+            if !cursor_archived.contains(&id) && !cursor_by_id.contains_key(&id) {
+                cursor_by_id.insert(id, (mtime, molten_path.clone()));
                 cursor_candidates.push((mtime, molten_path));
             }
         }
@@ -184,7 +190,7 @@ impl SessionIndexer {
         if include(HarnessKind::Cursor) {
             let cursor_meta = cursor::load_cursor_metadata(&roots.cursor_user_dir);
             let cursor_archived = cursor::load_molten_archived_ids(&roots.cursor_user_dir);
-            let mut seen_cursor_ids = HashSet::new();
+            let mut cursor_by_id: HashMap<String, (SystemTime, PathBuf)> = HashMap::new();
             for (composer_id, path) in discover_cursor_transcripts(&roots.cursor_projects) {
                 if cursor_meta.get(&composer_id).is_some_and(|m| m.is_subagent)
                     || cursor_archived.contains(&composer_id)
@@ -192,14 +198,23 @@ impl SessionIndexer {
                 {
                     continue;
                 }
-                seen_cursor_ids.insert(composer_id);
                 let mtime = fs::metadata(&path)
                     .and_then(|m| m.modified())
                     .unwrap_or(SystemTime::UNIX_EPOCH);
+                match cursor_by_id.get(&composer_id) {
+                    Some((prev_mtime, prev_path))
+                        if *prev_mtime > mtime
+                            || (*prev_mtime == mtime && *prev_path >= path) => {}
+                    _ => {
+                        cursor_by_id.insert(composer_id, (mtime, path));
+                    }
+                }
+            }
+            for (_id, (mtime, path)) in &cursor_by_id {
                 entries.push(CatalogEntry {
-                    mtime,
+                    mtime: *mtime,
                     harness: HarnessKind::Cursor,
-                    path,
+                    path: path.clone(),
                 });
             }
             for (session_id, molten_path, mtime) in
@@ -207,8 +222,9 @@ impl SessionIndexer {
             {
                 if !cursor_archived.contains(&session_id)
                     && !excluded_ids.contains(&session_id)
-                    && seen_cursor_ids.insert(session_id)
+                    && !cursor_by_id.contains_key(&session_id)
                 {
+                    cursor_by_id.insert(session_id, (mtime, molten_path.clone()));
                     entries.push(CatalogEntry {
                         mtime,
                         harness: HarnessKind::Cursor,

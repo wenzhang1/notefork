@@ -264,6 +264,182 @@ fn loads_cursor_sqlite_metadata_workspace_cwd_and_context_tokens() {
 }
 
 #[test]
+fn skips_cursor_compaction_preamble_and_replayed_user_queries_while_merging_inflight_reply() {
+    let dir = tempdir().unwrap();
+    let transcript = dir.path().join("compacted-session.jsonl");
+
+    write_jsonl(
+        &transcript,
+        &[
+            json!({
+                "role": "user",
+                "message": {
+                    "content": [{
+                        "type": "text",
+                        "text": "<timestamp>Monday, Dec 14, 2026, 4:00 PM (UTC+8)</timestamp>\n<user_query>\nFirst question\n</user_query>"
+                    }]
+                }
+            }),
+            json!({
+                "role": "assistant",
+                "message": { "content": [{ "type": "text", "text": "First answer" }] }
+            }),
+            json!({
+                "role": "user",
+                "message": {
+                    "content": [{
+                        "type": "text",
+                        "text": "<timestamp>Monday, Dec 14, 2026, 4:26 PM (UTC+8)</timestamp>\n<user_query>\nRouter firmware 386\n</user_query>"
+                    }]
+                }
+            }),
+            json!({
+                "role": "assistant",
+                "message": {
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "call-pre-compact",
+                        "name": "WebSearch",
+                        "input": { "query": "RT-AC68U WireGuard" }
+                    }]
+                }
+            }),
+            // Synthetic Cursor compaction context-rebuild header (no <user_query>, no <timestamp>)
+            json!({
+                "role": "user",
+                "message": {
+                    "content": [{
+                        "type": "text",
+                        "text": "<available_subagent_types> Available subagent_types </available_subagent_types>\n<dynamic_tool_catalog> Tools </dynamic_tool_catalog>"
+                    }]
+                }
+            }),
+            // Replayed historical user_query lines (no <timestamp>, consecutive)
+            json!({
+                "role": "user",
+                "message": {
+                    "content": [{
+                        "type": "text",
+                        "text": "<user_query>\nFirst question\n</user_query>"
+                    }]
+                }
+            }),
+            json!({
+                "role": "user",
+                "message": {
+                    "content": [{
+                        "type": "text",
+                        "text": "<user_query>\nRouter firmware 386\n</user_query>"
+                    }]
+                }
+            }),
+            // Final assistant answer to Turn 2 after compaction
+            json!({
+                "role": "assistant",
+                "message": {
+                    "content": [{
+                        "type": "text",
+                        "text": "RT-AC68U does not support WireGuard."
+                    }]
+                }
+            }),
+            // Legitimate new Turn 3 whose text happens to repeat Turn 1 (has <timestamp>)
+            json!({
+                "role": "user",
+                "message": {
+                    "content": [{
+                        "type": "text",
+                        "text": "<timestamp>Monday, Dec 14, 2026, 4:29 PM (UTC+8)</timestamp>\n<user_query>\nFirst question\n</user_query>"
+                    }]
+                }
+            }),
+            json!({
+                "role": "assistant",
+                "message": { "content": [{ "type": "text", "text": "Fresh answer" }] }
+            }),
+            json!({ "type": "turn_ended", "status": "completed" }),
+        ],
+    );
+
+    let (summary, turns) = parse_cursor_session(&transcript).unwrap();
+    assert_eq!(turns.len(), 3);
+    assert_eq!(summary.turn_count, 3);
+
+    assert_eq!(turns[0].user_text, "First question");
+    assert_eq!(turns[0].assistant_markdown, "First answer");
+    assert!(turns[0].is_before_compaction);
+
+    assert_eq!(turns[1].user_text, "Router firmware 386");
+    assert_eq!(turns[1].tool_calls.len(), 1);
+    assert_eq!(turns[1].tool_calls[0].name, "WebSearch");
+    assert_eq!(
+        turns[1].assistant_markdown,
+        "RT-AC68U does not support WireGuard."
+    );
+    assert!(turns[1].is_before_compaction);
+
+    assert_eq!(turns[2].user_text, "First question");
+    assert_eq!(turns[2].assistant_markdown, "Fresh answer");
+    assert!(!turns[2].is_before_compaction);
+
+    let fast = parse_cursor_summary_fast(&transcript).unwrap();
+    assert_eq!(fast.turn_count, 3);
+}
+
+#[test]
+fn skips_headerless_cursor_replay_block_without_dropping_real_turns() {
+    let dir = tempdir().unwrap();
+    let transcript = dir.path().join("headerless-replay.jsonl");
+
+    write_jsonl(
+        &transcript,
+        &[
+            json!({
+                "role": "user",
+                "message": { "content": [{ "type": "text", "text": "<timestamp>T1</timestamp>\n<user_query>Alpha</user_query>" }] }
+            }),
+            json!({
+                "role": "assistant",
+                "message": { "content": [{ "type": "text", "text": "Alpha reply" }] }
+            }),
+            json!({
+                "role": "user",
+                "message": { "content": [{ "type": "text", "text": "<timestamp>T2</timestamp>\n<user_query>Beta</user_query>" }] }
+            }),
+            // Replay block without synthetic preamble header: 2+ consecutive timestamp-less duplicates
+            json!({
+                "role": "user",
+                "message": { "content": [{ "type": "text", "text": "<user_query>Alpha</user_query>" }] }
+            }),
+            json!({
+                "role": "user",
+                "message": { "content": [{ "type": "text", "text": "<user_query>Beta</user_query>" }] }
+            }),
+            json!({
+                "role": "assistant",
+                "message": { "content": [{ "type": "text", "text": "Beta reply" }] }
+            }),
+            json!({
+                "role": "user",
+                "message": { "content": [{ "type": "text", "text": "<timestamp>T3</timestamp>\n<user_query>Gamma</user_query>" }] }
+            }),
+            json!({
+                "role": "assistant",
+                "message": { "content": [{ "type": "text", "text": "Gamma reply" }] }
+            }),
+        ],
+    );
+
+    let (_summary, turns) = parse_cursor_session(&transcript).unwrap();
+    assert_eq!(turns.len(), 3);
+    assert_eq!(turns[0].user_text, "Alpha");
+    assert_eq!(turns[1].user_text, "Beta");
+    assert_eq!(turns[1].assistant_markdown, "Beta reply");
+    assert_eq!(turns[2].user_text, "Gamma");
+    assert_eq!(turns[2].assistant_markdown, "Gamma reply");
+}
+
+#[test]
 #[ignore]
 fn smoke_real_local_cursor_session() {
     let home = std::env::var("HOME").unwrap();

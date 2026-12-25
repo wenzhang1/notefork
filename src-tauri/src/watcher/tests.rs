@@ -913,3 +913,43 @@ fn scan_page_excluding_hides_dismissed_codex_branch() {
     assert_eq!(search_page.sessions.len(), 1);
     assert_eq!(search_page.sessions[0].id, parent_id);
 }
+
+#[test]
+fn deduplicates_cursor_transcripts_with_same_session_id_keeping_newest() {
+    let dir = tempdir().unwrap();
+    let cursor_projects = dir.path().join(".cursor/projects");
+    let older_path = cursor_projects
+        .join("proj-a/agent-transcripts/same-session.jsonl");
+    let newer_path = cursor_projects
+        .join("proj-b/agent-transcripts/same-session/same-session.jsonl");
+
+    write_jsonl(
+        &older_path,
+        &[json!({
+            "role": "user",
+            "message": { "content": [{ "type": "text", "text": "<user_query>Older copy</user_query>" }] }
+        })],
+    );
+    thread::sleep(Duration::from_millis(25));
+    write_jsonl(
+        &newer_path,
+        &[json!({
+            "role": "user",
+            "message": { "content": [{ "type": "text", "text": "<user_query>Newer copy</user_query>" }] }
+        })],
+    );
+
+    let roots = WatchRoots {
+        cursor_projects,
+        ..WatchRoots::default()
+    };
+
+    let catalog = SessionIndexer::discover_catalog(&roots, Some(HarnessKind::Cursor));
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog[0].path, newer_path);
+
+    let scanned = SessionIndexer::scan_all(&roots);
+    assert_eq!(scanned.len(), 1);
+    assert_eq!(scanned[0].id, "same-session");
+    assert_eq!(scanned[0].title, "Newer copy");
+}

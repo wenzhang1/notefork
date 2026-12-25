@@ -52,7 +52,17 @@ pub(crate) fn clean_cursor_user_text(raw: &str) -> CleanedCursorUserInput {
     }
 }
 
-fn extract_user_content_and_images(rec: &Value) -> Option<(CleanedCursorUserInput, Vec<String>)> {
+fn is_cursor_synthetic_system_preamble(raw: &str) -> bool {
+    if raw.contains("<user_query>") {
+        return false;
+    }
+    raw.contains("<available_subagent_types>")
+        || raw.contains("<available_subagent_models>")
+        || raw.contains("<dynamic_tool_catalog>")
+        || raw.contains("<dynamic_tool_namespaces>")
+}
+
+fn extract_raw_user_text_and_images(rec: &Value) -> Option<(String, Vec<String>)> {
     let content = rec.get("message")?.get("content")?;
     let mut text_parts = Vec::new();
     let mut images = Vec::new();
@@ -119,12 +129,42 @@ fn extract_user_content_and_images(rec: &Value) -> Option<(CleanedCursorUserInpu
         _ => return None,
     }
 
-    let joined = text_parts.join("\n\n");
+    Some((text_parts.join("\n\n"), images))
+}
+
+fn extract_user_content_and_images(rec: &Value) -> Option<(CleanedCursorUserInput, Vec<String>)> {
+    let (joined, images) = extract_raw_user_text_and_images(rec)?;
+    if images.is_empty() && is_cursor_synthetic_system_preamble(&joined) {
+        return None;
+    }
     let cleaned = clean_cursor_user_text(&joined);
     if cleaned.text.is_empty() && images.is_empty() {
         return None;
     }
     Some((cleaned, images))
+}
+
+fn is_cursor_synthetic_user_record(rec: &Value) -> bool {
+    if rec.get("role").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    let Some((joined, images)) = extract_raw_user_text_and_images(rec) else {
+        return false;
+    };
+    images.is_empty() && is_cursor_synthetic_system_preamble(&joined)
+}
+
+fn is_timestamp_less_replayed_user(rec: &Value, seen_user_texts: &HashSet<String>) -> bool {
+    if rec.get("role").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    let Some((cleaned, images)) = extract_user_content_and_images(rec) else {
+        return false;
+    };
+    cleaned.timestamp.is_empty()
+        && cleaned.address.is_none()
+        && images.is_empty()
+        && seen_user_texts.contains(cleaned.text.trim())
 }
 
 fn summarize_tool_input(input: Option<&Value>) -> String {
@@ -177,6 +217,7 @@ pub(super) struct WorkingTurn {
     pub(super) tool_calls: Vec<ToolCallSummary>,
     pub(super) file_changes: FileChangeTracker,
     pub(super) timestamp: String,
+    pub(super) is_before_compaction: bool,
     pub(super) native_anchor_id: String,
 }
 
@@ -255,7 +296,7 @@ impl WorkingTurn {
             last_context_tokens: None,
             last_cache_read_tokens: None,
             total_output_tokens: None,
-            is_before_compaction: false,
+            is_before_compaction: self.is_before_compaction,
             is_truncated: false,
             native_anchor_id: self.native_anchor_id,
             thinking_count,
@@ -271,20 +312,62 @@ pub fn parse_cursor_session(path: &Path) -> Result<(SessionSummary, Vec<Turn>)> 
     }
     let bytes = fs::read(path)?;
     let (lines, _consumed) = parse_complete_lines(&bytes);
+    let records: Vec<(usize, Value)> = lines
+        .into_iter()
+        .enumerate()
+        .filter_map(|(line_idx, line)| {
+            serde_json::from_slice::<Value>(line)
+                .ok()
+                .map(|rec| (line_idx, rec))
+        })
+        .collect();
 
     let mut turns: Vec<WorkingTurn> = Vec::new();
     let mut used_ids: HashSet<String> = HashSet::new();
+    let mut seen_user_texts: HashSet<String> = HashSet::new();
+    let mut in_compaction_replay = false;
 
-    for (line_idx, line) in lines.into_iter().enumerate() {
-        let Ok(rec) = serde_json::from_slice::<Value>(line) else {
-            continue;
-        };
-
+    for (rec_pos, (line_idx, rec)) in records.iter().enumerate() {
         match rec.get("role").and_then(Value::as_str) {
             Some("user") => {
-                let Some((cleaned, user_images)) = extract_user_content_and_images(&rec) else {
+                if is_cursor_synthetic_user_record(rec) {
+                    for turn in &mut turns {
+                        turn.is_before_compaction = true;
+                    }
+                    in_compaction_replay = true;
+                    continue;
+                }
+                let Some((cleaned, user_images)) = extract_user_content_and_images(rec) else {
                     continue;
                 };
+                let normalized_text = cleaned.text.trim();
+                let is_replay_candidate = cleaned.timestamp.is_empty()
+                    && cleaned.address.is_none()
+                    && user_images.is_empty()
+                    && !normalized_text.is_empty()
+                    && seen_user_texts.contains(normalized_text);
+                if in_compaction_replay && is_replay_candidate {
+                    continue;
+                }
+                if !in_compaction_replay
+                    && is_replay_candidate
+                    && records
+                        .get(rec_pos + 1)
+                        .is_some_and(|(_, next_rec)| {
+                            is_timestamp_less_replayed_user(next_rec, &seen_user_texts)
+                        })
+                {
+                    for turn in &mut turns {
+                        turn.is_before_compaction = true;
+                    }
+                    in_compaction_replay = true;
+                    continue;
+                }
+
+                in_compaction_replay = false;
+                if !normalized_text.is_empty() {
+                    seen_user_texts.insert(normalized_text.to_string());
+                }
                 let index = turns.len() + 1;
                 let id = cleaned
                     .address
@@ -301,10 +384,12 @@ pub fn parse_cursor_session(path: &Path) -> Result<(SessionSummary, Vec<Turn>)> 
                     tool_calls: Vec::new(),
                     file_changes: FileChangeTracker::default(),
                     timestamp: cleaned.timestamp,
+                    is_before_compaction: false,
                     native_anchor_id: format!("line-{line_idx}"),
                 });
             }
             Some("assistant") => {
+                in_compaction_replay = false;
                 let Some(current) = turns.last_mut() else {
                     continue;
                 };
@@ -431,26 +516,61 @@ pub fn parse_cursor_summary_fast(path: &Path) -> Result<SessionSummary> {
     let (head_lines, _) = parse_complete_lines(&head);
     let (tail_lines, _) = parse_complete_lines(&tail);
 
-    let mut valid_records = 0usize;
+    let records: Vec<Value> = head_lines
+        .into_iter()
+        .chain(tail_lines.into_iter())
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .collect();
+
+    let valid_records = records.len();
     let mut title: Option<String> = None;
     let mut turn_count = 0usize;
+    let mut seen_user_texts: HashSet<String> = HashSet::new();
+    let mut in_compaction_replay = false;
 
-    for line in head_lines.into_iter().chain(tail_lines.into_iter()) {
-        let Ok(rec) = serde_json::from_slice::<Value>(line) else {
-            continue;
-        };
-        valid_records += 1;
-
-        if rec.get("role").and_then(Value::as_str) == Some("user") {
-            if let Some((cleaned, _images)) = extract_user_content_and_images(&rec) {
-                turn_count += 1;
-                if title.is_none() && !cleaned.text.is_empty() {
-                    let derived = derive_title(&cleaned.text);
-                    if !derived.is_empty() {
-                        title = Some(derived);
+    for (rec_pos, rec) in records.iter().enumerate() {
+        match rec.get("role").and_then(Value::as_str) {
+            Some("user") => {
+                if is_cursor_synthetic_user_record(rec) {
+                    in_compaction_replay = true;
+                    continue;
+                }
+                if let Some((cleaned, images)) = extract_user_content_and_images(rec) {
+                    let normalized = cleaned.text.trim();
+                    let is_replay_candidate = cleaned.timestamp.is_empty()
+                        && cleaned.address.is_none()
+                        && images.is_empty()
+                        && !normalized.is_empty()
+                        && seen_user_texts.contains(normalized);
+                    if in_compaction_replay && is_replay_candidate {
+                        continue;
+                    }
+                    if !in_compaction_replay
+                        && is_replay_candidate
+                        && records.get(rec_pos + 1).is_some_and(|next_rec| {
+                            is_timestamp_less_replayed_user(next_rec, &seen_user_texts)
+                        })
+                    {
+                        in_compaction_replay = true;
+                        continue;
+                    }
+                    in_compaction_replay = false;
+                    if !normalized.is_empty() {
+                        seen_user_texts.insert(normalized.to_string());
+                    }
+                    turn_count += 1;
+                    if title.is_none() && !cleaned.text.is_empty() {
+                        let derived = derive_title(&cleaned.text);
+                        if !derived.is_empty() {
+                            title = Some(derived);
+                        }
                     }
                 }
             }
+            Some("assistant") => {
+                in_compaction_replay = false;
+            }
+            _ => {}
         }
     }
 
