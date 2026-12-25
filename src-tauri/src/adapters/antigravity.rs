@@ -9,13 +9,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::adapters::{
-    extract_headings, file_mtime_rfc3339, parse_complete_lines, read_bounded_head_tail,
-    truncate_chars, AdapterError, FileChangeTracker, Result,
+    decode_file_uri, derive_title, extract_headings, file_mtime_rfc3339, file_stamp,
+    parse_complete_lines, read_bounded_head_tail, strip_xml_block, truncate_chars, AdapterError,
+    FileChangeTracker, Result,
 };
 use crate::models::{AssistantBlock, HarnessKind, SessionSummary, ToolCallSummary, Turn};
 
 const SUMMARY_MAX_CHARS: usize = 240;
-const TITLE_MAX_CHARS: usize = 80;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AntigravityConversationMeta {
@@ -29,23 +29,6 @@ struct CachedAntigravityMeta {
     agy_home: PathBuf,
     db_stamp: Option<(u64, Option<SystemTime>)>,
     meta: HashMap<String, AntigravityConversationMeta>,
-}
-
-fn file_stamp(path: &Path) -> Option<(u64, Option<SystemTime>)> {
-    let meta = fs::metadata(path).ok()?;
-    Some((meta.len(), meta.modified().ok()))
-}
-
-fn decode_file_uri(uri: &str) -> Option<String> {
-    let trimmed = uri.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let without_scheme = trimmed.strip_prefix("file://").unwrap_or(trimmed);
-    if without_scheme.is_empty() {
-        return None;
-    }
-    Some(without_scheme.replace("%20", " "))
 }
 
 /// Reads Antigravity conversation titles, workspace paths, and subagent flags from
@@ -150,20 +133,6 @@ fn is_supported_image_path(path: &str) -> bool {
         ext.as_deref(),
         Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg")
     )
-}
-
-fn strip_xml_block(input: &str, open_tag: &str, close_tag: &str) -> String {
-    let mut out = input.to_string();
-    while let Some(start) = out.find(open_tag) {
-        if let Some(rel_end) = out[start + open_tag.len()..].find(close_tag) {
-            let end = start + open_tag.len() + rel_end + close_tag.len();
-            out.replace_range(start..end, "");
-        } else {
-            out.truncate(start);
-            break;
-        }
-    }
-    out
 }
 
 /// Cleans Antigravity's `<USER_REQUEST>` / `<ADDITIONAL_METADATA>` / `<CONTEXT_SUMMARY>`
@@ -730,15 +699,6 @@ fn derive_session_id(transcript_path: &Path) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_string()
-}
-
-fn derive_title(user_text: &str) -> String {
-    let first_line = user_text
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or_default();
-    truncate_chars(first_line, TITLE_MAX_CHARS)
 }
 
 struct WorkingTurn {

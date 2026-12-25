@@ -13,16 +13,16 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::adapters::{
-    atomic_write, extract_headings, file_mtime_rfc3339, parse_complete_lines,
-    read_bounded_head_tail, truncate_chars, AdapterError, FileChangeTracker, ForkedSessionResult,
-    Result,
+    append_json_line, atomic_write, derive_title, extract_headings, file_mtime_rfc3339, file_stamp,
+    parse_complete_lines, read_bounded_head_tail, truncate_chars, AdapterError, FileChangeTracker,
+    ForkedSessionResult, Result, DEFAULT_TITLE_MAX_CHARS,
 };
 use crate::models::{
     AssistantBlock, HarnessKind, SessionSummary, ToolCallSummary, Turn, TurnStepsPayload,
 };
 
 const SUMMARY_MAX_CHARS: usize = 240;
-const TITLE_MAX_CHARS: usize = 80;
+const TITLE_MAX_CHARS: usize = DEFAULT_TITLE_MAX_CHARS;
 /// Codex files at or above 1 MiB defer parsing of heavy `reasoning` (encrypted blobs),
 /// `custom_tool_call`, and `custom_tool_call_output` payloads until a turn's steps are expanded.
 pub const LAZY_STEPS_THRESHOLD_BYTES: u64 = 1024 * 1024;
@@ -317,11 +317,6 @@ struct CachedCodexMeta {
     index_stamp: Option<(u64, Option<SystemTime>)>,
     titles: HashMap<String, String>,
     subagent_ids: HashSet<String>,
-}
-
-fn file_stamp(path: &Path) -> Option<(u64, Option<SystemTime>)> {
-    let meta = fs::metadata(path).ok()?;
-    Some((meta.len(), meta.modified().ok()))
 }
 
 fn load_codex_metadata_cached(
@@ -2332,15 +2327,6 @@ fn latest_timestamp(records: &[Value]) -> Option<String> {
         .map(str::to_string)
 }
 
-fn derive_title(user_text: &str) -> String {
-    let first_line = user_text
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or_default();
-    truncate_chars(first_line, TITLE_MAX_CHARS)
-}
-
 fn rewrite_session_meta(
     rec: &mut Value,
     new_session_id: &str,
@@ -2392,12 +2378,6 @@ fn rewrite_record_cwd(rec: &mut Value, target_cwd: &str) {
     if let Some(payload_obj) = obj.get_mut("payload").and_then(Value::as_object_mut) {
         payload_obj.insert("cwd".to_string(), Value::String(target_cwd.to_string()));
     }
-}
-
-fn append_json_line(out: &mut String, value: &Value) -> Result<()> {
-    out.push_str(&serde_json::to_string(value)?);
-    out.push('\n');
-    Ok(())
 }
 
 #[cfg(test)]

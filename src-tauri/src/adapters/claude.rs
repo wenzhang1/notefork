@@ -6,14 +6,13 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::adapters::{
-    atomic_write, extract_headings, file_mtime_rfc3339, parse_complete_lines,
-    read_bounded_head_tail, truncate_chars, AdapterError, FileChangeTracker, ForkedSessionResult,
-    Result,
+    append_json_line, atomic_write, derive_title, extract_headings, file_mtime_rfc3339,
+    parse_complete_lines, read_bounded_head_tail, truncate_chars, AdapterError, FileChangeTracker,
+    ForkedSessionResult, Result,
 };
 use crate::models::{AssistantBlock, HarnessKind, SessionSummary, ToolCallSummary, Turn};
 
 const SUMMARY_MAX_CHARS: usize = 240;
-const TITLE_MAX_CHARS: usize = 80;
 
 pub fn encode_cwd(cwd: &str) -> String {
     cwd.replace('/', "-")
@@ -1172,15 +1171,6 @@ fn latest_field_str(records: &[Value], active_indices: &[usize], field: &str) ->
     None
 }
 
-fn derive_title(user_text: &str) -> String {
-    let first_line = user_text
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or_default();
-    truncate_chars(first_line, TITLE_MAX_CHARS)
-}
-
 fn rewrite_session_and_cwd(record: &mut Value, new_session_id: &str, target_cwd: &str) {
     if let Some(obj) = record.as_object_mut() {
         if obj.contains_key("sessionId") {
@@ -1193,12 +1183,6 @@ fn rewrite_session_and_cwd(record: &mut Value, new_session_id: &str, target_cwd:
             obj.insert("cwd".to_string(), Value::String(target_cwd.to_string()));
         }
     }
-}
-
-fn append_json_line(out: &mut String, value: &Value) -> Result<()> {
-    out.push_str(&serde_json::to_string(value)?);
-    out.push('\n');
-    Ok(())
 }
 
 #[cfg(test)]

@@ -10,13 +10,13 @@ use serde_json::Value;
 
 use crate::adapters::antigravity::HandoffPayload;
 use crate::adapters::{
-    extract_headings, file_mtime_rfc3339, parse_complete_lines, read_bounded_head_tail,
-    truncate_chars, AdapterError, FileChangeTracker, Result,
+    decode_file_uri, derive_title, extract_headings, file_mtime_rfc3339, file_stamp,
+    parse_complete_lines, read_bounded_head_tail, strip_xml_block, truncate_chars, AdapterError,
+    FileChangeTracker, Result,
 };
 use crate::models::{AssistantBlock, HarnessKind, SessionSummary, ToolCallSummary, Turn};
 
 const SUMMARY_MAX_CHARS: usize = 240;
-const TITLE_MAX_CHARS: usize = 80;
 const MOLTEN_PATH_SEPARATOR: &str = "::molten::";
 
 pub fn molten_dir_from_user_dir(cursor_user_dir: &Path) -> Option<PathBuf> {
@@ -303,23 +303,6 @@ struct CachedCursorMeta {
     db_stamp: Option<(u64, Option<SystemTime>)>,
     wal_stamp: Option<(u64, Option<SystemTime>)>,
     meta: HashMap<String, CursorComposerMeta>,
-}
-
-fn file_stamp(path: &Path) -> Option<(u64, Option<SystemTime>)> {
-    let meta = fs::metadata(path).ok()?;
-    Some((meta.len(), meta.modified().ok()))
-}
-
-fn decode_file_uri(uri: &str) -> Option<String> {
-    let trimmed = uri.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let without_scheme = trimmed.strip_prefix("file://").unwrap_or(trimmed);
-    if without_scheme.is_empty() {
-        return None;
-    }
-    Some(without_scheme.replace("%20", " "))
 }
 
 fn ms_epoch_to_rfc3339(ms: i64) -> Option<String> {
@@ -694,20 +677,6 @@ pub fn load_cursor_context_tokens(cursor_user_dir: &Path, composer_id: &str) -> 
         .filter(|&n| n > 0)
 }
 
-fn strip_xml_block(input: &str, open_tag: &str, close_tag: &str) -> String {
-    let mut out = input.to_string();
-    while let Some(start) = out.find(open_tag) {
-        if let Some(rel_end) = out[start + open_tag.len()..].find(close_tag) {
-            let end = start + open_tag.len() + rel_end + close_tag.len();
-            out.replace_range(start..end, "");
-        } else {
-            out.truncate(start);
-            break;
-        }
-    }
-    out
-}
-
 fn extract_xml_tag_body<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
@@ -869,15 +838,6 @@ fn derive_session_id(path: &Path) -> String {
         })
         .unwrap_or_default()
         .to_string()
-}
-
-fn derive_title(text: &str) -> String {
-    let first_line = text
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or_default();
-    truncate_chars(first_line, TITLE_MAX_CHARS)
 }
 
 struct WorkingTurn {
