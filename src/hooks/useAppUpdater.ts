@@ -9,7 +9,7 @@ interface UseAppUpdaterOptions {
 }
 
 export function useAppUpdater({ showToast, t }: UseAppUpdaterOptions) {
-  const [appVersion, setAppVersion] = useState<string>("0.3.2");
+  const [appVersion, setAppVersion] = useState<string>("0.3.4");
   const [updateStatus, setUpdateStatus] = useState<AppUpdateStatus>("idle");
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
