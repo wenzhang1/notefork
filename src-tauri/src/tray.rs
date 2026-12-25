@@ -323,11 +323,44 @@ pub(crate) fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             }
         });
 
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder.icon_templated(tauri::include_image!("icons/tray-template.png"));
+    }
+    #[cfg(not(target_os = "macos"))]
     if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
     }
 
     let _tray = builder.build(app)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn macos_tray_template_icon_is_retina_monochrome_alpha_silhouette() {
+        let icon = tauri::include_image!("icons/tray-template.png");
+        assert_eq!(icon.width(), 44);
+        assert_eq!(icon.height(), 44);
+        let rgba = icon.rgba();
+        assert_eq!(rgba.len(), 44 * 44 * 4);
+
+        let mut opaque_pixels = 0usize;
+        let mut transparent_pixels = 0usize;
+        for px in rgba.chunks_exact(4) {
+            assert_eq!((px[0], px[1], px[2]), (0, 0, 0));
+            if px[3] == 255 {
+                opaque_pixels += 1;
+            } else if px[3] == 0 {
+                transparent_pixels += 1;
+            }
+        }
+        assert!(opaque_pixels > 100, "template icon should contain visible glyph pixels");
+        assert!(
+            transparent_pixels > 500,
+            "template icon should have transparent margins for macOS menu bar"
+        );
+    }
 }
 
