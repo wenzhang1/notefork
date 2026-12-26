@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
+import { tauriApi } from "../lib/tauriApi";
 
 export interface CommentPopoverProps {
   mode: "add" | "edit";
@@ -37,10 +38,24 @@ export function CommentPopover({
     position ? clampPopoverPos(position.top, position.left) : null,
   );
   const [isDragging, setIsDragging] = useState(false);
+  const [copied, setCopied] = useState(false);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
   const onCancelRef = useRef(onCancel);
   onCancelRef.current = onCancel;
+
+  useEffect(() => {
+    setCopied(false);
+  }, [quote]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     setBody(initialBody);
@@ -121,6 +136,26 @@ export function CommentPopover({
     window.addEventListener("mouseup", handleUp);
   };
 
+  const handleCopyQuote = async () => {
+    if (!quote) {
+      return;
+    }
+    try {
+      await tauriApi.copyToClipboard(quote);
+    } catch {
+      try {
+        await navigator.clipboard?.writeText(quote);
+      } catch {
+        // Ignore clipboard permission errors in restricted environments.
+      }
+    }
+    setCopied(true);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => setCopied(false), 1600);
+  };
+
   const handleSubmit = () => {
     const trimmed = body.trim();
     if (trimmed.length === 0) {
@@ -153,6 +188,24 @@ export function CommentPopover({
           e.preventDefault();
           e.stopPropagation();
           handleSubmit();
+          return;
+        }
+        if (
+          (e.metaKey || e.ctrlKey) &&
+          !e.shiftKey &&
+          !e.altKey &&
+          e.key.toLowerCase() === "c"
+        ) {
+          const ta = textareaRef.current;
+          const hasTextareaSelection =
+            document.activeElement === ta &&
+            ta !== null &&
+            ta.selectionStart !== ta.selectionEnd;
+          if (!hasTextareaSelection) {
+            e.preventDefault();
+            e.stopPropagation();
+            void handleCopyQuote();
+          }
         }
       }}
     >
@@ -174,9 +227,20 @@ export function CommentPopover({
           ⋮⋮
         </span>
       </div>
-      <blockquote className="mb-2 line-clamp-2 border-l-2 border-amber-400/80 pl-2 text-[11.5px] italic text-neutral-500 dark:text-neutral-400">
-        “{quote}”
-      </blockquote>
+      <div className="mb-2 flex items-start gap-2">
+        <blockquote className="min-w-0 flex-1 line-clamp-2 border-l-2 border-amber-400/80 pl-2 text-[11.5px] italic text-neutral-500 dark:text-neutral-400">
+          “{quote}”
+        </blockquote>
+        <button
+          type="button"
+          data-testid="popover-copy-quote"
+          title={t("commentPopover.copyQuoteHint")}
+          onClick={() => void handleCopyQuote()}
+          className="shrink-0 rounded-md border nf-border bg-neutral-100/80 px-2 py-0.5 text-[11px] font-medium text-neutral-600 transition-colors hover:bg-black/[0.06] dark:bg-neutral-800 dark:text-neutral-300 dark:hover:bg-white/[0.1]"
+        >
+          {copied ? t("commentPopover.copied") : t("commentPopover.copy")}
+        </button>
+      </div>
       <textarea
         ref={textareaRef}
         rows={3}
