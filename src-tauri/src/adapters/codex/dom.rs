@@ -331,9 +331,11 @@ pub(super) fn analyze_records(records: &[Value]) -> Analysis {
             for turn in &mut turns {
                 turn.is_before_compaction = true;
             }
+            // Compaction can occur mid-turn before `task_complete`; preserve `turn_completed`
+            // so the post-compaction `turn_context` with the same `turn_id` stays attached to
+            // the active turn instead of dropping all remaining output in that turn.
             pending_preamble.clear();
             pending_turn_id = None;
-            turn_completed = true;
             continue;
         }
 

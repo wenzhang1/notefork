@@ -970,3 +970,242 @@ fn filters_system_preambles_and_formats_question_replies() {
     assert!(full_turns[0].assistant_markdown.contains("Recovered and finished."));
     assert_eq!(full_turns[1].user_text, "只做本地验收");
 }
+
+#[test]
+fn preserves_post_compaction_output_during_mid_turn_compaction() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("rollout-mid-turn-compact.jsonl");
+
+    let pre_compact = vec![
+        json!({
+            "timestamp": "2026-12-25T01:00:00Z",
+            "type": "session_meta",
+            "payload": { "id": "mid-compact-1", "cwd": "/repo" }
+        }),
+        json!({
+            "timestamp": "2026-12-25T01:00:01Z",
+            "type": "event_msg",
+            "payload": { "type": "task_started", "turn_id": "t1" }
+        }),
+        json!({
+            "timestamp": "2026-12-25T01:00:02Z",
+            "type": "turn_context",
+            "payload": { "turn_id": "t1", "cwd": "/repo" }
+        }),
+        json!({
+            "timestamp": "2026-12-25T01:00:03Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "Continue planning" }]
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-25T01:00:04Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "Pre-compaction commentary" }]
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-25T01:00:05Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "call_id": "c1",
+                "name": "exec_command",
+                "input": { "command": "ls" }
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-25T01:00:06Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call_output",
+                "call_id": "c1",
+                "output": "ok"
+            }
+        }),
+    ];
+
+    let post_compact = vec![
+        json!({
+            "timestamp": "2026-12-25T01:01:00Z",
+            "type": "compacted",
+            "payload": {
+                "message": "",
+                "replacement_history": [{ "type": "message", "role": "assistant", "content": "summary" }]
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-25T01:01:01Z",
+            "type": "world_state",
+            "payload": {}
+        }),
+        json!({
+            "timestamp": "2026-12-25T01:01:02Z",
+            "type": "turn_context",
+            "payload": { "turn_id": "t1", "cwd": "/repo" }
+        }),
+        json!({
+            "timestamp": "2026-12-25T01:01:03Z",
+            "type": "event_msg",
+            "payload": { "type": "thread_settings_applied" }
+        }),
+        json!({
+            "timestamp": "2026-12-25T01:01:04Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "call_id": "c2",
+                "name": "exec_command",
+                "input": { "command": "git status" }
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-25T01:01:05Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call_output",
+                "call_id": "c2",
+                "output": "clean"
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-25T01:01:06Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "Post-compaction commentary" }]
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-25T01:01:07Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "call_id": "c3",
+                "name": "exec_command",
+                "input": { "command": "cargo test" }
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-25T01:01:08Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call_output",
+                "call_id": "c3",
+                "output": "passed"
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-25T01:01:09Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "Final answer after compaction" }]
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-25T01:01:10Z",
+            "type": "event_msg",
+            "payload": { "type": "task_complete", "turn_id": "t1" }
+        }),
+        json!({
+            "timestamp": "2026-12-25T01:02:00Z",
+            "type": "event_msg",
+            "payload": { "type": "task_started", "turn_id": "t2" }
+        }),
+        json!({
+            "timestamp": "2026-12-25T01:02:01Z",
+            "type": "turn_context",
+            "payload": { "turn_id": "t2", "cwd": "/repo" }
+        }),
+        json!({
+            "timestamp": "2026-12-25T01:02:02Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "Next question" }]
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-25T01:02:03Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "Next answer" }]
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-25T01:02:04Z",
+            "type": "event_msg",
+            "payload": { "type": "task_complete", "turn_id": "t2" }
+        }),
+    ];
+
+    // First write pre-compaction records and index incrementally, then append post-compaction records.
+    write_jsonl(&path, &pre_compact);
+    let partial = parse_codex_indexed(&path).unwrap();
+    assert_eq!(partial.turns.len(), 1);
+
+    let mut all_records = pre_compact;
+    all_records.extend(post_compact);
+    write_jsonl(&path, &all_records);
+
+    let incremental = parse_codex_indexed_incremental(&path, Some(&partial)).unwrap();
+    let fresh = parse_codex_indexed(&path).unwrap();
+    let (_summary, dom_turns) = parse_codex_session(&path).unwrap();
+
+    for (label, turns) in [
+        ("incremental", &incremental.turns),
+        ("fresh_indexed", &fresh.turns),
+        ("dom", &dom_turns),
+    ] {
+        assert_eq!(turns.len(), 2, "{label}: expected 2 turns");
+        let t1 = &turns[0];
+        assert_eq!(t1.id, "t1", "{label}");
+        assert!(t1.is_before_compaction, "{label}: t1 precedes compaction");
+        assert_eq!(
+            t1.assistant_markdown, "Final answer after compaction",
+            "{label}: post-compaction final answer must be preserved"
+        );
+        assert_eq!(t1.tool_call_count, 3, "{label}: all 3 tool calls across compaction");
+        let texts: Vec<(&str, bool)> = t1
+            .assistant_blocks
+            .iter()
+            .filter_map(|b| match b {
+                AssistantBlock::Text {
+                    text,
+                    is_intermediate,
+                } => Some((text.as_str(), *is_intermediate)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                ("Pre-compaction commentary", true),
+                ("Post-compaction commentary", true),
+                ("Final answer after compaction", false),
+            ],
+            "{label}: commentary and final answer across compaction"
+        );
+
+        let t2 = &turns[1];
+        assert_eq!(t2.id, "t2", "{label}");
+        assert!(!t2.is_before_compaction, "{label}: t2 is post-compaction");
+        assert_eq!(t2.assistant_markdown, "Next answer", "{label}");
+    }
+
+    let (b_start, b_end) = fresh.turn_byte_ranges[0];
+    let steps = parse_codex_turn_steps(&path, "t1", b_start, b_end).unwrap();
+    assert_eq!(steps.tool_calls.len(), 3);
+}
