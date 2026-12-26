@@ -451,9 +451,12 @@ pub fn parse_codex_indexed_incremental(
             for turn in &mut cursor.turns {
                 turn.is_before_compaction = true;
             }
+            // Compaction can occur mid-turn before `task_complete`, immediately followed by a
+            // `turn_context` carrying the same `turn_id` and the rest of the turn's tool calls
+            // and replies. Preserve `turn_completed` so mid-turn compaction keeps the active
+            // turn open instead of starting a dangling preamble that drops post-compaction items.
             cursor.pending_preamble_start = None;
             cursor.pending_turn_id = None;
-            cursor.turn_completed = true;
             continue;
         }
 
@@ -997,6 +1000,8 @@ pub fn parse_codex_turn_steps(
     let mut chunk = vec![0u8; slice_len];
     file.read_exact(&mut chunk)?;
 
+    let find_compacted_compact = memmem::Finder::new(b"\"type\":\"compacted\"");
+    let find_compacted_spaced = memmem::Finder::new(b"\"type\": \"compacted\"");
     let find_response_item = memmem::Finder::new(b"\"response_item\"");
     let find_reasoning = memmem::Finder::new(b"\"reasoning\"");
     let find_custom_tool = memmem::Finder::new(b"\"custom_tool_call\"");
@@ -1010,7 +1015,14 @@ pub fn parse_codex_turn_steps(
 
     for raw_line in chunk.split(|&b| b == b'\n') {
         let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-        if line.is_empty() || find_response_item.find(line).is_none() {
+        if line.is_empty() {
+            continue;
+        }
+        let prefix = &line[..line.len().min(256)];
+        if find_compacted_compact.find(prefix).is_some()
+            || find_compacted_spaced.find(prefix).is_some()
+            || find_response_item.find(line).is_none()
+        {
             continue;
         }
         let is_step = find_reasoning.find(line).is_some()
