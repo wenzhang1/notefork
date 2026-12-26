@@ -437,6 +437,9 @@ fi
 if mv "$STAGED_APP" "$TARGET_APP"; then
   rm -rf "$BACKUP_APP" "$STAGING_DIR"
   xattr -cr "$TARGET_APP" 2>/dev/null || true
+  if ! codesign -dv "$TARGET_APP" 2>&1 | grep -q "Authority=Developer ID Application"; then
+    tccutil reset Accessibility com.notefork.app >/dev/null 2>&1 || true
+  fi
   open -n "$TARGET_APP"
 else
   if [ -d "$BACKUP_APP" ]; then
@@ -602,6 +605,89 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  NoteFork_0.2.0
                 "/private/var/folders/xx/AppTranslocation/ABC/d/NoteFork.app/Contents/MacOS/NoteFork"
             )),
             None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_update_helper_resets_accessibility_tcc_only_for_unsigned_bundles() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let run_case = |codesign_output: &str| -> (bool, String) {
+            let dir = tempfile::tempdir().unwrap();
+            let bin_dir = dir.path().join("bin");
+            let staging_dir = dir.path().join("staging");
+            let staged_app = staging_dir.join("NoteFork.app");
+            let target_app = dir.path().join("NoteFork.app");
+            let log_file = dir.path().join("calls.log");
+
+            fs::create_dir_all(&bin_dir).unwrap();
+            fs::create_dir_all(staged_app.join("Contents")).unwrap();
+            fs::write(staged_app.join("Contents/version.txt"), "new").unwrap();
+            fs::create_dir_all(target_app.join("Contents")).unwrap();
+            fs::write(target_app.join("Contents/version.txt"), "old").unwrap();
+
+            let write_stub = |name: &str, body: &str| {
+                let p = bin_dir.join(name);
+                fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            };
+
+            write_stub(
+                "codesign",
+                &format!("echo '{}' >&2\nexit 0", codesign_output),
+            );
+            write_stub(
+                "tccutil",
+                &format!("echo \"tccutil $*\" >> \"{}\"", log_file.display()),
+            );
+            write_stub(
+                "xattr",
+                &format!("echo \"xattr $*\" >> \"{}\"", log_file.display()),
+            );
+            write_stub(
+                "open",
+                &format!("echo \"open $*\" >> \"{}\"", log_file.display()),
+            );
+
+            let orig_path = std::env::var("PATH").unwrap_or_default();
+            let test_path = format!("{}:{orig_path}", bin_dir.display());
+            let status = Command::new("/bin/sh")
+                .arg("-c")
+                .arg(APPLY_HELPER_SCRIPT)
+                .arg("notefork-updater-test")
+                .arg("99999999") // non-existent pid so wait loop exits immediately
+                .arg(&staged_app)
+                .arg(&target_app)
+                .arg(&staging_dir)
+                .env("PATH", test_path)
+                .status()
+                .unwrap();
+
+            assert!(status.success(), "helper script should succeed");
+            assert_eq!(
+                fs::read_to_string(target_app.join("Contents/version.txt")).unwrap(),
+                "new"
+            );
+            let calls = fs::read_to_string(&log_file).unwrap_or_default();
+            (
+                calls.contains("tccutil reset Accessibility com.notefork.app"),
+                calls,
+            )
+        };
+
+        let (reset_unsigned, unsigned_log) =
+            run_case("/Applications/NoteFork.app: code object is not signed at all");
+        assert!(
+            reset_unsigned,
+            "unsigned update should reset stale Accessibility TCC entry, got:\n{unsigned_log}"
+        );
+
+        let (reset_signed, signed_log) =
+            run_case("Authority=Developer ID Application: NoteFork (TEAM123456)");
+        assert!(
+            !reset_signed,
+            "Developer ID signed update must preserve Accessibility TCC entry, got:\n{signed_log}"
         );
     }
 }

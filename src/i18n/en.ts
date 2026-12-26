@@ -192,7 +192,7 @@ export const en = {
   // Accessibility Banner
   "accessibility.title": "Accessibility permission required for auto-paste",
   "accessibility.message":
-    "Content was copied to your clipboard. Grant Accessibility access to let NoteFork paste directly.",
+    "Content was copied to your clipboard. Grant Accessibility access to let NoteFork paste directly (unsigned builds need re-enabling once after an update).",
   "accessibility.openSettings": "Open Accessibility Settings",
   "accessibility.dismiss": "Dismiss",
 

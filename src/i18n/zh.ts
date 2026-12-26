@@ -190,7 +190,7 @@ export const zh = {
   // Accessibility Banner
   "accessibility.title": "自动粘贴需要辅助功能权限",
   "accessibility.message":
-    "内容已复制到剪贴板。授予辅助功能权限后，NoteFork 可直接自动粘贴到目标窗口。",
+    "内容已复制到剪贴板。授予辅助功能权限后，NoteFork 可直接自动粘贴到目标窗口（未签名版本升级后需重新勾选一次）。",
   "accessibility.openSettings": "打开辅助功能设置",
   "accessibility.dismiss": "关闭",
 

@@ -143,6 +143,7 @@ if (!app) {
     }
 
     fn open_accessibility_settings(&self) -> Result<()> {
+        let _ = ax::prompt_ax_trust();
         run_checked(
             "open",
             &["x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"],

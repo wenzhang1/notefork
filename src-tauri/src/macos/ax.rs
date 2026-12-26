@@ -11,6 +11,28 @@ pub(crate) fn is_ax_trusted() -> bool {
     unsafe { AXIsProcessTrusted() }
 }
 
+/// Ask macOS to register the current bundle in Privacy & Security -> Accessibility
+/// (especially helpful after an unsigned update resets the stale TCC entry) and
+/// return whether Accessibility trust is already granted.
+#[cfg(target_os = "macos")]
+pub(crate) fn prompt_ax_trust() -> bool {
+    unsafe {
+        let keys = [kAXTrustedCheckOptionPrompt];
+        let values = [kCFBooleanTrue];
+        let Some(opts) = CfRef::from_owned(CFDictionaryCreate(
+            std::ptr::null(),
+            keys.as_ptr(),
+            values.as_ptr(),
+            1,
+            &kCFTypeDictionaryKeyCallBacks as *const _,
+            &kCFTypeDictionaryValueCallBacks as *const _,
+        )) else {
+            return AXIsProcessTrusted();
+        };
+        AXIsProcessTrustedWithOptions(opts.0)
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) const FOCUS_SETTLE_DELAY: Duration = Duration::from_millis(80);
 #[cfg(target_os = "macos")]
@@ -33,6 +55,8 @@ pub(crate) const K_VK_RETURN: u16 = 36;
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: *const std::ffi::c_void) -> bool;
+    static kAXTrustedCheckOptionPrompt: *const std::ffi::c_void;
     fn AXUIElementCreateApplication(pid: i32) -> *const std::ffi::c_void;
     fn AXUIElementCopyAttributeValue(
         element: *const std::ffi::c_void,

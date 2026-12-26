@@ -131,6 +131,9 @@ echo "==> Installing to ${TARGET_APP}..."
 rm -rf "$TARGET_APP"
 mv "${TMP_DIR}/${APP_NAME}" "$TARGET_APP"
 xattr -cr "$TARGET_APP" 2>/dev/null || true
+if ! codesign -dv "$TARGET_APP" 2>&1 | grep -q "Authority=Developer ID Application"; then
+  tccutil reset Accessibility com.notefork.app >/dev/null 2>&1 || true
+fi
 
 echo ""
 echo "NoteFork installed successfully at: ${TARGET_APP}"
