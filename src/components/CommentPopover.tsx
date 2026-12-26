@@ -39,8 +39,15 @@ export function CommentPopover({
   const [isDragging, setIsDragging] = useState(false);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
   const onCancelRef = useRef(onCancel);
   onCancelRef.current = onCancel;
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+    };
+  }, []);
 
   useEffect(() => {
     setBody(initialBody);
@@ -98,6 +105,7 @@ export function CommentPopover({
       return;
     }
     event.preventDefault();
+    dragCleanupRef.current?.();
     const rect = el.getBoundingClientRect();
     const startX = event.clientX;
     const startY = event.clientY;
@@ -111,14 +119,26 @@ export function CommentPopover({
       setDragPos(clampPopoverPos(origTop + dy, origLeft + dx));
     };
 
-    const handleUp = () => {
-      setIsDragging(false);
+    const cleanup = () => {
       window.removeEventListener("mousemove", handleMove);
-      window.removeEventListener("mouseup", handleUp);
+      window.removeEventListener("mouseup", handleUp, true);
+      window.removeEventListener("blur", handleUp);
+      if (dragCleanupRef.current === cleanup) {
+        dragCleanupRef.current = null;
+      }
     };
 
+    const handleUp = () => {
+      setIsDragging(false);
+      cleanup();
+    };
+
+    dragCleanupRef.current = cleanup;
     window.addEventListener("mousemove", handleMove);
-    window.addEventListener("mouseup", handleUp);
+    // Use capture phase so the popover's `onMouseUp={e => e.stopPropagation()}`
+    // does not swallow release events when the cursor is over the popover.
+    window.addEventListener("mouseup", handleUp, true);
+    window.addEventListener("blur", handleUp);
   };
 
   const handleSubmit = () => {
